@@ -172,12 +172,19 @@ impl Helpers {
         if directory.remove_file(created).is_err() {
             return;
         }
-        #[cfg(not(unix))]
         let expected_id = directory.id().ok();
         // The held directory cannot be removed on Windows while it is pinned.
         #[cfg(not(unix))]
         drop(directory);
         before_remove_dir();
+        let still_ours = expected_id.is_some_and(|id| {
+            parent
+                .names(OsStr::new(PRIVATE_DIRECTORY), id)
+                .unwrap_or(false)
+        });
+        if !still_ours {
+            return;
+        }
         if parent.remove_dir(OsStr::new(PRIVATE_DIRECTORY)).is_err() {
             // Another download still keeps files there; its end tidies instead, provided
             // the path still names the same private directory we held.

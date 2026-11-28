@@ -113,3 +113,29 @@ fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
     assert_eq!(std::fs::read(private.join(CREATED))?, CREATED_CONTENT);
     Ok(())
 }
+
+#[test]
+fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
+    for (label, mode) in [("private", 0o700), ("non-private", 0o755)] {
+        let dir = TempDir::new(&format!("empty-replaced-{label}"))?;
+        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+        lease.release(&helpers.locks);
+        let private = dir.path().join(PRIVATE_DIRECTORY);
+
+        helpers.tidy_with(|| {
+            let _removed = std::fs::remove_dir(&private);
+            let _created = std::fs::create_dir(&private);
+            let _perms = std::fs::set_permissions(&private, Permissions::from_mode(mode));
+        });
+
+        assert!(
+            private.exists(),
+            "tidy must not remove an empty {label} replacement directory"
+        );
+        assert!(
+            !private.join(CREATED).exists(),
+            "tidy must not mark an empty {label} replacement directory"
+        );
+    }
+    Ok(())
+}
