@@ -20,7 +20,7 @@ use std::{
 
 use format::{HEADER, content_len, name, parse, segments};
 use ma2a_core::service::{Channel, LogWindow};
-use retain::staging_name;
+use retain::{staging_name, sync_marker};
 
 pub use read::{LogRead, read, window};
 
@@ -191,14 +191,25 @@ impl LogWriter {
         }
         let next_end = self.end.saturating_add(self.discarded);
         if next_end > self.end {
+            let staged_name = staging_name(next_end);
+            let staged_path = self.directory.join(&staged_name);
             let marker = OpenOptions::new()
-                .create_new(true)
+                .create(true)
                 .write(true)
-                .open(self.directory.join(name(next_end)))?;
-            if let Err(error) = marker.sync_all() {
+                .truncate(true)
+                .open(&staged_path)?;
+            if let Err(error) = sync_marker(&marker) {
                 drop(marker);
-                let _removed = self.remove_file(&name(next_end), next_end);
+                let _removed = self.remove_file(&staged_name, next_end);
                 return Err(error);
+            }
+            drop(marker);
+            if let Err(error) = fs::rename(&staged_path, self.directory.join(name(next_end))) {
+                let _removed = self.remove_file(&staged_name, next_end);
+                return Err(error);
+            }
+            if self.staged == Some(next_end) {
+                self.staged = None;
             }
             self.segments.push_back(Segment::empty(next_end));
             self.end = next_end;

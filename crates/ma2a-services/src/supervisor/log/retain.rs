@@ -1,7 +1,7 @@
 //! Retention and staged segment cleanup for [`LogWriter`].
 
 use std::{
-    fs,
+    fs::{self, File},
     io::{self, Write as _},
 };
 
@@ -9,6 +9,31 @@ use super::{LogWriter, format::name};
 
 pub(super) fn staging_name(first: u64) -> String {
     format!("{first:020}.part")
+}
+
+#[cfg(test)]
+type MarkerSyncHook = Box<dyn FnOnce(&File) -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_MARKER_SYNC: std::cell::RefCell<Option<MarkerSyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_on_marker_sync(hook: MarkerSyncHook) {
+    ON_MARKER_SYNC.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+pub(super) fn sync_marker(marker: &File) -> io::Result<()> {
+    let hook = ON_MARKER_SYNC.with(|slot| slot.borrow_mut().take());
+    hook.map_or_else(|| marker.sync_all(), |hook| hook(marker))
+}
+
+#[cfg(not(test))]
+pub(super) fn sync_marker(marker: &File) -> io::Result<()> {
+    marker.sync_all()
 }
 
 impl LogWriter {
