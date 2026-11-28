@@ -8,9 +8,12 @@ use ma2a_services::client;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{parts, refusal, task_id};
+use super::{CALL_DEADLINE, bounded, parts, refusal, task_id};
 use crate::{
-    a2a::backend::{Backend, Refusal, Route, message_json},
+    a2a::{
+        backend::{Backend, Refusal, Route, message_json},
+        mapping,
+    },
     commands::remote::{
         agent::{passes, reopening_passes},
         open_as, own_endpoint,
@@ -19,6 +22,8 @@ use crate::{
 
 /// Pause before reaching a target again that is restarting or unreachable.
 const RETRY: Duration = Duration::from_secs(1);
+/// Most retained events one task can hold (256 durable, 1 terminal, and 64 progress).
+const MAX_SNAPSHOT_EVENTS: usize = 321;
 
 /// The local API view of one event with its message in full. The view leaves out a message
 /// too large for a local response, but here the typed event is already all here.
@@ -80,6 +85,68 @@ pub(in crate::a2a) async fn follow(
         tokio::select! {
             () = tokio::time::sleep(RETRY) => {}
             () = events.closed() => return Ok(()),
+        }
+    }
+}
+
+/// Reads the newest Agent message of a remote waiting task up to the snapshot cursor
+/// `last_seq`, bounded by [`CALL_DEADLINE`] and the retained-event cap.
+pub(in crate::a2a) async fn waiting_prompt(
+    backend: &Backend,
+    route: &Route,
+    (task, last_seq): (&str, u32),
+) -> Result<Option<Value>, Refusal> {
+    if last_seq == 0 {
+        return Ok(None);
+    }
+    bounded(CALL_DEADLINE, read_prompt(backend, route, (task, last_seq))).await
+}
+
+async fn read_prompt(
+    backend: &Backend,
+    route: &Route,
+    (task, last_seq): (&str, u32),
+) -> Result<Option<Value>, Refusal> {
+    let (events, mut received) = mpsc::unbounded_channel();
+    let following = follow(backend, (route, (task, 0)), &events);
+    tokio::pin!(following);
+    let limit = u64::from(last_seq);
+    let mut seen = 0_usize;
+    let mut latest = None;
+    let mut observe = |event: &Value| -> Result<bool, Refusal> {
+        let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        if seq > limit {
+            return Ok(true);
+        }
+        seen += 1;
+        if seen > MAX_SNAPSHOT_EVENTS {
+            return Err(Refusal::named("internal"));
+        }
+        if event.get("kind").and_then(Value::as_str) == Some("message")
+            && event.pointer("/message/role").and_then(Value::as_str) == Some("agent")
+            && let Some(message) = event.get("message").filter(|value| !value.is_null())
+        {
+            latest = Some(mapping::message(message, (task, &format!("m{seq}"))));
+        }
+        Ok(seq == limit)
+    };
+    loop {
+        tokio::select! {
+            biased;
+            Some(event) = received.recv() => if observe(&event)? {
+                return Ok(latest);
+            },
+            followed = &mut following => {
+                followed?;
+                while let Ok(event) = received.try_recv() {
+                    if observe(&event)? {
+                        return Ok(latest);
+                    }
+                }
+                // A valid task whose snapshot cursor is `last_seq` must deliver an event at
+                // or past `last_seq` before ending.
+                return Err(Refusal::named("internal"));
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use std::{
     fmt::Write as _,
-    io::{Read as _, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     net::TcpStream,
     time::Duration,
 };
@@ -116,4 +116,45 @@ pub(crate) fn request(
         answer.body = dechunk(&answer.body)?;
     }
     Ok(answer)
+}
+
+/// Sends one SSE request and returns the first `data:` JSON payload as soon as it arrives,
+/// then closes the stream without waiting for the task to end.
+pub(crate) fn first_sse_event(
+    (method, url): (&str, &str),
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> TestValue<Value> {
+    let rest = url.strip_prefix("http://").ok_or("not an http URL")?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let mut stream = TcpStream::connect(authority)?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        write!(head, "{name}: {value}\r\n")?;
+    }
+    if let Some(body) = body {
+        let length = body.len();
+        write!(
+            head,
+            "Content-Type: application/json\r\nContent-Length: {length}\r\n"
+        )?;
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if let Some(body) = body {
+        stream.write_all(body)?;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err("SSE stream closed before its first event".into());
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            return Ok(serde_json::from_str(data.trim())?);
+        }
+    }
 }

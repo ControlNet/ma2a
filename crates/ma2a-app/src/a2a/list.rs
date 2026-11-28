@@ -151,7 +151,7 @@ pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, Rp
                 history: Some(0),
                 artifacts: false,
             };
-            mapping::task(summary, (&[], served.base), bare)
+            mapping::task(summary, (&[], None, served.base), bare)
         };
         last_id = Some(id);
         tasks.push(task);

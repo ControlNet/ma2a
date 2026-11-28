@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{
     daemon_fixture::{TestResult, TestValue},
     harness::{content, text},
-    http_client::{Answer, request},
+    http_client::{Answer, first_sse_event, request},
     lab::{AgentLab, INPUT_LEN},
 };
 
@@ -73,6 +73,17 @@ impl Adapter {
             .get("result")
             .cloned()
             .ok_or_else(|| format!("{method} failed: {answer}").into())
+    }
+
+    /// Calls one JSON-RPC streaming method and returns its first `data:` payload.
+    fn first_event(&self, (path, method): (&str, &str), params: &Value) -> TestValue<Value> {
+        let bearer = format!("Bearer {}", self.token);
+        let body = json!({"jsonrpc": "2.0", "id": method, "method": method, "params": params});
+        first_sse_event(
+            ("POST", &format!("{}{path}", self.url)),
+            &[("Authorization", &bearer), ("A2A-Version", "1.0")],
+            Some(body.to_string().as_bytes()),
+        )
     }
 
     /// Stops the adapter as an operator would, which removes its token file.
@@ -465,6 +476,62 @@ fn subscribe_and_cancel(adapter: &Adapter, (lead, worker): (&str, &str)) -> Test
     Ok(())
 }
 
+/// A remote Agent asking a question shows that question in blocking `SendMessage`, `GetTask`
+/// with `historyLength` 0, and the opening `SubscribeToTask` SSE frame.
+fn remote_waiting_prompt(adapter: &Adapter, worker: &str) -> TestResult {
+    let asked = adapter.result(
+        (worker, "SendMessage"),
+        &message("m-remote-ask", "ask Which file?"),
+    )?;
+    assert_eq!(
+        text(&asked, "/task/status/state"),
+        "TASK_STATE_INPUT_REQUIRED",
+        "{asked}"
+    );
+    assert_eq!(
+        text(&asked, "/task/status/message/parts/0/text"),
+        "Which file?",
+        "{asked}"
+    );
+    let task_id = text(&asked, "/task/id");
+    let got = adapter.result(
+        (worker, "GetTask"),
+        &json!({"id": task_id, "historyLength": 0}),
+    )?;
+    assert_eq!(
+        text(&got, "/status/state"),
+        "TASK_STATE_INPUT_REQUIRED",
+        "{got}"
+    );
+    assert_eq!(
+        text(&got, "/status/message/parts/0/text"),
+        "Which file?",
+        "{got}"
+    );
+    assert_eq!(got.get("history"), Some(&json!([])));
+    let opening = adapter.first_event((worker, "SubscribeToTask"), &json!({"id": task_id}))?;
+    assert_eq!(
+        text(&opening, "/result/task/status/state"),
+        "TASK_STATE_INPUT_REQUIRED",
+        "{opening}"
+    );
+    assert_eq!(
+        text(&opening, "/result/task/status/message/parts/0/text"),
+        "Which file?",
+        "{opening}"
+    );
+    let answered = adapter.result(
+        (worker, "SendMessage"),
+        &continuing("m-remote-reply", "report.txt", &task_id),
+    )?;
+    assert_eq!(
+        text(&answered, "/task/status/message/parts/0/text"),
+        "Which file? report.txt",
+        "{answered}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a2a_clients_use_local_and_remote_agents() -> TestResult {
     let lab = AgentLab::start("a2a")?;
@@ -477,6 +544,7 @@ fn a2a_clients_use_local_and_remote_agents() -> TestResult {
     stream_get_and_list(&adapter, &lab, routes)?;
     local_artifact(&adapter, &lab, routes.0)?;
     subscribe_and_cancel(&adapter, routes)?;
+    remote_waiting_prompt(&adapter, routes.1)?;
     malformed_task_ids(&adapter, routes.0)?;
     stopped_agent(&adapter, &lab, routes)?;
     adapter.stop()?;

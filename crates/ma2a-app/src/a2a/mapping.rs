@@ -128,13 +128,22 @@ pub(super) fn status(details: &Value, latest: Option<&Value>) -> Value {
 }
 
 /// One A2A task from a local API task (summary or details) and its message history.
-pub(super) fn task(details: &Value, (history, base): (&[Value], &str), detail: Detail) -> Value {
+///
+/// When a waiting task's newest Agent message was read outside `history`, `waiting` supplies it
+/// for `status.message`.
+pub(super) fn task(
+    details: &Value,
+    (history, waiting, base): (&[Value], Option<&Value>, &str),
+    detail: Detail,
+) -> Value {
     let summary = details.get("task").unwrap_or(details);
     let id = text(summary, "/task_id").unwrap_or_default();
-    let latest_agent = history
-        .iter()
-        .rev()
-        .find(|message| text(message, "/role") == Some("ROLE_AGENT"));
+    let latest_agent = waiting.or_else(|| {
+        history
+            .iter()
+            .rev()
+            .find(|message| text(message, "/role") == Some("ROLE_AGENT"))
+    });
     let mut task = Map::new();
     task.insert("id".to_owned(), json!(id));
     task.insert("contextId".to_owned(), json!(id));
@@ -190,7 +199,7 @@ mod tests {
         };
 
         // When
-        let shown = task(&details, (&[], "b"), detail);
+        let shown = task(&details, (&[], None, "b"), detail);
 
         // Then: the task says so, rather than look like one that completed with no result.
         assert_eq!(

@@ -250,7 +250,7 @@ const MAX_CARD_PAGES: usize = 64;
 
 #[path = "remote_follow.rs"]
 mod following;
-pub(super) use following::follow;
+pub(super) use following::{follow, waiting_prompt};
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
