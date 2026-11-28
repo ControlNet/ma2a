@@ -1,6 +1,9 @@
 //! Retention and staged segment cleanup for [`LogWriter`].
 
-use std::{fs, io};
+use std::{
+    fs,
+    io::{self, Write as _},
+};
 
 use super::{LogWriter, format::name};
 
@@ -9,6 +12,29 @@ pub(super) fn staging_name(first: u64) -> String {
 }
 
 impl LogWriter {
+    pub(super) fn write_record(&mut self, record: &[u8]) -> io::Result<()> {
+        let file = self
+            .current
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        #[cfg(test)]
+        if let Some(limit) = self.max_file_bytes {
+            let position = io::Seek::stream_position(file)?;
+            let room = limit.saturating_sub(position);
+            if u64::try_from(record.len()).unwrap_or(u64::MAX) > room {
+                let prefix = usize::try_from(room)
+                    .unwrap_or(usize::MAX)
+                    .min(record.len());
+                if let Some(bytes) = record.get(..prefix)
+                    && !bytes.is_empty()
+                {
+                    file.write_all(bytes)?;
+                }
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+            }
+        }
+        file.write_all(record)
+    }
     pub(super) fn usage(&self) -> (u64, usize) {
         self.segments
             .iter()

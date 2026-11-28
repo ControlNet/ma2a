@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, Seek as _, SeekFrom, Write as _},
+    io::{self, Seek as _, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -61,6 +61,8 @@ pub struct LogWriter {
     discarded: u64,
     #[cfg(test)]
     pub(super) blocked_deletes: BTreeSet<u64>,
+    #[cfg(test)]
+    pub(super) max_file_bytes: Option<u64>,
 }
 
 impl LogWriter {
@@ -83,6 +85,8 @@ impl LogWriter {
             discarded: 0,
             #[cfg(test)]
             blocked_deletes: BTreeSet::new(),
+            #[cfg(test)]
+            max_file_bytes: None,
         })
     }
 
@@ -132,12 +136,7 @@ impl LogWriter {
         record.push(code);
         record.extend_from_slice(&length.to_be_bytes());
         record.extend_from_slice(bytes);
-        let write_result = self
-            .current
-            .as_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
-            .write_all(&record);
-        if let Err(error) = write_result {
+        if let Err(error) = self.write_record(&record) {
             self.rollback_append(u64::from(length));
             return Err(error);
         }
@@ -236,7 +235,7 @@ impl LogWriter {
             .open(self.directory.join(staging_name(next_end)))?;
         self.current = Some(file);
         self.staged = Some(next_end);
-        #[cfg(all(test, unix))]
+        #[cfg(test)]
         run_after_rotate();
         Ok(())
     }
@@ -262,18 +261,18 @@ impl LogWriter {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 thread_local! {
     static AFTER_ROTATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn set_after_rotate(hook: Box<dyn FnOnce()>) {
     AFTER_ROTATE.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_after_rotate() {
     let hook = AFTER_ROTATE.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -281,7 +280,7 @@ fn run_after_rotate() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod rotate_tests;
 #[cfg(test)]
 mod tests;

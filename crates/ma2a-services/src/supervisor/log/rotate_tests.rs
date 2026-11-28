@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex};
 
 use ma2a_core::service::{Channel, LogFrom, LogWindow};
-use rustix::process::{Resource, Signal, getrlimit, setrlimit};
 
 use super::{LogWriter, read, set_after_rotate, window};
 
@@ -26,31 +25,14 @@ impl Drop for TempDirectory {
     }
 }
 
-fn with_file_size_limit<T>(limit: u64, write: impl FnOnce() -> T) -> Result<T, std::io::Error> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let _caught = runtime.block_on(async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-            Signal::XFSZ.as_raw(),
-        ))
-    })?;
-    let previous = getrlimit(Resource::Fsize);
-    let mut lowered = previous;
-    lowered.current = Some(limit);
-    setrlimit(Resource::Fsize, lowered)?;
-    let result = write();
-    setrlimit(Resource::Fsize, previous)?;
-    Ok(result)
-}
-
 #[test]
 fn reader_between_rotation_and_failed_first_write_never_sees_invalid_cursor() -> TestResult {
     let directory = TempDirectory::new("rotate-visibility")?;
     let mut writer = LogWriter::create(&directory.0, 1_048_576)?;
 
     // Fail once on an empty log so the next append rotates at cursor 4.
-    let first_fail = with_file_size_limit(4, || writer.append(Channel::Output, b"aaaa"))?;
+    writer.max_file_bytes = Some(4);
+    let first_fail = writer.append(Channel::Output, b"aaaa");
     assert!(first_fail.is_err());
 
     let seen_empty = Arc::new(Mutex::new(None));
@@ -60,8 +42,9 @@ fn reader_between_rotation_and_failed_first_write_never_sees_invalid_cursor() ->
         *seen_empty_hook.lock().unwrap() = Some(window(&dir_empty));
     }));
 
-    let second_fail = with_file_size_limit(4, || writer.append(Channel::Output, b"bbbb"))?;
+    let second_fail = writer.append(Channel::Output, b"bbbb");
     assert!(second_fail.is_err());
+    writer.max_file_bytes = None;
 
     let seen = seen_empty
         .lock()
@@ -82,7 +65,8 @@ fn reader_between_rotation_and_failed_first_write_never_sees_invalid_cursor() ->
     let mut populated = LogWriter::create(&populated_dir.0, 1_048_576)?;
     assert_eq!(populated.append(Channel::Output, b"head")?, 4);
     populated.sync()?;
-    let lost_first = with_file_size_limit(14, || populated.append(Channel::Output, b"lost"))?;
+    populated.max_file_bytes = Some(14);
+    let lost_first = populated.append(Channel::Output, b"lost");
     assert!(lost_first.is_err());
 
     let seen_populated = Arc::new(Mutex::new(None));
@@ -91,8 +75,10 @@ fn reader_between_rotation_and_failed_first_write_never_sees_invalid_cursor() ->
     set_after_rotate(Box::new(move || {
         *seen_pop_hook.lock().unwrap() = Some(window(&dir_pop));
     }));
-    let lost_second = with_file_size_limit(4, || populated.append(Channel::Output, b"more"))?;
+    populated.max_file_bytes = Some(4);
+    let lost_second = populated.append(Channel::Output, b"more");
     assert!(lost_second.is_err());
+    populated.max_file_bytes = None;
 
     let seen_pop = seen_populated
         .lock()

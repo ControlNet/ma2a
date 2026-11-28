@@ -101,7 +101,7 @@ impl Shared {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let appended = log.append(channel, bytes);
         let window = log.window();
-        #[cfg(all(test, unix))]
+        #[cfg(test)]
         run_before_publish(self);
         if appended.is_ok() {
             self.publish_window(window);
@@ -199,21 +199,21 @@ pub async fn supervise(launch: Launch) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 type BeforePublish = Box<dyn FnOnce(&Shared)>;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 thread_local! {
     static BEFORE_PUBLISH: std::cell::RefCell<Option<BeforePublish>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn set_before_publish(hook: BeforePublish) {
     BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_before_publish(shared: &Shared) {
     let hook = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -221,6 +221,6 @@ fn run_before_publish(shared: &Shared) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;

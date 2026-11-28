@@ -1,7 +1,6 @@
 use std::sync::{Arc, mpsc as std_mpsc};
 
 use ma2a_core::service::{Channel, FrameKind, LogFrom, MAX_DATA_CHUNK_LEN, ProcessId, ProcessSpec};
-use rustix::process::{Resource, Signal, getrlimit, setrlimit};
 
 use super::*;
 use crate::{
@@ -53,17 +52,11 @@ async fn failed_writes_do_not_wake_output_watchers_until_record_or_exit_persists
     let mut watcher = shared.output.subscribe();
     assert!(!watcher.has_changed()?);
 
-    let _caught = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-        Signal::XFSZ.as_raw(),
-    ))?;
-    let previous = getrlimit(Resource::Fsize);
-    let mut lowered = previous;
-    lowered.current = Some(4);
-    setrlimit(Resource::Fsize, lowered)?;
+    shared.log.lock().unwrap().max_file_bytes = Some(4);
     for _ in 0..5 {
         shared.append(Channel::Output, b"aaaa");
     }
-    setrlimit(Resource::Fsize, previous)?;
+    shared.log.lock().unwrap().max_file_bytes = None;
 
     assert!(!watcher.has_changed()?);
     assert_eq!(*watcher.borrow(), LogWindow::new(0, 0));
@@ -149,17 +142,11 @@ async fn failed_write_with_unremovable_empty_segment_keeps_window_valid_and_mono
     let watcher = shared.output.subscribe();
     assert!(!watcher.has_changed()?);
 
-    let _caught = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-        Signal::XFSZ.as_raw(),
-    ))?;
-    let previous = getrlimit(Resource::Fsize);
-    let mut lowered = previous;
-    lowered.current = Some(4);
-    setrlimit(Resource::Fsize, lowered)?;
+    shared.log.lock().unwrap().max_file_bytes = Some(4);
     shared.append(Channel::Output, b"aaaa");
     shared.log.lock().unwrap().blocked_deletes.insert(4);
     shared.append(Channel::Output, b"bbbb");
-    setrlimit(Resource::Fsize, previous)?;
+    shared.log.lock().unwrap().max_file_bytes = None;
 
     let window = *shared.output.borrow();
     assert!(window.first_available <= window.end, "{window:?}");

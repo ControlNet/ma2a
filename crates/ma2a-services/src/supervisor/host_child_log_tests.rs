@@ -29,20 +29,6 @@ impl Drop for TempDirectory {
     }
 }
 
-fn with_file_size_limit<T>(limit: u64, write: impl FnOnce() -> T) -> TestResult<T> {
-    use rustix::process::{Resource, Signal, getrlimit, setrlimit};
-    let _caught = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-        Signal::XFSZ.as_raw(),
-    ))?;
-    let previous = getrlimit(Resource::Fsize);
-    let mut lowered = previous;
-    lowered.current = Some(limit);
-    setrlimit(Resource::Fsize, lowered)?;
-    let result = write();
-    setrlimit(Resource::Fsize, previous)?;
-    Ok(result)
-}
-
 async fn read_attachment(reader: &mut ReadEnd) -> TestResult<(u64, Option<u64>, SupervisorStatus)> {
     assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
     let mut data_bytes = 0_u64;
@@ -112,7 +98,9 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
     // When: a chunk commits, the next chunk hits a short write and rolls back, writing resumes,
     // and the child exits.
     shared.append(Channel::Output, b"result: should ");
-    with_file_size_limit(27, || shared.append(Channel::Output, b"never "))?;
+    shared.log.lock().unwrap().max_file_bytes = Some(27);
+    shared.append(Channel::Output, b"never ");
+    shared.log.lock().unwrap().max_file_bytes = None;
     shared.append(Channel::Output, b"commit\n");
     shared.sync_log().await;
     shared

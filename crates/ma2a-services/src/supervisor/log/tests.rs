@@ -235,27 +235,6 @@ fn finish_syncs_gap_marker_directory_entry() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
-fn with_file_size_limit<T>(limit: u64, write: impl FnOnce() -> T) -> Result<T, std::io::Error> {
-    use rustix::process::{Resource, Signal, getrlimit, setrlimit};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let _caught = runtime.block_on(async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-            Signal::XFSZ.as_raw(),
-        ))
-    })?;
-    let previous = getrlimit(Resource::Fsize);
-    let mut lowered = previous;
-    lowered.current = Some(limit);
-    setrlimit(Resource::Fsize, lowered)?;
-    let result = write();
-    setrlimit(Resource::Fsize, previous)?;
-    Ok(result)
-}
-
-#[cfg(unix)]
 #[test]
 fn unremovable_empty_segment_stays_bounded_and_recovers_with_exact_cursor() -> TestResult {
     // Given: a writer whose uncommitted 0.seg cannot be deleted when its first write fails.
@@ -264,12 +243,12 @@ fn unremovable_empty_segment_stays_bounded_and_recovers_with_exact_cursor() -> T
     writer.blocked_deletes.insert(0);
 
     // When: 10 appends fail on the first record while 0.seg cannot be removed.
-    with_file_size_limit(4, || {
-        for _ in 0..10 {
-            let failed = writer.append(Channel::Output, b"aaaa");
-            assert!(failed.is_err(), "{failed:?}");
-        }
-    })?;
+    writer.max_file_bytes = Some(4);
+    for _ in 0..10 {
+        let failed = writer.append(Channel::Output, b"aaaa");
+        assert!(failed.is_err(), "{failed:?}");
+    }
+    writer.max_file_bytes = None;
 
     // Then: at most one empty staged file remains on disk, unpublished.
     let mut entries = std::fs::read_dir(&directory.0)?
