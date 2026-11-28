@@ -8,7 +8,7 @@ Every command carries `version: 1`. The Runtime reads and validates that field b
 
 ## Bounds
 
-- Request: 16,384 encoded bytes
+- Request: 16,384 encoded bytes (81,920 encoded bytes for `agent_task_submit` and `agent_task_send`, so every valid 12 KiB Agent message fits after JSON escaping)
 - Response frame: 65,536 encoded bytes
 - SSE event data: 16,384 encoded bytes
 - General text: 4,096 UTF-8 bytes, with narrower field-specific limits

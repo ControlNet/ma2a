@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, LOCAL_API_VERSION, MAX_LOCAL_REQUEST_BYTES,
+    AgentCommand, ApiError, LOCAL_API_VERSION, MAX_LOCAL_AGENT_REQUEST_BYTES,
+    MAX_LOCAL_REQUEST_BYTES,
     codec_fields::{encode_hex, number},
     commands::{Command, CommandKind},
     strict_json,
@@ -10,8 +11,17 @@ use super::{
 #[path = "codec/parse.rs"]
 mod parse;
 
+pub(crate) const fn request_limit(command: &Command) -> usize {
+    match &command.kind {
+        CommandKind::Agent(AgentCommand::Submit(..) | AgentCommand::Send(..)) => {
+            MAX_LOCAL_AGENT_REQUEST_BYTES
+        }
+        _ => MAX_LOCAL_REQUEST_BYTES,
+    }
+}
+
 pub(crate) fn decode_request(input: &[u8]) -> Result<Command, ApiError> {
-    if input.len() > MAX_LOCAL_REQUEST_BYTES {
+    if input.len() > MAX_LOCAL_AGENT_REQUEST_BYTES {
         return Err(ApiError::invalid_input());
     }
     let document = strict_json::decode_root_object(input)?;
@@ -26,7 +36,11 @@ pub(crate) fn decode_request(input: &[u8]) -> Result<Command, ApiError> {
     if document.duplicate_member {
         return Err(ApiError::invalid_input());
     }
-    parse::command(&object)
+    let command = parse::command(&object)?;
+    if input.len() > request_limit(&command) {
+        return Err(ApiError::invalid_input());
+    }
+    Ok(command)
 }
 
 pub(crate) fn fingerprint(command: &Command) -> Result<[u8; 32], ApiError> {
@@ -40,7 +54,7 @@ pub(crate) fn encode_request(command: &Command) -> Result<Vec<u8>, ApiError> {
     let object = value.as_object_mut().ok_or_else(ApiError::invalid_input)?;
     object.insert("version".to_owned(), json!(LOCAL_API_VERSION));
     let encoded = serde_json::to_vec(&value).map_err(|_| ApiError::invalid_input())?;
-    if encoded.len() > MAX_LOCAL_REQUEST_BYTES {
+    if encoded.len() > request_limit(command) {
         Err(ApiError::invalid_input())
     } else {
         Ok(encoded)

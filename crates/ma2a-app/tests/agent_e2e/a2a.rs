@@ -532,6 +532,58 @@ fn remote_waiting_prompt(adapter: &Adapter, worker: &str) -> TestResult {
     Ok(())
 }
 
+/// A local tab-heavy TSV and a compact message of the same decoded size both succeed for
+/// submit and continuation on the same healthy Agent.
+fn local_tab_heavy_messages_match_compact_messages(adapter: &Adapter, lead: &str) -> TestResult {
+    let row = ["x"; 16].join("\t");
+    let tsv = vec![row; 350].join("\n");
+    let compact = "a".repeat(tsv.len());
+    assert_eq!(tsv.len(), compact.len());
+    assert!(tsv.len() < ma2a_core::service::MAX_MESSAGE_BYTES);
+    assert!(
+        serde_json::to_string(&tsv)?.len() > ma2a_runtime::api::MAX_LOCAL_REQUEST_BYTES,
+        "TSV fixture must exceed the 16 KiB JSON request bound once escaped"
+    );
+
+    for (label, body) in [("compact", &compact), ("tsv", &tsv)] {
+        let submitted = adapter.result(
+            (lead, "SendMessage"),
+            &message(&format!("m-submit-{label}"), &format!("echo {body}")),
+        )?;
+        assert_eq!(
+            text(&submitted, "/task/status/state"),
+            "TASK_STATE_COMPLETED",
+            "{label}: {submitted}"
+        );
+        assert_eq!(
+            text(&submitted, "/task/status/message/parts/0/text"),
+            *body,
+            "{label} submit result mismatch"
+        );
+
+        let asked = adapter.result(
+            (lead, "SendMessage"),
+            &message(&format!("m-ask-tsv-{label}"), "ask reply?"),
+        )?;
+        let task_id = text(&asked, "/task/id");
+        let continued = adapter.result(
+            (lead, "SendMessage"),
+            &continuing(&format!("m-cont-{label}"), body, &task_id),
+        )?;
+        assert_eq!(
+            text(&continued, "/task/status/state"),
+            "TASK_STATE_COMPLETED",
+            "{label}: {continued}"
+        );
+        assert_eq!(
+            text(&continued, "/task/status/message/parts/0/text"),
+            format!("reply? {body}"),
+            "{label} continuation result mismatch"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a2a_clients_use_local_and_remote_agents() -> TestResult {
     let lab = AgentLab::start("a2a")?;
@@ -540,6 +592,7 @@ fn a2a_clients_use_local_and_remote_agents() -> TestResult {
     let routes = ("/agents/lead", worker.as_str());
     cards_and_access(&adapter, routes)?;
     send_replay_and_continue(&adapter, routes.0)?;
+    local_tab_heavy_messages_match_compact_messages(&adapter, routes.0)?;
     history_limits(&adapter, routes.0)?;
     stream_get_and_list(&adapter, &lab, routes)?;
     local_artifact(&adapter, &lab, routes.0)?;

@@ -31,7 +31,7 @@ pub(super) async fn handle_connection(
     // Windows names a pipe client only once something was read from the pipe, so the request is
     // read, within its bound, before the caller's account is checked; nothing is decoded or
     // answered until it is.
-    let frame = read_frame(&mut stream, api::MAX_LOCAL_REQUEST_BYTES).await?;
+    let frame = read_frame(&mut stream, api::MAX_LOCAL_AGENT_REQUEST_BYTES).await?;
     platform::authorize(&stream, &context.paths)?;
     if let Ok(command) = api::decode_command(&frame.payload)
         && upgrades(class, &command)

@@ -77,10 +77,17 @@ impl LocalApiClient {
     }
 
     async fn roundtrip(&self, command: &Command) -> Result<Vec<u8>, IpcError> {
-        self.roundtrip_payload(&api::encode_command(command)?).await
+        let payload = api::encode_command(command)?;
+        self.roundtrip_bounded(&payload, api::request_limit(command))
+            .await
     }
 
     async fn roundtrip_payload(&self, payload: &[u8]) -> Result<Vec<u8>, IpcError> {
+        self.roundtrip_bounded(payload, api::MAX_LOCAL_REQUEST_BYTES)
+            .await
+    }
+
+    async fn roundtrip_bounded(&self, payload: &[u8], maximum: usize) -> Result<Vec<u8>, IpcError> {
         let correlation = NEXT_CORRELATION.fetch_add(1, Ordering::Relaxed);
         let mut stream = platform::connect(&self.paths).await?;
         write_frame(
@@ -88,7 +95,7 @@ impl LocalApiClient {
             FrameRef {
                 correlation,
                 payload,
-                maximum: api::MAX_LOCAL_REQUEST_BYTES,
+                maximum,
             },
         )
         .await?;

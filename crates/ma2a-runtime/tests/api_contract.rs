@@ -255,6 +255,70 @@ fn rejects_oversize_input_before_parsing_or_callbacks() {
 }
 
 #[test]
+fn agent_message_commands_accept_escaped_messages_up_to_agent_bound() {
+    // Given: a tab-heavy TSV (~11 KiB decoded, >16 KiB JSON-escaped) and a worst-case 12 KiB
+    // control-character message (~74 KiB JSON-escaped), both valid AgentMessage payloads.
+    let row = format!("{}\n", vec!["x"; 16].join("\t"));
+    let tsv = row.repeat(350);
+    let worst = "\x01".repeat(ma2a_core::service::MAX_MESSAGE_BYTES);
+    for content in [tsv, worst] {
+        assert!(
+            ma2a_core::service::AgentMessage::text(ma2a_core::service::MessageRole::User, &content)
+                .is_ok()
+        );
+        let submit = serde_json::json!({
+            "version": 1,
+            "operation": "agent_task_submit",
+            "request_id": REQUEST_ID,
+            "agent": "reviewer",
+            "message": {"role": "user", "parts": [{"kind": "text", "content": content}]},
+        })
+        .to_string();
+        assert!(submit.len() > MAX_LOCAL_REQUEST_BYTES);
+        let send = serde_json::json!({
+            "version": 1,
+            "operation": "agent_task_send",
+            "request_id": REQUEST_ID,
+            "task_id": PROCESS_ID,
+            "message": {"role": "user", "parts": [{"kind": "text", "content": content}]},
+        })
+        .to_string();
+        assert!(send.len() > MAX_LOCAL_REQUEST_BYTES);
+
+        // When / Then: both submit and continuation decode and re-encode cleanly.
+        for request in [submit, send] {
+            let decoded =
+                decode_command(request.as_bytes()).expect("valid agent message must decode");
+            let encoded = encode_command(&decoded).expect("valid agent message must encode");
+            assert_eq!(decode_command(&encoded), Ok(decoded));
+        }
+    }
+
+    // Non-agent commands still obey the 16 KiB request bound.
+    let padded_status = format!(
+        r#"{{"version":1,"operation":"status"}}{}"#,
+        " ".repeat(MAX_LOCAL_REQUEST_BYTES)
+    );
+    let mut boundary = BoundaryProbe::default();
+    let error = dispatch_request(padded_status.as_bytes(), &mut boundary)
+        .expect_err("oversized non-agent command must fail");
+    assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
+    assert_eq!(boundary.state_reads, 0);
+    assert_eq!(boundary.mutations, 0);
+
+    // Agent message commands remain bounded by MAX_LOCAL_AGENT_REQUEST_BYTES.
+    let padded_submit = format!(
+        r#"{{"version":1,"operation":"agent_task_submit","request_id":"{REQUEST_ID}","agent":"reviewer","message":{{"role":"user","parts":[{{"kind":"text","content":"hi"}}]}}}}{}"#,
+        " ".repeat(ma2a_runtime::api::MAX_LOCAL_AGENT_REQUEST_BYTES)
+    );
+    let error = dispatch_request(padded_submit.as_bytes(), &mut boundary)
+        .expect_err("agent submit past agent request bound must fail");
+    assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
+    assert_eq!(boundary.state_reads, 0);
+    assert_eq!(boundary.mutations, 0);
+}
+
+#[test]
 fn freezes_version_variants_gap_policy_and_schema_hash() {
     assert_eq!(LOCAL_API_VERSION, 1);
     assert_eq!(COMMAND_NAMES.len(), 59);

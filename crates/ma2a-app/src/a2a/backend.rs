@@ -56,11 +56,14 @@ impl Refusal {
 }
 
 impl From<crate::AppError> for Refusal {
-    /// A refusal the Runtime named keeps its name; any other local failure is the Runtime
-    /// being unavailable.
+    /// A refusal the Runtime or local API codec named keeps its name; any other local failure
+    /// is the Runtime being unavailable.
     fn from(error: crate::AppError) -> Self {
         match error {
             crate::AppError::Rejected(name, _) => Self(name),
+            crate::AppError::Ipc(ma2a_runtime::ipc::IpcError::Api(error)) => {
+                Self::named(error.code().name())
+            }
             _ => Self::named("unavailable"),
         }
     }

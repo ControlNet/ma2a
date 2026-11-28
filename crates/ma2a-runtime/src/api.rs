@@ -42,6 +42,7 @@ pub use agent_views::{
     AgentView, details_value as agent_task_details_value, event_value as agent_event_value,
     summary_value as agent_task_value,
 };
+pub(crate) use codec::request_limit;
 pub(crate) use codec_agents::AgentCommand;
 pub(crate) use codec_hosted::HostedCommand;
 pub(crate) use codec_processes::ProcessCommand;
@@ -80,6 +81,9 @@ pub use snapshot_state::{ClientSnapshotState, NetworkSnapshotState, SnapshotStat
 pub const LOCAL_API_VERSION: u16 = 1;
 /// Maximum encoded request size before parsing.
 pub const MAX_LOCAL_REQUEST_BYTES: usize = 16_384;
+/// Maximum encoded request size for `agent_task_submit` and `agent_task_send`, large enough
+/// for any valid 12 KiB `AgentMessage` even under worst-case JSON escaping.
+pub const MAX_LOCAL_AGENT_REQUEST_BYTES: usize = 81_920;
 /// Maximum encoded response frame size; complete snapshots may span ordered frames.
 pub const MAX_LOCAL_RESPONSE_BYTES: usize = 65_536;
 /// Maximum encoded SSE event data size.
