@@ -153,15 +153,24 @@ impl Repository {
         (now_ms, grace_ms): (u64, u64),
     ) -> Result<Committed<Vec<AgentTaskId>>, StoreError> {
         let transaction = self.immediate()?;
-        let due: Vec<(Vec<u8>, u8)> = {
+        // Clamp future cancellation stamps down to `now_ms` so a wall-clock rollback cannot
+        // stretch the grace period beyond `grace_ms`.
+        transaction.execute(
+            "UPDATE agent_tasks SET cancel_requested_at_ms = ?1
+             WHERE state IN (1, 2) AND cancel_requested_at_ms IS NOT NULL
+             AND cancel_requested_at_ms > ?1",
+            params![now_ms],
+        )?;
+        let due: Vec<(Vec<u8>, u8)> = if let Some(cutoff) = now_ms.checked_sub(grace_ms) {
             let mut statement = transaction.prepare(
                 "SELECT task_id, cancel_reason FROM agent_tasks WHERE state IN (1, 2)
-                 AND cancel_requested_at_ms IS NOT NULL AND cancel_requested_at_ms + ?1 <= ?2",
+                 AND cancel_requested_at_ms IS NOT NULL AND cancel_requested_at_ms <= ?1",
             )?;
-            let rows = statement.query_map(params![grace_ms, now_ms], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
+            let rows =
+                statement.query_map(params![cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
         };
         let mut ended = Vec::with_capacity(due.len());
         for (id, reason) in due {

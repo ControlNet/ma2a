@@ -155,7 +155,7 @@ impl AgentManager {
     }
 
     /// Ends every task whose instance did not confirm its cancellation in time.
-    async fn expire_cancels(&self) {
+    pub(in crate::agents) async fn expire_cancels(&self) {
         let now_ms = self.now_ms();
         let ended = self
             .store(move |repository| repository.expire_agent_cancels((now_ms, CANCEL_GRACE_MS)))

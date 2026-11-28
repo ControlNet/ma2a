@@ -21,6 +21,9 @@ mod tools;
 mod watch;
 
 #[cfg(test)]
+#[path = "agents/tests/cancel_expiry.rs"]
+mod cancel_expiry_tests;
+#[cfg(test)]
 #[path = "agents/tests/link.rs"]
 mod link_tests;
 #[cfg(test)]
@@ -75,6 +78,9 @@ struct Coordination {
     listeners: HashMap<AgentTaskId, Vec<CancellationToken>>,
     /// Per-Agent lock serializing lifecycle changes through process termination.
     lifecycle: HashMap<AgentId, Weak<tokio::sync::Mutex<()>>>,
+    /// Last usable wall-clock reading paired with its monotonic instant, so a failing clock
+    /// still advances timestamps monotonically instead of stalling at zero.
+    clock_anchor: Option<(u64, tokio::time::Instant)>,
 }
 
 #[derive(Debug)]
@@ -167,12 +173,23 @@ impl AgentManager {
     }
 
     fn now_ms(&self) -> u64 {
-        self.0
+        let wall = self
+            .0
             .clock
             .now_ms()
             .ok()
-            .and_then(|now| u64::try_from(now).ok())
-            .unwrap_or(0)
+            .and_then(|now| u64::try_from(now).ok());
+        let monotonic = tokio::time::Instant::now();
+        let mut coordination = self.coordination();
+        if let Some(wall) = wall {
+            coordination.clock_anchor = Some((wall, monotonic));
+            return wall;
+        }
+        let (base, since) = *coordination.clock_anchor.get_or_insert((0, monotonic));
+        drop(coordination);
+        let elapsed = u64::try_from(monotonic.saturating_duration_since(since).as_millis())
+            .unwrap_or(u64::MAX);
+        base.saturating_add(elapsed).min(i64::MAX.cast_unsigned())
     }
 
     /// Wakes every link, watcher, and waiter to re-read durable state.
