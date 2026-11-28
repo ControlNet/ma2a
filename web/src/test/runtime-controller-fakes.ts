@@ -1,6 +1,7 @@
 import { vi } from "vitest"
 
 import type { RuntimeApiClient, RuntimeEventCallbacks } from "../api/client"
+import type { SpaceDetails } from "../api/codec"
 import {
   RuntimeController,
   type RuntimeControllerCallbacks,
@@ -112,5 +113,35 @@ export function fakeClient(fetchSnapshot: RuntimeApiClient["fetchSnapshot"]): {
 export async function flushRecovery(): Promise<void> {
   for (let continuation = 0; continuation < 4; continuation += 1) {
     await Promise.resolve()
+  }
+}
+
+export function spaceDetailFixture(index: number): SpaceDetails {
+  return {
+    revision: 10,
+    space: {
+      space_id: index.toString(16).padStart(64, "0"),
+      name: `Space ${index}`,
+      member_count: 1,
+      generation: 1,
+      chain_hash: "aa".repeat(32),
+      revoked_count: 0,
+    },
+    members: [
+      {
+        endpoint_id: "bb".repeat(32),
+        label: "peer",
+        echo: true,
+        relay_provider: false,
+        files_read: false,
+        files_write: false,
+        exec: false,
+        shell: false,
+        proxy: false,
+        process: false,
+        agent: false,
+        service: false,
+      },
+    ],
   }
 }

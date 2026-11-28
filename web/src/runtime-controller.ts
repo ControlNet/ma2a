@@ -5,14 +5,12 @@ import {
   RuntimeStateCoordinator,
   type StampedRuntimeSnapshot,
 } from "./api/client"
-import type { SpaceDetails } from "./api/codec"
 import {
   browserRetryScheduler,
-  detailMatchesSpace,
   isSnapshotAtLeast,
-  pruneStaleDetails,
   RetryBackoff,
   type RuntimeRetryScheduler,
+  SpaceDetailLoader,
 } from "./runtime-controller-support"
 import { runtimeViewFromSnapshot } from "./runtime-view"
 import type { ConnectionState, RuntimeViewData } from "./view-model"
@@ -48,12 +46,7 @@ export class RuntimeController {
   private refreshQueued = false
   private offline = false
   private stopped = false
-  private detailsPaused = false
-  private readonly details = new Map<string, SpaceDetails>()
-  private readonly failedDetails = new Set<string>()
-  private detailEpoch = 0
-  private detailWorkers = 0
-  private readonly detailPending = new Set<string>()
+  private readonly detailLoader = new SpaceDetailLoader()
 
   constructor(
     private readonly callbacks: RuntimeControllerCallbacks,
@@ -103,7 +96,7 @@ export class RuntimeController {
     }
     this.recoveryPending = true
     this.retries.cancel()
-    if (!this.offline) this.retries.armGrace(UNCERTAIN_GRACE_MS)
+    if (!this.offline && this.latest !== undefined) this.retries.armGrace(UNCERTAIN_GRACE_MS)
     try {
       await this.coordinator.resyncRequired()
     } finally {
@@ -140,7 +133,12 @@ export class RuntimeController {
   private emit(connection: ConnectionState): void {
     if (this.latest === undefined) return
     this.callbacks.onRuntime(
-      runtimeViewFromSnapshot(this.latest.snapshot, connection, this.details, this.failedDetails),
+      runtimeViewFromSnapshot(
+        this.latest.snapshot,
+        connection,
+        this.detailLoader.details,
+        this.detailLoader.failed,
+      ),
     )
   }
 
@@ -149,10 +147,9 @@ export class RuntimeController {
     if (this.latest !== undefined && this.latest.bootId !== stamped.bootId) this.clearDetails()
     const { snapshot } = stamped
     this.latest = stamped
-    pruneStaleDetails(this.details, snapshot.spaces)
-    this.failedDetails.clear()
+    this.detailLoader.prune(snapshot.spaces)
     this.offline = false
-    this.detailsPaused = false
+    this.detailLoader.paused = false
     this.retries.cancelAll()
     if (stamped.csrfCookie !== undefined) this.callbacks.onCsrfCookie?.(stamped.csrfCookie)
     this.emit("online")
@@ -173,11 +170,16 @@ export class RuntimeController {
       this.dropEvents()
       this.clearDetails()
       if (allowBackoff && this.retries.scheduleResync(() => void this.refresh())) {
-        this.detailsPaused = true
+        this.detailLoader.paused = true
         this.retries.armGrace(UNCERTAIN_GRACE_MS)
       } else {
         void this.refresh()
       }
+    }
+    const refuse = (): void => {
+      this.dropEvents()
+      this.scheduleRetry()
+      this.retries.armGrace(UNCERTAIN_GRACE_MS)
     }
     this.closeEvents = this.client.subscribe(
       snapshot.revision,
@@ -192,7 +194,7 @@ export class RuntimeController {
           void this.refresh()
         }),
         onResyncRequired: guard(() => resync(true)),
-        onDisconnect: guard(() => (opened ? resync(false) : this.scheduleRetry())),
+        onDisconnect: guard(() => (opened ? resync(false) : refuse())),
         onPayloadError: (error) => {
           if (isActive()) this.handleError(error)
         },
@@ -202,63 +204,25 @@ export class RuntimeController {
   }
 
   private clearDetails(): void {
-    this.detailEpoch += 1
-    this.details.clear()
-    this.failedDetails.clear()
+    this.detailLoader.clear()
   }
 
   private publishDetails(): void {
     if (!this.stopped && !this.offline) {
-      this.emit(this.coordinator.currentState().kind === "uncertain" ? "uncertain" : "online")
+      this.emit(this.retries.isUncertain ? "uncertain" : "online")
     }
   }
 
   private loadDetails(): void {
-    const latestSnapshot = this.latest?.snapshot
-    if (this.stopped || this.detailsPaused || latestSnapshot === undefined) return
-    for (const space of latestSnapshot.spaces) {
-      if (this.detailWorkers >= 4) break
-      const key = `${this.detailEpoch}:${space.space_id}:${space.chain_hash}`
-      if (
-        this.details.has(space.space_id) ||
-        this.failedDetails.has(space.space_id) ||
-        this.detailPending.has(key)
-      )
-        continue
-      const epoch = this.detailEpoch
-      const currentSpace = () =>
-        this.latest?.snapshot.spaces.find((item) => item.space_id === space.space_id)
-      this.detailWorkers += 1
-      this.detailPending.add(key)
-      void this.client
-        .fetchSpaceDetails(space.space_id)
-        .then((detail) => {
-          if (this.stopped || epoch !== this.detailEpoch) return
-          const current = currentSpace()
-          if (current === undefined || current.chain_hash !== space.chain_hash) return
-          if (!detailMatchesSpace(detail, current)) {
-            this.failedDetails.add(space.space_id)
-            this.callbacks.onError(
-              new Error("Space membership changed while loading; refresh to retry."),
-            )
-            return
-          }
-          this.details.set(space.space_id, detail)
-        })
-        .catch((error: unknown) => {
-          if (this.stopped || epoch !== this.detailEpoch) return
-          if (currentSpace()?.chain_hash !== space.chain_hash) return
-          this.failedDetails.add(space.space_id)
-          this.handleError(error)
-        })
-        .finally(() => {
-          this.detailWorkers -= 1
-          this.detailPending.delete(key)
-          if (this.stopped || this.offline) return
-          if (epoch === this.detailEpoch) this.publishDetails()
-          this.loadDetails()
-        })
-    }
+    this.detailLoader.load({
+      isStopped: () => this.stopped,
+      isOffline: () => this.offline,
+      currentSpaces: () => this.latest?.snapshot.spaces,
+      fetchDetail: (spaceId) => this.client.fetchSpaceDetails(spaceId),
+      onMembershipError: (error) => this.callbacks.onError(error),
+      onError: (error) => this.handleError(error),
+      onSettled: () => this.publishDetails(),
+    })
   }
 
   /**

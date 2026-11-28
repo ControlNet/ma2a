@@ -20,6 +20,7 @@ export class RetryBackoff {
   private cancelTimer: (() => void) | undefined
   private cancelGrace: (() => void) | undefined
   private graceArmed = false
+  private graceExpired = false
   private retryAttempt = 0
   private resyncStreak = 0
   private streamOpenedAt: number | undefined
@@ -29,11 +30,16 @@ export class RetryBackoff {
     private readonly onGrace: () => void = () => undefined,
   ) {}
 
+  get isUncertain(): boolean {
+    return this.graceExpired
+  }
+
   armGrace(delayMs: number): void {
     if (this.graceArmed) return
     this.graceArmed = true
     this.cancelGrace = this.scheduler.schedule(delayMs, () => {
       this.cancelGrace = undefined
+      this.graceExpired = true
       this.onGrace()
     })
   }
@@ -42,6 +48,7 @@ export class RetryBackoff {
     this.cancelGrace?.()
     this.cancelGrace = undefined
     this.graceArmed = false
+    this.graceExpired = false
   }
 
   cancel(): void {
@@ -138,4 +145,82 @@ export function retryDelayMs(attempt: number, hasSnapshot: boolean): number | un
   return hasSnapshot
     ? RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]
     : RETRY_DELAYS_MS[attempt]
+}
+
+export type SpaceDetailLoaderOptions = {
+  readonly isStopped: () => boolean
+  readonly isOffline: () => boolean
+  readonly currentSpaces: () => readonly RuntimeSnapshot["spaces"][number][] | undefined
+  readonly fetchDetail: (spaceId: string) => Promise<SpaceDetails>
+  readonly onMembershipError: (error: Error) => void
+  readonly onError: (error: unknown) => void
+  readonly onSettled: () => void
+}
+
+export class SpaceDetailLoader {
+  readonly details = new Map<string, SpaceDetails>()
+  readonly failed = new Set<string>()
+  paused = false
+  private epoch = 0
+  private workers = 0
+  private readonly pending = new Set<string>()
+
+  clear(): void {
+    this.epoch += 1
+    this.details.clear()
+    this.failed.clear()
+  }
+
+  prune(spaces: readonly RuntimeSnapshot["spaces"][number][]): void {
+    pruneStaleDetails(this.details, spaces)
+    this.failed.clear()
+  }
+
+  load(options: SpaceDetailLoaderOptions): void {
+    const spaces = options.currentSpaces()
+    if (options.isStopped() || options.isOffline() || this.paused || spaces === undefined) return
+    for (const space of spaces) {
+      if (this.workers >= 4) break
+      const key = `${this.epoch}:${space.space_id}:${space.chain_hash}`
+      if (
+        this.details.has(space.space_id) ||
+        this.failed.has(space.space_id) ||
+        this.pending.has(key)
+      )
+        continue
+      const epoch = this.epoch
+      const currentSpace = () =>
+        options.currentSpaces()?.find((item) => item.space_id === space.space_id)
+      this.workers += 1
+      this.pending.add(key)
+      void options
+        .fetchDetail(space.space_id)
+        .then((detail) => {
+          if (options.isStopped() || epoch !== this.epoch) return
+          const current = currentSpace()
+          if (current === undefined || current.chain_hash !== space.chain_hash) return
+          if (!detailMatchesSpace(detail, current)) {
+            this.failed.add(space.space_id)
+            options.onMembershipError(
+              new Error("Space membership changed while loading; refresh to retry."),
+            )
+            return
+          }
+          this.details.set(space.space_id, detail)
+        })
+        .catch((error: unknown) => {
+          if (options.isStopped() || epoch !== this.epoch) return
+          if (currentSpace()?.chain_hash !== space.chain_hash) return
+          this.failed.add(space.space_id)
+          options.onError(error)
+        })
+        .finally(() => {
+          this.workers -= 1
+          this.pending.delete(key)
+          if (options.isStopped() || options.isOffline()) return
+          if (epoch === this.epoch) options.onSettled()
+          this.load(options)
+        })
+    }
+  }
 }
