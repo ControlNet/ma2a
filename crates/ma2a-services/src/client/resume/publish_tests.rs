@@ -59,29 +59,30 @@ async fn prepared_partial(destination: &Path, payload: &[u8]) -> TestResult<Part
     Ok(partial)
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn finish_syncs_destination_and_source_directories_after_rename_before_success() -> TestResult
-{
-    let dir = TempDir::new("order")?;
-    let destination = dir.path().join("report");
-    let sidecar = sidecar_path(&destination)?;
-    let payload = b"published-and-synced";
-    let partial = prepared_partial(&destination, payload).await?;
+struct OrderSync<'a> {
+    order: &'a Arc<Mutex<Vec<&'static str>>>,
+    event_tx: &'a mpsc::Sender<&'static str>,
+    release_rx: Mutex<mpsc::Receiver<()>>,
+}
 
-    let (event_tx, event_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
-    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
-    let (checked_tx, checked_rx) = mpsc::channel();
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let finished_flag = Arc::new(AtomicBool::new(false));
-
-    let parent_dest = destination.clone();
-    let parent_sidecar = sidecar.clone();
-    let parent_order = Arc::clone(&order);
+fn install_order_sync_hooks(
+    partial: &Partial,
+    (destination, part, sidecar, payload): (&Path, &Path, &Path, &'static [u8]),
+    sync: OrderSync<'_>,
+) {
+    let OrderSync {
+        order,
+        event_tx,
+        release_rx,
+    } = sync;
+    let parent_dest = destination.to_path_buf();
+    let parent_sidecar = sidecar.to_path_buf();
+    let parent_order = Arc::clone(order);
     let parent_event = event_tx.clone();
-    let helper_sidecar = sidecar.clone();
-    let helper_order = Arc::clone(&order);
+    let helper_part = part.to_path_buf();
+    let helper_sidecar = sidecar.to_path_buf();
+    let helper_order = Arc::clone(order);
+    let helper_syncs = AtomicUsize::new(0);
     partial.with_helpers_mut(|helpers| {
         helpers.parent.0.set_sync_hook(move || {
             assert_eq!(
@@ -105,17 +106,60 @@ async fn finish_syncs_destination_and_source_directories_after_rename_before_suc
             Ok(())
         });
         helpers.directory.set_sync_hook(move || {
-            assert!(
-                !helper_sidecar.exists(),
-                "sidecar must be removed before syncing helper directory"
-            );
-            helper_order
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push("helper");
+            let sync_index = helper_syncs.fetch_add(1, Ordering::SeqCst);
+            if sync_index == 0 {
+                assert!(
+                    !helper_part.exists(),
+                    "partial file must be gone before first helper directory sync"
+                );
+                assert!(
+                    helper_sidecar.exists(),
+                    "sidecar must stay intact until first helper directory sync completes"
+                );
+                helper_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("helper_pre_sidecar");
+            } else {
+                assert!(
+                    !helper_sidecar.exists(),
+                    "sidecar must be removed before second helper directory sync"
+                );
+                helper_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("helper_post_sidecar");
+            }
             Ok(())
         });
     });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_syncs_destination_and_source_directories_after_rename_before_success() -> TestResult
+{
+    let dir = TempDir::new("order")?;
+    let destination = dir.path().join("report");
+    let part = partial_path(&destination)?;
+    let sidecar = sidecar_path(&destination)?;
+    let payload = b"published-and-synced";
+    let partial = prepared_partial(&destination, payload).await?;
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let finished_flag = Arc::new(AtomicBool::new(false));
+    install_order_sync_hooks(
+        &partial,
+        (&destination, &part, &sidecar, payload),
+        OrderSync {
+            order: &order,
+            event_tx: &event_tx,
+            release_rx: Mutex::new(release_rx),
+        },
+    );
 
     let done_in_task = Arc::clone(&finished_flag);
     let finish_task = tokio::spawn(async move {
@@ -162,7 +206,7 @@ async fn finish_syncs_destination_and_source_directories_after_rename_before_suc
     );
     assert_eq!(
         *order.lock().unwrap_or_else(PoisonError::into_inner),
-        vec!["parent", "helper"]
+        vec!["parent", "helper_pre_sidecar", "helper_post_sidecar"]
     );
     assert_eq!(std::fs::read(&destination)?, payload);
     Ok(())
@@ -210,12 +254,10 @@ async fn post_publish_directory_sync_failure_reports_uncertain_durability() -> T
             payload,
             "{label}: published file must be present"
         );
-        if fail_parent {
-            assert!(
-                sidecar.exists(),
-                "{label}: sidecar must stay intact when parent directory sync fails"
-            );
-        }
+        assert!(
+            sidecar.exists(),
+            "{label}: sidecar must stay intact when {label} directory sync fails before sidecar removal"
+        );
         // The destination lease must have been released so a later download is not blocked.
         let reopened = Partial::open(&destination, "peer docs:/report", false).await?;
         reopened.discard().await?;

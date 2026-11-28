@@ -253,6 +253,12 @@ fn publish_blocking(
         lease.release(&helpers.locks);
         return Err(uncertain_durability(&error));
     }
+    #[cfg(unix)]
+    if let Err(error) = helpers.directory.sync() {
+        // Leave the sidecar intact until the partial file's departure is durable.
+        lease.release(&helpers.locks);
+        return Err(uncertain_durability(&error));
+    }
     if let Err(error) = remove_if_present(&helpers.directory, &sidecar)
         .and_then(|()| remove_if_present(&helpers.directory, &staged))
     {
