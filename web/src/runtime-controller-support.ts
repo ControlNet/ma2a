@@ -18,19 +18,40 @@ export const browserRetryScheduler: RuntimeRetryScheduler = {
 
 export class RetryBackoff {
   private cancelTimer: (() => void) | undefined
+  private cancelGrace: (() => void) | undefined
+  private graceArmed = false
   private retryAttempt = 0
   private resyncStreak = 0
   private streamOpenedAt: number | undefined
 
-  constructor(private readonly scheduler: RuntimeRetryScheduler) {}
+  constructor(
+    private readonly scheduler: RuntimeRetryScheduler,
+    private readonly onGrace: () => void = () => undefined,
+  ) {}
 
-  schedule(delayMs: number, task: () => void): () => void {
-    return this.scheduler.schedule(delayMs, task)
+  armGrace(delayMs: number): void {
+    if (this.graceArmed) return
+    this.graceArmed = true
+    this.cancelGrace = this.scheduler.schedule(delayMs, () => {
+      this.cancelGrace = undefined
+      this.onGrace()
+    })
+  }
+
+  clearGrace(): void {
+    this.cancelGrace?.()
+    this.cancelGrace = undefined
+    this.graceArmed = false
   }
 
   cancel(): void {
     this.cancelTimer?.()
     this.cancelTimer = undefined
+  }
+
+  cancelAll(): void {
+    this.cancel()
+    this.clearGrace()
   }
 
   markStreamOpen(): void {

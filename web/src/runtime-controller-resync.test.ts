@@ -228,11 +228,12 @@ describe("runtime controller resync backoff", () => {
     await flushRecovery()
     expect(pendingDetails).toHaveLength(4)
 
-    // Second resync backs off 250 ms and pauses detail loading until the next snapshot.
+    // Second resync backs off 250 ms, arms the 400 ms grace timer, and pauses detail loading.
     callbacks.at(-1)?.onOpen()
     callbacks.at(-1)?.onResyncRequired()
     await flushRecovery()
-    expect(scheduler.pending()).toBe(1)
+    expect(retryDelays(scheduler)).toEqual([250])
+    expect(scheduler.pending()).toBe(2)
 
     // Settling in-flight details during the backoff window must not start the 5th Space fetch.
     for (const item of pendingDetails.splice(0)) item.resolve(item.detail)

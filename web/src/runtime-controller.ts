@@ -63,7 +63,9 @@ export class RuntimeController {
     }),
     scheduler: RuntimeRetryScheduler = browserRetryScheduler,
   ) {
-    this.retries = new RetryBackoff(scheduler)
+    this.retries = new RetryBackoff(scheduler, () => {
+      if (!this.stopped && !this.offline) this.emit("uncertain")
+    })
     this.coordinator = new RuntimeStateCoordinator({
       fetchSnapshot: () => this.client.fetchSnapshot(),
       onIncremental: () => undefined,
@@ -101,13 +103,11 @@ export class RuntimeController {
     }
     this.recoveryPending = true
     this.retries.cancel()
-    const settled = this.retries.schedule(UNCERTAIN_GRACE_MS, () => {
-      if (!this.stopped) this.emit("uncertain")
-    })
+    if (!this.offline) this.retries.armGrace(UNCERTAIN_GRACE_MS)
     try {
       await this.coordinator.resyncRequired()
     } finally {
-      settled()
+      if (this.coordinator.currentState().kind === "uncertain") this.retries.clearGrace()
       this.recoveryPending = false
     }
     if (this.stopped) return
@@ -126,7 +126,7 @@ export class RuntimeController {
   stop(): void {
     this.stopped = true
     this.clearDetails()
-    this.retries.cancel()
+    this.retries.cancelAll()
     this.dropEvents()
   }
 
@@ -153,7 +153,7 @@ export class RuntimeController {
     this.failedDetails.clear()
     this.offline = false
     this.detailsPaused = false
-    this.retries.cancel()
+    this.retries.cancelAll()
     if (stamped.csrfCookie !== undefined) this.callbacks.onCsrfCookie?.(stamped.csrfCookie)
     this.emit("online")
     this.loadDetails()
@@ -174,6 +174,7 @@ export class RuntimeController {
       this.clearDetails()
       if (allowBackoff && this.retries.scheduleResync(() => void this.refresh())) {
         this.detailsPaused = true
+        this.retries.armGrace(UNCERTAIN_GRACE_MS)
       } else {
         void this.refresh()
       }
