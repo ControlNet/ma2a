@@ -45,10 +45,15 @@ impl ServiceClient {
         let alpn = service_alpn(kind).ok_or(ServiceError::InvalidInput)?;
         let key = (target, kind.code());
         if let Some(connection) = self.cached(key) {
+            let mut evict = EvictOnDrop {
+                client: self,
+                key,
+                connection: Some(connection.clone()),
+            };
             if let Ok((send, receive)) = connection.open_bi().await {
+                evict.connection = None;
                 return Ok(ServiceStream::outbound(connection, send, receive));
             }
-            self.forget(key, &connection);
         }
         let address = target
             .to_public_key()
@@ -103,3 +108,22 @@ impl ServiceClient {
         cache.insert(key, connection);
     }
 }
+
+/// Evicts a cached connection if opening a stream fails or the caller cancels mid-open.
+struct EvictOnDrop<'a> {
+    client: &'a ServiceClient,
+    key: (EndpointId, u8),
+    connection: Option<Connection>,
+}
+
+impl Drop for EvictOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.client.forget(self.key, &connection);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "client_test.rs"]
+mod tests;
