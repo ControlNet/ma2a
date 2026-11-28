@@ -70,7 +70,7 @@ pub use metrics::{
     AddressCacheOutcome, AddressLookupExclusion, AddressMetrics, AddressMetricsSnapshot,
     AddressPersistenceOutcome, AddressValidationOutcome,
 };
-pub use private_relay::{PrivateRelayServer, PrivateRelayServerError};
+pub use private_relay::{PrivateRelayServer, PrivateRelayServerError, canonical_socket_addr};
 pub use protocols::{ENROLLMENT_ALPN, NORMAL_PROTOCOL_ALPNS, ProtocolRole, ZERO_SPACE_ALPNS};
 pub use publisher::{AddressPublishRequest, AddressPublisher, AddressPublisherError};
 pub use reconfigure::{RelayReconfigureError, RelayReconfigureOutcome};

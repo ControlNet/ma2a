@@ -166,8 +166,15 @@ impl PrivateRelayServer {
     }
 }
 
-const fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+/// Normalizes IPv4-mapped IPv6 socket addresses to IPv4 while preserving native IPv6 scope and flow info.
+pub const fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+        SocketAddr::V4(_) => addr,
+    }
 }
 
 fn probe_ipv6_wildcard_only_v6() -> Option<bool> {

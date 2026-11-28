@@ -80,7 +80,7 @@ impl WebLifecycle {
         .await
         .map_err(|_| ProtocolError::UNAVAILABLE)?
         .map_err(|_| ProtocolError::UNAVAILABLE)?
-        .map(|address| SocketAddr::new(address.ip().to_canonical(), address.port()))
+        .map(ma2a_net::canonical_socket_addr)
         .collect();
         #[cfg(test)]
         let forced_only_v6 = *self

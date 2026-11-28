@@ -178,3 +178,19 @@ async fn ipv4_loopback_transitions_to_mapped_ipv4_and_mapped_wildcard_when_ipv6_
     let _stopped = web.stop().await;
     Ok(())
 }
+
+#[test]
+fn resolved_native_ipv6_scope_and_flow_info_survive_listener_preparation() -> TestResult {
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1234".parse()?,
+        8443,
+        0x1_2345,
+        7,
+    ));
+    let normalized = ma2a_net::canonical_socket_addr(scoped);
+    assert_eq!(normalized, scoped);
+    let prepared = super::socket::prepare_listeners(&[normalized], None)?;
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(prepared.first().map(|listener| listener.addr), Some(scoped));
+    Ok(())
+}
