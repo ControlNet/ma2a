@@ -1,12 +1,16 @@
 //! Whole A2A tasks: the task's details, its history, and waiting for it to settle.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{
-    backend::{Backend, Refusal, Route, ended, fields},
+    backend::{Backend, Refusal, Route, ended},
     mapping::{self, Detail},
 };
+
+#[path = "view_scan.rs"]
+mod scan;
+use scan::{WaitingPrompt, local_events};
 
 /// One route's Agent as the adapter serves it: where it lives and its public base URL.
 #[derive(Clone, Copy, Debug)]
@@ -39,97 +43,6 @@ pub(super) fn last_seq(task: &Value) -> u32 {
         .unwrap_or(0)
 }
 
-/// Newest Agent prompt tracked separately from rendered history.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WaitingPrompt {
-    Absent,
-    Message(Value),
-    Elided,
-}
-
-impl WaitingPrompt {
-    const fn as_ref(&self) -> mapping::Prompt<'_> {
-        match self {
-            Self::Absent => mapping::Prompt::Absent,
-            Self::Message(message) => mapping::Prompt::Message(message),
-            Self::Elided => mapping::Prompt::Elided,
-        }
-    }
-}
-
-/// Reads retained message events of a local task up to `last_seq`, collecting history when
-/// requested and tracking the newest Agent prompt (or its elision) separately.
-async fn local_events(
-    served: Served<'_>,
-    details: &Value,
-    collect_history: bool,
-) -> Result<(Vec<Value>, WaitingPrompt), Refusal> {
-    let task = text(details, "/task/task_id");
-    let mut history = if collect_history {
-        details
-            .get("input")
-            .filter(|input| !input.is_null())
-            .map(|input| mapping::message(input, (task, "input")))
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut prompt = WaitingPrompt::Absent;
-    // Only the events the details counted, so the history agrees with the state beside it.
-    let last = u64::from(last_seq(details));
-    let mut after = Some(0);
-    while let Some(from) = after.filter(|from| *from < last) {
-        let fields = fields([("task_id", json!(task)), ("after", json!(from))]);
-        let page = served.backend.local("agent_task_events", fields).await?;
-        let collect = collect_history.then_some(&mut history);
-        after = add_page((collect, &mut prompt), &page, (task, from, last));
-    }
-    Ok((history, prompt))
-}
-
-/// Adds the messages of one page of a task's events after `after`, up to the event `last`, to
-/// `history` (when collected) and updates `prompt`; returns where the next page starts, while
-/// one is left to read.
-fn add_page(
-    (mut history, prompt): (Option<&mut Vec<Value>>, &mut WaitingPrompt),
-    page: &Value,
-    (task, after, last): (&str, u64, u64),
-) -> Option<u64> {
-    let mut after = after;
-    for event in page
-        .get("events")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(after);
-        if seq > last {
-            return None;
-        }
-        after = seq;
-        if let Some(message) = event.get("message").filter(|message| !message.is_null()) {
-            let mapped = mapping::message(message, (task, &format!("m{seq}")));
-            if mapped.get("role").and_then(Value::as_str) == Some("ROLE_AGENT") {
-                *prompt = WaitingPrompt::Message(mapped.clone());
-            }
-            if let Some(history) = history.as_deref_mut() {
-                history.push(mapped);
-            }
-        } else if event.get("kind").and_then(Value::as_str) == Some("message")
-            && event.get("message_elided") == Some(&Value::Bool(true))
-        {
-            // The local API omits role when eliding an oversized message; clear any earlier
-            // Agent prompt so an older question cannot stand in for a newer elided one.
-            *prompt = WaitingPrompt::Elided;
-        }
-    }
-    page.get("more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        .then_some(after)
-}
-
 /// One task as an A2A `Task`.
 pub(super) async fn task(served: Served<'_>, id: &str, detail: Detail) -> Result<Value, Refusal> {
     let details = served.backend.details(served.route, id).await?;
@@ -147,11 +60,10 @@ pub(super) async fn of(
     // the caller asked for no history.
     let (history, prompt) = match served.route {
         Route::Local(_) => {
-            let collect_history = detail.history != Some(0);
-            if !collect_history && !waiting {
+            if detail.history == Some(0) && !waiting {
                 (Vec::new(), WaitingPrompt::Absent)
             } else {
-                local_events(served, details, collect_history).await?
+                local_events(served, details, (detail.history, waiting)).await?
             }
         }
         Route::Remote(..) => {

@@ -1,6 +1,12 @@
 //! Local waiting-task views: eliding an oversized second question never surfaces an earlier one.
 
-use std::fs::File;
+use std::{
+    fs::File,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ma2a_core::service::{
     AgentEvent, AgentEventBody, AgentId, AgentMessage, AgentTaskDetails, AgentTaskId,
@@ -29,15 +35,22 @@ use crate::{
     test_daemon::{TestResult, summary},
 };
 
-struct LocalStandIn {
-    state_dir: std::path::PathBuf,
-    paths: IpcPaths,
+#[path = "view_history_tests.rs"]
+mod history_tests;
+
+pub(super) struct LocalStandIn {
+    pub(super) state_dir: std::path::PathBuf,
+    pub(super) paths: IpcPaths,
     serving: JoinHandle<()>,
     _lock: File,
 }
 
 impl LocalStandIn {
-    fn start(details: Value, events: Vec<Value>) -> TestResult<Self> {
+    pub(super) fn start(details: Value, events: Vec<Value>) -> TestResult<Self> {
+        Self::start_with(vec![details], events)
+    }
+
+    pub(super) fn start_with(details_sequence: Vec<Value>, events: Vec<Value>) -> TestResult<Self> {
         let mut nonce = [0_u8; 8];
         getrandom::fill(&mut nonce)?;
         let state_dir = std::env::temp_dir().join(format!(
@@ -56,7 +69,7 @@ impl LocalStandIn {
             .open(paths.lock_path())?;
         lock.lock()?;
         let listener = UnixListener::bind(paths.socket_path())?;
-        let serving = tokio::spawn(serve_local(listener, details, events));
+        let serving = tokio::spawn(serve_local(listener, details_sequence, events));
         Ok(Self {
             state_dir,
             paths,
@@ -98,7 +111,8 @@ async fn write_frame(stream: &mut UnixStream, correlation: u64, answer: &Value) 
     Ok(())
 }
 
-async fn serve_local(listener: UnixListener, details: Value, events: Vec<Value>) {
+async fn serve_local(listener: UnixListener, details_sequence: Vec<Value>, events: Vec<Value>) {
+    let inspect_calls = Arc::new(AtomicUsize::new(0));
     while let Ok((mut stream, _)) = listener.accept().await {
         let Ok((correlation, request)) = read_frame(&mut stream).await else {
             continue;
@@ -108,22 +122,32 @@ async fn serve_local(listener: UnixListener, details: Value, events: Vec<Value>)
                 "version": LOCAL_API_VERSION, "request_id": null, "revision": 1,
                 "result": {"type": "handshake", "payload": {}},
             }),
-            Some("agent_task_inspect") => json!({
-                "version": LOCAL_API_VERSION, "request_id": null, "revision": 1,
-                "result": {"type": "agent_task", "payload": details},
-            }),
+            Some("agent_task_inspect") => {
+                let index = inspect_calls.fetch_add(1, Ordering::Relaxed);
+                let details = details_sequence
+                    .get(index)
+                    .or_else(|| details_sequence.last())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({
+                    "version": LOCAL_API_VERSION, "request_id": null, "revision": 1,
+                    "result": {"type": "agent_task", "payload": details},
+                })
+            }
             Some("agent_task_events") => {
                 let after = request.get("after").and_then(Value::as_u64).unwrap_or(0);
-                let rest: Vec<Value> = events
+                let mut rest: Vec<Value> = events
                     .iter()
                     .filter(|event| event.get("seq").and_then(Value::as_u64).unwrap_or(0) > after)
                     .cloned()
                     .collect();
+                let more = rest.len() > 64;
+                rest.truncate(64);
                 json!({
                     "version": LOCAL_API_VERSION, "request_id": null, "revision": 1,
                     "result": {"type": "agent_task_events", "payload": {
                         "events": rest,
-                        "more": false,
+                        "more": more,
                     }},
                 })
             }

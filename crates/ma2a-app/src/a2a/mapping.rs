@@ -32,8 +32,20 @@ fn part(local: &Value) -> Value {
     json!({"text": content, "mediaType": "text/plain"})
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static MESSAGE_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn message_conversions() -> usize {
+    MESSAGE_CONVERSIONS.with(std::cell::Cell::get)
+}
+
 /// One A2A message of `task` from a local API message; `id` names it within the task.
 pub(super) fn message(local: &Value, (task, id): (&str, &str)) -> Value {
+    #[cfg(all(test, unix))]
+    MESSAGE_CONVERSIONS.with(|count| count.set(count.get().saturating_add(1)));
     let role = if text(local, "/role") == Some("agent") {
         "ROLE_AGENT"
     } else {

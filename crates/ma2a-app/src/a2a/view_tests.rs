@@ -5,7 +5,10 @@ use serde_json::json;
 use ma2a_core::service::AgentId;
 use ma2a_runtime::ipc::IpcPaths;
 
-use super::{Served, WaitingPrompt, add_page, of};
+use super::{
+    Served, of,
+    scan::{EventScan, WaitingPrompt, add_page},
+};
 use crate::a2a::{
     backend::{Backend, Route},
     mapping::Detail,
@@ -22,20 +25,46 @@ fn history_stops_at_the_last_event_the_details_counted() {
     ], "more": true});
 
     // When
-    let mut history = Vec::new();
-    let mut prompt = WaitingPrompt::Absent;
-    let next = add_page((Some(&mut history), &mut prompt), &page, ("t", 0, 2));
+    let mut scan = EventScan::new(None, None);
+    let next = add_page(&mut scan, &page, (0, 2));
+    let (history, _) = scan.finish("t", false);
 
     // Then
     assert_eq!(history.len(), 1);
     assert_eq!(next, None);
-    let mut whole = Vec::new();
-    let mut whole_prompt = WaitingPrompt::Absent;
-    assert_eq!(
-        add_page((Some(&mut whole), &mut whole_prompt), &page, ("t", 0, 3)),
-        Some(3)
-    );
+    let mut whole_scan = EventScan::new(None, None);
+    assert_eq!(add_page(&mut whole_scan, &page, (0, 3)), Some(3));
+    let (whole, _) = whole_scan.finish("t", false);
     assert_eq!(whole.len(), 2);
+}
+
+#[test]
+fn bounded_scan_retains_at_most_history_limit_raw_messages() {
+    let first = json!({"role": "agent", "parts": [{"kind": "text", "content": "q1"}]});
+    let second = json!({"role": "user", "parts": [{"kind": "text", "content": "a1"}]});
+    let page = json!({
+        "events": [
+            {"seq": 1, "kind": "message", "message": first, "message_elided": false},
+            {"seq": 2, "kind": "message", "message": second, "message_elided": false},
+        ],
+        "more": false,
+    });
+    let mut scan = EventScan::new(Some(1), Some(&json!({"role": "user", "parts": []})));
+    assert_eq!(scan.tail.len(), 1);
+    add_page(&mut scan, &page, (0, 2));
+    assert_eq!(scan.tail.len(), 1);
+    let (history, prompt) = scan.finish("t", true);
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history
+            .first()
+            .and_then(|entry| entry.pointer("/parts/0/text")),
+        Some(&json!("a1"))
+    );
+    assert!(matches!(
+        prompt,
+        WaitingPrompt::Message(ref value) if value.pointer("/parts/0/text") == Some(&json!("q1"))
+    ));
 }
 
 #[tokio::test]
@@ -77,12 +106,9 @@ fn a_newer_agent_message_clears_an_earlier_elided_message() {
         ],
         "more": false,
     });
-    let mut history = Vec::new();
-    let mut prompt = WaitingPrompt::Absent;
-    assert_eq!(
-        add_page((Some(&mut history), &mut prompt), &page, ("t", 0, 3)),
-        None
-    );
+    let mut scan = EventScan::new(None, None);
+    assert_eq!(add_page(&mut scan, &page, (0, 3)), None);
+    let (history, prompt) = scan.finish("t", true);
     assert_eq!(history.len(), 2);
     assert!(matches!(
         prompt,
