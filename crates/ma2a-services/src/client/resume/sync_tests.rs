@@ -1,6 +1,12 @@
 use std::{
+    io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 use ma2a_core::service::{
@@ -79,11 +85,13 @@ async fn directory_sync_error_prevents_first_content_write() -> TestResult {
         let dir = TempDir::new(label)?;
         let destination = dir.path().join("report");
         let mut partial = Partial::open(&destination, "peer docs:/report", false).await?;
-        if fail_parent {
-            partial.helpers.parent.0.set_fail_sync();
-        } else {
-            partial.helpers.directory.set_fail_sync();
-        }
+        partial.with_helpers_mut(|helpers| {
+            if fail_parent {
+                helpers.parent.0.set_fail_sync();
+            } else {
+                helpers.directory.set_fail_sync();
+            }
+        });
 
         let result = drive_download(&mut partial, &stream).await;
         assert!(
@@ -113,5 +121,102 @@ async fn fresh_destination_downloads_with_directory_syncs() -> TestResult {
     assert_eq!(result.bytes, u64::try_from(payload.len()).unwrap_or(0));
     partial.finish(false).await?;
     assert_eq!(std::fs::read(&destination)?, payload);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn begin_directory_sync_does_not_block_single_worker_runtime() -> TestResult {
+    for block_parent in [false, true] {
+        let label = if block_parent { "parent" } else { "helper" };
+        let dir = TempDir::new(&format!("begin-worker-{label}"))?;
+        let destination = dir.path().join("report");
+        let mut partial = Partial::open(&destination, "peer docs:/report", false).await?;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let helper_order = Arc::clone(&order);
+        let helper_entered = entered_tx.clone();
+        let helper_release = Arc::clone(&release_rx);
+        let parent_order = Arc::clone(&order);
+        partial.with_helpers_mut(|helpers| {
+            helpers.directory.set_sync_hook(move || {
+                helper_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("helper");
+                if !block_parent {
+                    let _sent = helper_entered.send(());
+                    let _released = helper_release
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                }
+                Ok(())
+            });
+            helpers.parent.0.set_sync_hook(move || {
+                parent_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("parent");
+                if block_parent {
+                    let _sent = entered_tx.send(());
+                    let _released = release_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                }
+                Ok(())
+            });
+        });
+
+        let probe_dest = destination.clone();
+        let watchdog = std::thread::spawn(move || {
+            entered_rx.recv().map_err(|_| "sync hook never ran")?;
+            let lease_held = Partial::open_blocking(
+                &probe_dest,
+                ("peer docs:/other".to_owned(), false),
+                &|| Ok(()),
+            )
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+            let _woke = wake_tx.send(());
+            let progressed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let _released = release_tx.send(());
+            Ok::<(bool, bool), &'static str>((progressed, lease_held))
+        });
+
+        let unrelated = tokio::spawn(async move {
+            if wake_rx.await.is_ok() {
+                let _sent = done_tx.send(());
+            }
+        });
+
+        partial.begin(ContentIdentity::new(10, 1)).await?;
+        let (progressed, lease_held) = watchdog
+            .join()
+            .map_err(|_| io::Error::other("watchdog panicked"))??;
+        let _joined = unrelated.await;
+
+        assert!(
+            progressed,
+            "{label}: unrelated task must make progress on single-worker runtime while directory sync blocks"
+        );
+        assert!(
+            lease_held,
+            "{label}: destination lease must stay held while directory sync blocks"
+        );
+        assert_eq!(
+            *order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["helper", "parent"],
+            "{label}: sync order must be helper directory before parent directory"
+        );
+        partial.discard().await?;
+    }
     Ok(())
 }

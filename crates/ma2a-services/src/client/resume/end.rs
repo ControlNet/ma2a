@@ -4,7 +4,7 @@ use std::io;
 
 use tokio::io::AsyncWriteExt as _;
 
-use super::{Partial, remove_if_present};
+use super::{Partial, remove_if_present, take_held};
 
 impl Partial {
     /// Publishes the verified partial file as the destination and forgets the sidecar.
@@ -49,8 +49,7 @@ impl Partial {
         }
         let Self {
             name,
-            helpers,
-            lease,
+            held,
             part,
             sidecar,
             staged,
@@ -59,6 +58,7 @@ impl Partial {
         } = self;
         let file = file.into_std().await;
         tokio::task::spawn_blocking(move || {
+            let (helpers, lease) = take_held(&held)?;
             publish_blocking(
                 (file, helpers, lease),
                 (name, part, sidecar, staged),
@@ -75,8 +75,7 @@ impl Partial {
     /// Returns a local file error.
     pub async fn discard(self) -> io::Result<()> {
         let Self {
-            helpers,
-            lease,
+            held,
             part,
             sidecar,
             staged,
@@ -85,6 +84,7 @@ impl Partial {
         } = self;
         drop(file.into_std().await);
         tokio::task::spawn_blocking(move || {
+            let (helpers, lease) = take_held(&held)?;
             for name in [&part, &sidecar, &staged] {
                 remove_if_present(&helpers.directory, name)?;
             }

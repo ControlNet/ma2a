@@ -10,11 +10,12 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, Read as _},
+    io,
     path::Path,
+    sync::{Arc, Mutex, PoisonError},
 };
 
-use ma2a_core::service::{ContentIdentity, MAX_DATA_CHUNK_LEN};
+use ma2a_core::service::ContentIdentity;
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
 #[cfg(unix)]
@@ -28,22 +29,28 @@ mod end;
 mod helpers;
 mod lease;
 mod place;
+mod sidecar;
 
 use anchor::Open;
 use helpers::Helpers;
 use lease::Lease;
 use place::suffixed;
 pub use place::{PRIVATE_DIRECTORY, is_private_directory, partial_path};
+use sidecar::SIDECAR_MAGIC;
 
-const SIDECAR_MAGIC: &str = "ma2a-download v1";
+/// The held directory anchors and destination lease of one download.
+#[derive(Debug)]
+struct Held {
+    helpers: Helpers,
+    lease: Lease,
+}
 
 /// One download in progress toward `destination`.
 #[derive(Debug)]
 pub struct Partial {
     /// The destination's file name, in the held destination directory.
     name: OsString,
-    helpers: Helpers,
-    lease: Lease,
+    held: Arc<Mutex<Option<Held>>>,
     /// The partial file, its sidecar, and the sidecar's staging file, in the private directory.
     part: OsString,
     sidecar: OsString,
@@ -124,7 +131,7 @@ impl Partial {
             return Err(error);
         }
         let continued = if resume {
-            continued(&helpers.directory, (&part, &sidecar), &source)?
+            sidecar::continued(&helpers.directory, (&part, &sidecar), &source)?
         } else {
             None
         };
@@ -140,8 +147,7 @@ impl Partial {
         };
         Ok(Self {
             name,
-            helpers,
-            lease,
+            held: Arc::new(Mutex::new(Some(Held { helpers, lease }))),
             part,
             sidecar,
             staged,
@@ -205,18 +211,12 @@ impl Partial {
             identity.size(),
             identity.modified_ns()
         );
-        let directory = &self.helpers.directory;
-        let mut file =
-            tokio::fs::File::from_std(directory.open_file(&self.staged, Open::Truncate)?);
-        file.write_all(text.as_bytes()).await?;
-        file.sync_all().await?;
-        drop(file);
-        directory.rename(&self.staged, (directory, &self.sidecar))?;
-        #[cfg(unix)]
-        {
-            directory.sync()?;
-            self.helpers.parent.0.sync()?;
-        }
+        let held = Arc::clone(&self.held);
+        let staged = self.staged.clone();
+        let sidecar = self.sidecar.clone();
+        tokio::task::spawn_blocking(move || sidecar::publish(&held, (&staged, &sidecar), &text))
+            .await
+            .map_err(io::Error::other)??;
         self.identity = Some(identity);
         Ok(())
     }
@@ -242,12 +242,49 @@ impl Partial {
         self.file.set_len(0).await?;
         self.file.seek(io::SeekFrom::Start(0)).await?;
         sync_part.sync_part(&self.file).await?;
-        remove_if_present(&self.helpers.directory, &self.sidecar)?;
+        let held = Arc::clone(&self.held);
+        let sidecar = self.sidecar.clone();
+        tokio::task::spawn_blocking(move || {
+            with_held(&held, |held| {
+                remove_if_present(&held.helpers.directory, &sidecar)
+            })
+        })
+        .await
+        .map_err(io::Error::other)??;
         self.offset = 0;
         self.identity = None;
         self.hasher = blake3::Hasher::new();
         Ok(())
     }
+
+    #[cfg(all(test, unix))]
+    fn with_helpers_mut(&self, update: impl FnOnce(&mut Helpers)) {
+        let mut guard = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = guard.as_mut() {
+            update(&mut held.helpers);
+        }
+    }
+}
+
+fn with_held<T>(
+    held: &Mutex<Option<Held>>,
+    operation: impl FnOnce(&Held) -> io::Result<T>,
+) -> io::Result<T> {
+    let guard = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let result = guard.as_ref().map_or_else(
+        || Err(io::Error::other("download state was already released")),
+        operation,
+    );
+    drop(guard);
+    result
+}
+
+fn take_held(held: &Mutex<Option<Held>>) -> io::Result<(Helpers, Lease)> {
+    let mut guard = held.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .take()
+        .map(|held| (held.helpers, held.lease))
+        .ok_or_else(|| io::Error::other("download state was already released"))
 }
 
 trait SyncPart {
@@ -260,57 +297,6 @@ impl SyncPart for RealSync {
     async fn sync_part(self, file: &tokio::fs::File) -> io::Result<()> {
         file.sync_all().await
     }
-}
-
-type Continued = (std::fs::File, u64, Option<ContentIdentity>, blake3::Hasher);
-
-/// Reopens a partial file whose sidecar names `source`, hashing the prefix it already holds.
-fn continued(
-    directory: &anchor::Anchor,
-    (part, sidecar): (&OsStr, &OsStr),
-    source: &str,
-) -> io::Result<Option<Continued>> {
-    let mut text = String::new();
-    match directory.open_file(sidecar, Open::Read) {
-        Ok(mut file) => drop(file.read_to_string(&mut text)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let mut lines = text.lines();
-    let (Some(SIDECAR_MAGIC), Some(named), Some(size), Some(modified), None) = (
-        lines.next(),
-        lines.next(),
-        lines.next(),
-        lines.next(),
-        lines.next(),
-    ) else {
-        return Ok(None);
-    };
-    let (Ok(size), Ok(modified)) = (size.parse::<u64>(), modified.parse::<u64>()) else {
-        return Ok(None);
-    };
-    let mut file = match directory.open_file(part, Open::Existing) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // Reading to the end leaves the file positioned there, where the content continues.
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0_u8; MAX_DATA_CHUNK_LEN];
-    let mut offset = 0_u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(buffer.get(..read).unwrap_or_default());
-        offset = offset.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-    }
-    if named != source || offset > size {
-        return Ok(None);
-    }
-    let identity = ContentIdentity::new(size, modified);
-    Ok(Some((file, offset, Some(identity), hasher)))
 }
 
 fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()> {

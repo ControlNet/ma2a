@@ -26,7 +26,17 @@ pub(super) enum Open {
 pub(super) struct Anchor {
     fd: OwnedFd,
     #[cfg(test)]
-    fail_sync: bool,
+    sync_hook: Option<SyncHook>,
+}
+
+#[cfg(test)]
+struct SyncHook(std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for SyncHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SyncHook(..)")
+    }
 }
 
 impl Anchor {
@@ -36,7 +46,7 @@ impl Anchor {
         Ok(Self {
             fd: at::openat(at::CWD, path, flags, Mode::empty())?,
             #[cfg(test)]
-            fail_sync: false,
+            sync_hook: None,
         })
     }
 
@@ -46,7 +56,7 @@ impl Anchor {
         Ok(Self {
             fd: at::openat(&self.fd, name, flags, Mode::empty())?,
             #[cfg(test)]
-            fail_sync: false,
+            sync_hook: None,
         })
     }
 
@@ -160,15 +170,23 @@ impl Anchor {
     /// Flushes changes to this directory's entries to disk.
     pub(super) fn sync(&self) -> io::Result<()> {
         #[cfg(test)]
-        if self.fail_sync {
-            return Err(io::Error::other("injected directory sync failure"));
+        if let Some(hook) = &self.sync_hook {
+            (hook.0)()?;
         }
         Ok(at::fsync(&self.fd)?)
     }
 
     #[cfg(test)]
-    pub(super) const fn set_fail_sync(&mut self) {
-        self.fail_sync = true;
+    pub(super) fn set_fail_sync(&mut self) {
+        self.set_sync_hook(|| Err(io::Error::other("injected directory sync failure")));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sync_hook(
+        &mut self,
+        hook: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.sync_hook = Some(SyncHook(std::sync::Arc::new(hook)));
     }
 }
 
