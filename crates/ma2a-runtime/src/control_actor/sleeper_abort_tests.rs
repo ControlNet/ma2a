@@ -17,6 +17,8 @@ use crate::{
     control_sync::{ControlChanges, ControlRoundOutcome, ControlRoundScope},
 };
 
+mod inbound_tests;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn interrupted_store_error() -> RuntimeError {

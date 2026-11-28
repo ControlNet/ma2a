@@ -3,7 +3,7 @@ use ma2a_net::{ControlAuthorizedCall, ControlCall, ControlRejection, ControlResp
 
 use crate::{
     actor::Actor,
-    control_sync::{ControlChanges, ControlExchangeInput, ControlFailure, ControlRespondOutcome},
+    control_sync::{ControlExchangeInput, ControlFailure, ControlRespondOutcome},
 };
 
 #[cfg(test)]
@@ -84,10 +84,6 @@ impl Actor {
         let Some(call) = call.authorize() else {
             return Ok(());
         };
-        self.retain_control_completion(
-            ControlChanges::default(),
-            std::collections::BTreeSet::new(),
-        );
         let membership_generation = self.synchronized_control_peers.generation();
         self.control_tasks.spawn(run_inbound(InboundControlInput {
             store: self.store.clone(),
@@ -104,10 +100,6 @@ impl Actor {
         &mut self,
         completion: InboundControlCompletion,
     ) -> Result<(), crate::RuntimeError> {
-        self.retain_control_completion(
-            ControlChanges::default(),
-            std::collections::BTreeSet::new(),
-        );
         let InboundControlCompletion::Response {
             remote_endpoint_id,
             membership_generation,
@@ -120,10 +112,6 @@ impl Actor {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.retain_control_completion(
-                    ControlChanges::default(),
-                    std::collections::BTreeSet::new(),
-                );
                 responder.respond(Err(error.rejection()));
                 return Self::control_failure(error);
             }
