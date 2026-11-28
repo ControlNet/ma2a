@@ -30,6 +30,7 @@ struct Wedged {
     // is a different situation from the one under test.
     _runtime: Runtime,
     live: LiveServer,
+    paths: IpcPaths,
     client: LocalApiClient,
     slots: Arc<Semaphore>,
 }
@@ -72,6 +73,7 @@ async fn wedged(name: &str) -> Result<Wedged, Box<dyn std::error::Error + Send +
         _state: state,
         _runtime: runtime,
         live: LiveServer::spawn(server),
+        paths: paths.clone(),
         client: LocalApiClient::new(paths),
         slots,
     })
@@ -154,5 +156,47 @@ async fn a_lifecycle_stop_is_accepted_while_the_business_plane_is_blocked() -> T
     let exit = tokio::time::timeout(LIFECYCLE_DEADLINE, wedged.live.exit()).await??;
     assert_eq!(exit, crate::ipc::ServerExit::ShutdownRequested);
     stalled.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_lifecycle_frame_is_rejected_at_the_ordinary_bound() -> TestResult {
+    use ma2a_core::ProtocolError;
+
+    use crate::{
+        api,
+        ipc::{
+            framing::{FrameRef, read_reply, write_frame},
+            lifecycle::{DaemonReport, LifecycleRequest},
+            platform,
+        },
+    };
+
+    // Given: a live server and a valid lifecycle ping padded past MAX_LOCAL_REQUEST_BYTES.
+    let wedged = wedged("oversized-lifecycle").await?;
+    let mut payload = LifecycleRequest::Ping.encode();
+    payload.resize(api::MAX_LOCAL_REQUEST_BYTES + 1, b' ');
+    let mut stream = platform::connect(&wedged.paths).await?;
+
+    // When
+    write_frame(
+        &mut stream,
+        FrameRef {
+            correlation: 41,
+            payload: &payload,
+            maximum: api::MAX_LOCAL_AGENT_REQUEST_BYTES,
+        },
+    )
+    .await?;
+    let reply = read_reply(&mut stream, api::MAX_LOCAL_RESPONSE_BYTES).await?;
+
+    // Then: it is not answered as a lifecycle call and fails ordinary command decoding.
+    assert_eq!(DaemonReport::parse(&reply.payload), None);
+    let value: serde_json::Value = serde_json::from_slice(&reply.payload)?;
+    assert_eq!(
+        value.get("error").and_then(serde_json::Value::as_str),
+        Some(ProtocolError::INVALID_INPUT.name())
+    );
+    let _exit = wedged.live.cancel().await?;
     Ok(())
 }

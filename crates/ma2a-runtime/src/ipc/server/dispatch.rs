@@ -108,7 +108,9 @@ async fn answer(
     context: &ConnectionContext,
     reserved: bool,
 ) -> Result<(Vec<u8>, bool), IpcError> {
-    if let Some(request) = LifecycleRequest::parse(payload) {
+    if payload.len() <= api::MAX_LOCAL_REQUEST_BYTES
+        && let Some(request) = LifecycleRequest::parse(payload)
+    {
         return Ok(match request {
             LifecycleRequest::Ping => (context.identity.reply("pong"), false),
             LifecycleRequest::Stop => (context.identity.reply("stopping"), true),
