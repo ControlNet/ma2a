@@ -390,7 +390,12 @@ file. On Windows the partial file, once open, shares only reading, so no other h
 it while the download runs. If the directory was moved or
 replaced, nothing is published, the download fails, and its progress stays in the private
 directory where the original directory now is, for `--resume` there. The verified partial file is
-then renamed into place, so the published file is the one whose content was verified.
+then renamed into place, so the published file is the one whose content was verified. On Unix, the
+destination directory is synced before helper metadata is removed and the helper directory is
+synced before reporting success; a directory sync failure after the rename fails the download and
+reports that publication durability is uncertain. When starting over or restarting, truncating the
+partial file is synced before its sidecar is removed, so a crash cannot leave a non-empty partial
+file without its sidecar.
 Even inside that directory, a download takes over only helper files it can show it wrote: a
 sidecar, or its staging file `HASH.ma2a-part.meta.tmp`, that starts with the MA2A header, a
 partial file next to such a sidecar or still empty, and an empty lock file. Any other file or

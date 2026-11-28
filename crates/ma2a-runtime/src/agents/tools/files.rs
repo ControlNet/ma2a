@@ -17,7 +17,7 @@ use ma2a_services::{client, client::resume::Partial};
 
 use super::{
     Call, Outcome, bounded, failed, ok, status,
-    workspace::{destination, existing, local},
+    workspace::{destination, existing, local, prepare_destination},
 };
 use crate::agents::convert::{artifact, hex};
 
@@ -84,7 +84,7 @@ impl Call<'_> {
 
     pub(super) async fn transfer_get(&self, args: TransferGet) -> Outcome {
         let resource = TransferResource::File(remote(&args.root, &args.path)?);
-        let _target = destination(&self.workspace, &args.to)?;
+        let _target = prepare_destination(&self.workspace, &args.to).await?;
         let request = TransferRequest::Get(resource, 0, None);
         let body = OpenBody::Transfer(request);
         ok(&transferred(
@@ -148,7 +148,7 @@ impl Call<'_> {
         // Re-validate immediately before opening the partial file so a directory component
         // swapped into a symlink during the remote handshake cannot escape the workspace.
         let workspace = &self.workspace;
-        let target = destination(workspace, relative)?;
+        let target = prepare_destination(workspace, relative).await?;
         let mut partial = partial((workspace, relative), &target).await?;
         if let Err(error) = partial.begin(identity).await {
             let _discarded = partial.discard().await;

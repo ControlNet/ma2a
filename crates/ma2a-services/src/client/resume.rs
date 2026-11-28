@@ -307,6 +307,10 @@ fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()>
 }
 
 #[cfg(all(test, unix))]
+#[path = "resume/publish_tests.rs"]
+mod publish_tests;
+
+#[cfg(all(test, unix))]
 #[path = "resume/sync_tests.rs"]
 mod sync_tests;
 

@@ -179,8 +179,23 @@ fn publish_blocking(
             return Err(error);
         }
     }
-    remove_if_present(&helpers.directory, &sidecar)?;
-    remove_if_present(&helpers.directory, &staged)?;
+    #[cfg(unix)]
+    if let Err(error) = helpers.parent.0.sync() {
+        // Leave the sidecar intact until the destination directory entry is known durable.
+        lease.release(&helpers.locks);
+        return Err(uncertain_durability(&error));
+    }
+    if let Err(error) = remove_if_present(&helpers.directory, &sidecar)
+        .and_then(|()| remove_if_present(&helpers.directory, &staged))
+    {
+        lease.release(&helpers.locks);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Err(error) = helpers.directory.sync() {
+        lease.release(&helpers.locks);
+        return Err(uncertain_durability(&error));
+    }
     lease.release(&helpers.locks);
     helpers.tidy();
     Ok(())
@@ -194,4 +209,11 @@ fn moved() -> io::Error {
 
 fn replaced() -> io::Error {
     io::Error::other("a helper file of this download was replaced; nothing was published")
+}
+
+#[cfg(unix)]
+fn uncertain_durability(error: &io::Error) -> io::Error {
+    io::Error::other(format!(
+        "the download was published, but syncing its directory failed so its durability is uncertain: {error}"
+    ))
 }

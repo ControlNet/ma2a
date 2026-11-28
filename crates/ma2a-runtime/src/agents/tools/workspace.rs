@@ -92,9 +92,95 @@ fn same_file(file: &std::fs::File, path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Resolves a destination on a blocking worker so directory creation and Unix directory syncs
+/// never stall the async runtime.
+pub(super) async fn prepare_destination(
+    workspace: &Path,
+    relative: &str,
+) -> Result<PathBuf, ToolError> {
+    let workspace = workspace.to_path_buf();
+    let relative = relative.to_owned();
+    tokio::task::spawn_blocking(move || destination(&workspace, &relative))
+        .await
+        .map_err(|error| local(&io::Error::other(error)))?
+}
+
 /// Resolves a destination, creating its parent directories; no directory on the way may be
 /// a symlink, so nothing written can land outside the workspace.
 pub(super) fn destination(workspace: &Path, relative: &str) -> Result<PathBuf, ToolError> {
+    #[cfg(unix)]
+    {
+        destination_with_sync(workspace, relative, &mut |_, fd| Ok(rustix::fs::fsync(fd)?))
+    }
+    #[cfg(not(unix))]
+    {
+        destination_plain(workspace, relative)
+    }
+}
+
+#[cfg(unix)]
+fn destination_with_sync(
+    workspace: &Path,
+    relative: &str,
+    sync_dir: &mut impl FnMut(&Path, &std::os::fd::OwnedFd) -> io::Result<()>,
+) -> Result<PathBuf, ToolError> {
+    use rustix::{
+        fs::{self as at, AtFlags, FileType, Mode, OFlags},
+        io::Errno,
+    };
+
+    let parts = components(relative)?;
+    let (name, parents) = parts.split_last().ok_or_else(outside)?;
+    let mut path = workspace.to_path_buf();
+    if !parents.is_empty() {
+        let open_root = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let open_child = open_root | OFlags::NOFOLLOW;
+        let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+        let mut dir = at::openat(at::CWD, workspace, open_root, Mode::empty())
+            .map_err(|errno| local(&io::Error::from(errno)))?;
+        for part in parents {
+            match at::mkdirat(&dir, *part, mode) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(errno) => return Err(local(&io::Error::from(errno))),
+            }
+            let child = match at::openat(&dir, *part, open_child, Mode::empty()) {
+                Ok(child) => child,
+                Err(errno) => {
+                    return Err(match at::statat(&dir, *part, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) if !FileType::from_raw_mode(stat.st_mode).is_dir() => outside(),
+                        _ => local(&io::Error::from(errno)),
+                    });
+                }
+            };
+            // Sync each parent directory after creating/verifying its child so newly created
+            // parent entries are durable before any file published beneath them reports success.
+            sync_dir(&path, &dir).map_err(|error| local(&error))?;
+            dir = child;
+            path.push(part);
+        }
+        let target = path.join(name);
+        if at::statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_dir())
+        {
+            return Err(ToolError::new(
+                "invalid_tool",
+                "the destination is a directory",
+            ));
+        }
+        return Ok(target);
+    }
+    let target = path.join(name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(ToolError::new(
+            "invalid_tool",
+            "the destination is a directory",
+        ));
+    }
+    Ok(target)
+}
+
+#[cfg(not(unix))]
+fn destination_plain(workspace: &Path, relative: &str) -> Result<PathBuf, ToolError> {
     let parts = components(relative)?;
     let (name, parents) = parts.split_last().ok_or_else(outside)?;
     let mut path = workspace.to_path_buf();
@@ -138,95 +224,5 @@ pub(super) fn local(error: &io::Error) -> ToolError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{destination, existing};
-
-    #[test]
-    fn workspace_paths_never_leave_the_workspace() -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::env::temp_dir().join(format!("ma2a-workspace-{}", std::process::id()));
-        let workspace = base.join("workspace");
-        std::fs::create_dir_all(&workspace)?;
-        std::fs::write(base.join("secret"), b"x")?;
-        std::fs::write(workspace.join("ok.txt"), b"y")?;
-        for escaping in [
-            "../secret",
-            "/etc/passwd",
-            "",
-            ".",
-            "a/../../secret",
-            "a\\b",
-            "report.txt:stream",
-            "trailing.",
-            "trailing ",
-            ".ma2a-downloads/part",
-            "sub/.MA2A-DOWNLOADS/part",
-            "CON",
-            "nul.txt",
-            "sub/COM1.log",
-            "COM\u{b9}",
-            "sub/lpt\u{b3}.txt",
-        ] {
-            assert!(existing(&workspace, escaping).is_err(), "{escaping}");
-            assert!(destination(&workspace, escaping).is_err(), "{escaping}");
-        }
-        assert!(existing(&workspace, "ok.txt").is_ok());
-        let nested = destination(&workspace, "out/deep/file.bin")?;
-        assert!(nested.starts_with(&workspace) && workspace.join("out/deep").is_dir());
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&base, workspace.join("link"))?;
-            assert!(existing(&workspace, "link/secret").is_err());
-            // A link inside the workspace may not lead into a download's private directory.
-            std::fs::create_dir(workspace.join(".ma2a-downloads"))?;
-            std::fs::write(workspace.join(".ma2a-downloads/held"), b"z")?;
-            std::os::unix::fs::symlink(".ma2a-downloads", workspace.join("alias"))?;
-            assert!(existing(&workspace, "alias/held").is_err());
-            std::os::unix::fs::symlink("ok.txt", workspace.join("ok-link"))?;
-            assert!(existing(&workspace, "ok-link").is_ok());
-            assert!(destination(&workspace, "link/new").is_err());
-            // A FIFO would block the reader forever; directories are not files either.
-            let made = std::process::Command::new("mkfifo")
-                .arg(workspace.join("pipe"))
-                .status()?;
-            assert!(made.success());
-            assert!(existing(&workspace, "pipe").is_err());
-            assert!(existing(&workspace, "out").is_err());
-        }
-        std::fs::remove_dir_all(&base)?;
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_destinations_share_a_new_directory() -> Result<(), Box<dyn std::error::Error>> {
-        // Given: calls that each create a file below the same directory, not there yet.
-        let workspace = std::env::temp_dir().join(format!("ma2a-shared-{}", std::process::id()));
-        std::fs::create_dir_all(&workspace)?;
-        let barrier = std::sync::Barrier::new(8);
-
-        // When: they resolve their destinations at the same moment, round after round.
-        let failures = std::thread::scope(|scope| {
-            let calls: Vec<_> = (0..8)
-                .map(|call| {
-                    let (workspace, barrier) = (&workspace, &barrier);
-                    scope.spawn(move || {
-                        (0..100)
-                            .filter(|round| {
-                                barrier.wait();
-                                destination(workspace, &format!("r{round}/s/f{call}")).is_err()
-                            })
-                            .count()
-                    })
-                })
-                .collect();
-            calls
-                .into_iter()
-                .map(|call| call.join().unwrap_or(usize::MAX))
-                .sum::<usize>()
-        });
-
-        // Then: whoever creates the directory first, every call gets its destination.
-        std::fs::remove_dir_all(&workspace)?;
-        assert_eq!(failures, 0);
-        Ok(())
-    }
-}
+#[path = "workspace_tests.rs"]
+mod tests;
