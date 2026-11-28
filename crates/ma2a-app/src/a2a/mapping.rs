@@ -101,6 +101,14 @@ pub(super) struct Detail {
     pub(super) artifacts: bool,
 }
 
+/// The newest Agent prompt for a waiting task, tracked separately from history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prompt<'a> {
+    Absent,
+    Message(&'a Value),
+    Elided,
+}
+
 /// The status of a task: its state, when it last changed, and the message that explains
 /// it (the result, the failure, or the newest Agent message while it waits).
 pub(super) fn status(details: &Value, latest: Option<&Value>) -> Value {
@@ -133,17 +141,23 @@ pub(super) fn status(details: &Value, latest: Option<&Value>) -> Value {
 /// for `status.message`.
 pub(super) fn task(
     details: &Value,
-    (history, waiting, base): (&[Value], Option<&Value>, &str),
+    (history, waiting, base): (&[Value], Prompt<'_>, &str),
     detail: Detail,
 ) -> Value {
     let summary = details.get("task").unwrap_or(details);
     let id = text(summary, "/task_id").unwrap_or_default();
-    let latest_agent = waiting.or_else(|| {
-        history
-            .iter()
-            .rev()
-            .find(|message| text(message, "/role") == Some("ROLE_AGENT"))
-    });
+    let local_state = text(summary, "/state").unwrap_or_default();
+    let (latest_agent, prompt_elided) = match waiting {
+        Prompt::Message(message) => (Some(message), false),
+        Prompt::Elided => (None, local_state == "waiting"),
+        Prompt::Absent => (
+            history
+                .iter()
+                .rev()
+                .find(|message| text(message, "/role") == Some("ROLE_AGENT")),
+            false,
+        ),
+    };
     let mut task = Map::new();
     task.insert("id".to_owned(), json!(id));
     task.insert("contextId".to_owned(), json!(id));
@@ -172,6 +186,7 @@ pub(super) fn task(
             // Whether the local API's view left out a message too large for it.
             "inputElided": details.get("input_elided") == Some(&Value::Bool(true)),
             "resultElided": details.get("result_elided") == Some(&Value::Bool(true)),
+            "promptElided": prompt_elided,
         }}),
     );
     Value::Object(task)
@@ -181,7 +196,7 @@ pub(super) fn task(
 mod tests {
     use serde_json::json;
 
-    use super::{Detail, segment, state, status, task};
+    use super::{Detail, Prompt, segment, state, status, task};
 
     #[test]
     fn a_message_the_local_view_left_out_is_flagged_as_left_out() {
@@ -199,7 +214,7 @@ mod tests {
         };
 
         // When
-        let shown = task(&details, (&[], None, "b"), detail);
+        let shown = task(&details, (&[], Prompt::Absent, "b"), detail);
 
         // Then: the task says so, rather than look like one that completed with no result.
         assert_eq!(

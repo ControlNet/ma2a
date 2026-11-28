@@ -39,43 +39,60 @@ pub(super) fn last_seq(task: &Value) -> u32 {
         .unwrap_or(0)
 }
 
-/// The messages of a task, oldest first.
-///
-/// A local task's history is every retained message event; another Endpoint's shows only
-/// what its details carry, the input and the result.
-async fn history(served: Served<'_>, details: &Value) -> Result<Vec<Value>, Refusal> {
-    let task = text(details, "/task/task_id");
-    let Route::Local(_) = served.route else {
-        let mut history = Vec::new();
-        for (field, id) in [("input", "input"), ("result", "result")] {
-            if let Some(message) = details.get(field).filter(|message| !message.is_null()) {
-                history.push(mapping::message(message, (task, id)));
-            }
+/// Newest Agent prompt tracked separately from rendered history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitingPrompt {
+    Absent,
+    Message(Value),
+    Elided,
+}
+
+impl WaitingPrompt {
+    const fn as_ref(&self) -> mapping::Prompt<'_> {
+        match self {
+            Self::Absent => mapping::Prompt::Absent,
+            Self::Message(message) => mapping::Prompt::Message(message),
+            Self::Elided => mapping::Prompt::Elided,
         }
-        return Ok(history);
+    }
+}
+
+/// Reads retained message events of a local task up to `last_seq`, collecting history when
+/// requested and tracking the newest Agent prompt (or its elision) separately.
+async fn local_events(
+    served: Served<'_>,
+    details: &Value,
+    collect_history: bool,
+) -> Result<(Vec<Value>, WaitingPrompt), Refusal> {
+    let task = text(details, "/task/task_id");
+    let mut history = if collect_history {
+        details
+            .get("input")
+            .filter(|input| !input.is_null())
+            .map(|input| mapping::message(input, (task, "input")))
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
     };
-    // The input opens the task; the event log records the messages after it.
-    let mut history: Vec<Value> = details
-        .get("input")
-        .filter(|input| !input.is_null())
-        .map(|input| mapping::message(input, (task, "input")))
-        .into_iter()
-        .collect();
+    let mut prompt = WaitingPrompt::Absent;
     // Only the events the details counted, so the history agrees with the state beside it.
     let last = u64::from(last_seq(details));
     let mut after = Some(0);
     while let Some(from) = after.filter(|from| *from < last) {
         let fields = fields([("task_id", json!(task)), ("after", json!(from))]);
         let page = served.backend.local("agent_task_events", fields).await?;
-        after = add_page(&mut history, &page, (task, from, last));
+        let collect = collect_history.then_some(&mut history);
+        after = add_page((collect, &mut prompt), &page, (task, from, last));
     }
-    Ok(history)
+    Ok((history, prompt))
 }
 
 /// Adds the messages of one page of a task's events after `after`, up to the event `last`, to
-/// `history`; returns where the next page starts, while one is left to read.
+/// `history` (when collected) and updates `prompt`; returns where the next page starts, while
+/// one is left to read.
 fn add_page(
-    history: &mut Vec<Value>,
+    (mut history, prompt): (Option<&mut Vec<Value>>, &mut WaitingPrompt),
     page: &Value,
     (task, after, last): (&str, u64, u64),
 ) -> Option<u64> {
@@ -92,7 +109,19 @@ fn add_page(
         }
         after = seq;
         if let Some(message) = event.get("message").filter(|message| !message.is_null()) {
-            history.push(mapping::message(message, (task, &format!("m{seq}"))));
+            let mapped = mapping::message(message, (task, &format!("m{seq}")));
+            if mapped.get("role").and_then(Value::as_str) == Some("ROLE_AGENT") {
+                *prompt = WaitingPrompt::Message(mapped.clone());
+            }
+            if let Some(history) = history.as_deref_mut() {
+                history.push(mapped);
+            }
+        } else if event.get("kind").and_then(Value::as_str) == Some("message")
+            && event.get("message_elided") == Some(&Value::Bool(true))
+        {
+            // The local API omits role when eliding an oversized message; clear any earlier
+            // Agent prompt so an older question cannot stand in for a newer elided one.
+            *prompt = WaitingPrompt::Elided;
         }
     }
     page.get("more")
@@ -118,29 +147,36 @@ pub(super) async fn of(
     // the caller asked for no history.
     let (history, prompt) = match served.route {
         Route::Local(_) => {
-            let history = if detail.history == Some(0) && !waiting {
-                Vec::new()
+            let collect_history = detail.history != Some(0);
+            if !collect_history && !waiting {
+                (Vec::new(), WaitingPrompt::Absent)
             } else {
-                history(served, details).await?
-            };
-            (history, None)
+                local_events(served, details, collect_history).await?
+            }
         }
         Route::Remote(..) => {
+            let task = text(details, "/task/task_id");
             let history = if detail.history == Some(0) {
                 Vec::new()
             } else {
-                history(served, details).await?
+                ["input", "result"]
+                    .into_iter()
+                    .filter_map(|field| {
+                        let message = details.get(field).filter(|message| !message.is_null())?;
+                        Some(mapping::message(message, (task, field)))
+                    })
+                    .collect()
             };
             let prompt = if waiting {
-                let task = text(details, "/task/task_id");
                 super::remote::waiting_prompt(
                     served.backend,
                     served.route,
                     (task, last_seq(details)),
                 )
                 .await?
+                .map_or(WaitingPrompt::Absent, WaitingPrompt::Message)
             } else {
-                None
+                WaitingPrompt::Absent
             };
             (history, prompt)
         }
@@ -213,6 +249,10 @@ pub(super) async fn wait(
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "view_local_tests.rs"]
+mod local_tests;
 
 #[cfg(all(test, unix))]
 #[path = "view_remote_tests.rs"]

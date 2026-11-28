@@ -5,7 +5,7 @@ use serde_json::json;
 use ma2a_core::service::AgentId;
 use ma2a_runtime::ipc::IpcPaths;
 
-use super::{Served, add_page, of};
+use super::{Served, WaitingPrompt, add_page, of};
 use crate::a2a::{
     backend::{Backend, Route},
     mapping::Detail,
@@ -23,13 +23,18 @@ fn history_stops_at_the_last_event_the_details_counted() {
 
     // When
     let mut history = Vec::new();
-    let next = add_page(&mut history, &page, ("t", 0, 2));
+    let mut prompt = WaitingPrompt::Absent;
+    let next = add_page((Some(&mut history), &mut prompt), &page, ("t", 0, 2));
 
     // Then
     assert_eq!(history.len(), 1);
     assert_eq!(next, None);
     let mut whole = Vec::new();
-    assert_eq!(add_page(&mut whole, &page, ("t", 0, 3)), Some(3));
+    let mut whole_prompt = WaitingPrompt::Absent;
+    assert_eq!(
+        add_page((Some(&mut whole), &mut whole_prompt), &page, ("t", 0, 3)),
+        Some(3)
+    );
     assert_eq!(whole.len(), 2);
 }
 
@@ -58,4 +63,29 @@ async fn a_view_without_history_reads_no_events() -> Result<(), Box<dyn std::err
     // A waiting task's status still shows the newest Agent message, read from its events.
     assert!(of(served, &details("waiting"), none).await.is_err());
     Ok(())
+}
+
+#[test]
+fn a_newer_agent_message_clears_an_earlier_elided_message() {
+    let first = json!({"role": "agent", "parts": [{"kind": "text", "content": "q1"}]});
+    let second = json!({"role": "agent", "parts": [{"kind": "text", "content": "q2"}]});
+    let page = json!({
+        "events": [
+            {"seq": 1, "kind": "message", "message": first, "message_elided": false},
+            {"seq": 2, "kind": "message", "message": null, "message_elided": true},
+            {"seq": 3, "kind": "message", "message": second, "message_elided": false},
+        ],
+        "more": false,
+    });
+    let mut history = Vec::new();
+    let mut prompt = WaitingPrompt::Absent;
+    assert_eq!(
+        add_page((Some(&mut history), &mut prompt), &page, ("t", 0, 3)),
+        None
+    );
+    assert_eq!(history.len(), 2);
+    assert!(matches!(
+        prompt,
+        WaitingPrompt::Message(ref value) if value.pointer("/parts/0/text") == Some(&json!("q2"))
+    ));
 }
