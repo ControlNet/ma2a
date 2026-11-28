@@ -1247,3 +1247,174 @@ async fn aborted_starting_recorded_before_go_write_diverts_to_abort() -> TestRes
     shutdown.cancel();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_expiry_abort_decision_persists_across_daemon_restart() -> TestResult {
+    let harness = Harness::new("c10-abort-restart").await?;
+    let (setup_manager, setup_shutdown) = harness.manager();
+    let start_spec = start("sleep 1")?;
+    let (creation, credentials) = setup_manager
+        .create((harness.creator, request_id(129)?), &start_spec)
+        .await?;
+    let ProcessCreation::Created(created) = creation else {
+        return Err("expected Created row".into());
+    };
+    harness
+        .store
+        .processes(move |repo| {
+            repo.transition_process(
+                created.id,
+                ProcessTransition {
+                    to: ProcessState::Starting,
+                    reason: None,
+                    termination: None,
+                    at_ms: 10,
+                },
+            )
+        })
+        .await??;
+    setup_shutdown.cancel();
+
+    let (first, first_shutdown) = harness.manager();
+    let address = first.address(created.id);
+    if let Some(parent) = std::path::Path::new(address.as_str()).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = address.bind()?;
+    let (initial_dropped_tx, initial_dropped_rx) = tokio::sync::oneshot::channel();
+    let (abort_failed_tx, abort_failed_rx) = tokio::sync::oneshot::channel();
+    let (recovered_req_tx, recovered_req_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        // 1. Initial connection for dispatch_go closes once the lease expires.
+        let initial = accept_proven_connection(&listener, &credentials).await?;
+        let _closed = initial_dropped_rx.await;
+        drop(initial);
+        // 2. First Abort connection fails transiently before proving itself.
+        drop(listener.accept().await?);
+        let _notified = abort_failed_tx.send(());
+        // 3. After daemon restart, recovery against the same awaiting supervisor with the same
+        //    valid grant MUST send Abort, never Go.
+        let (mut reader, mut writer) = accept_proven_connection(&listener, &credentials).await?;
+        let req = reader.expect().await?;
+        let parsed = SupervisorRequest::from_bytes(req.payload())?;
+        let _sent = recovered_req_tx.send(parsed);
+        let reply = match parsed {
+            SupervisorRequest::Abort => SupervisorStatus::NeverStarted(10),
+            _ => SupervisorStatus::Running(1, 10),
+        };
+        writer.frame(FrameKind::Outcome, &reply.to_bytes()).await?;
+        writer.shutdown().await?;
+        TestResult::Ok(())
+    });
+
+    harness
+        .store
+        .set_go_dispatch_hold(Duration::from_millis(80))
+        .await;
+    let (entered_rx, release_tx) = first.arm_after_final_authorize_gate();
+    first.reconcile().await;
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx).await??;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    harness.store.advance_revision().await?;
+    let _close_initial = initial_dropped_tx.send(());
+    let _released = release_tx.send(());
+
+    // Wait until the first Abort connection has failed, then stop the first daemon incarnation.
+    tokio::time::timeout(Duration::from_secs(5), abort_failed_rx).await??;
+    first_shutdown.cancel();
+    first.0.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), first.0.tasks.wait()).await?;
+
+    let still_starting = harness
+        .store
+        .processes(move |repo| repo.process(created.id))
+        .await??
+        .ok_or("missing Starting Process")?;
+    assert_eq!(still_starting.state, ProcessState::Starting);
+    assert_eq!(
+        still_starting.starting_abort,
+        Some(ma2a_store::ProcessStartingAbort::Expired)
+    );
+
+    // Recover in a fresh daemon incarnation with the same grant still valid.
+    let (second, second_shutdown) = harness.manager();
+    second.reconcile().await;
+
+    let parsed = tokio::time::timeout(Duration::from_secs(5), recovered_req_rx).await??;
+    assert_eq!(parsed, SupervisorRequest::Abort);
+    server.await??;
+    let failed = reaches(&second, created.id, ProcessState::Failed).await?;
+    assert_eq!(failed.reason, Some(ProcessReason::Interrupted));
+    assert_eq!(failed.starting_abort, None);
+    second_shutdown.cancel();
+    second.0.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), second.0.tasks.wait()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_expired_abort_re_adopts_already_active_authorized_child_after_restart()
+-> TestResult {
+    let harness = Harness::new("c10-active-restart").await?;
+    let (prior_manager, prior_shutdown) = harness.manager();
+    let marker = harness.state.0.join("child-c10-active-restart");
+    let start_spec = start(&format!("touch {}; sleep 5", marker.display()))?;
+    let (creation, credentials) = prior_manager
+        .create((harness.creator, request_id(130)?), &start_spec)
+        .await?;
+    let ProcessCreation::Created(created) = creation else {
+        return Err("expected Created row".into());
+    };
+    let _watch = prior_manager.launch(credentials, start_spec).await?;
+    harness
+        .store
+        .processes(move |repo| {
+            repo.transition_process(
+                created.id,
+                ProcessTransition {
+                    to: ProcessState::Starting,
+                    reason: None,
+                    termination: None,
+                    at_ms: 10,
+                },
+            )
+        })
+        .await??;
+    // Prior boot already sent Go, then a later expired-lease abort decision was persisted before
+    // the daemon restarted.
+    let go_channel = prior_manager
+        .address(created.id)
+        .connect(&credentials)
+        .await?;
+    let reported = crate::processes::follow::request(go_channel, SupervisorRequest::Go).await?;
+    assert!(matches!(reported, SupervisorStatus::Running(_, _)));
+    harness
+        .store
+        .processes(move |repo| {
+            repo.record_process_starting_abort(
+                created.id,
+                ma2a_store::ProcessStartingAbort::Expired,
+            )
+        })
+        .await??;
+    prior_shutdown.cancel();
+
+    let (second, second_shutdown) = harness.manager();
+    second.reconcile().await;
+
+    let running = reaches(&second, created.id, ProcessState::Running).await?;
+    assert_eq!(running.state, ProcessState::Running);
+    assert_eq!(running.starting_abort, None);
+    assert!(
+        marker.exists(),
+        "authorized active child must be re-adopted"
+    );
+    let _ended = second
+        .terminate((None, created.id), (100, ProcessReason::Requested))
+        .await;
+    second_shutdown.cancel();
+    second.0.tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), second.0.tasks.wait()).await?;
+    Ok(())
+}

@@ -11,11 +11,24 @@ use crate::StoreError;
 /// Every column of one Process row, in [`PROCESS_COLUMNS`] order.
 pub(crate) const PROCESS_COLUMNS: &str = "process_id, creator_endpoint_id, request_id, fingerprint, \
      start, name, state, reason, termination_kind, termination_value, secret, created_at_ms, \
-     started_at_ms, ended_at_ms, archived_at_ms";
+     started_at_ms, ended_at_ms, archived_at_ms, starting_abort";
 
 const MALFORMED: StoreError = StoreError::SchemaMismatch {
     detail: "persisted Process is malformed",
 };
+
+/// Why a `starting` Process must be aborted instead of sending `go` on retries or recovery.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "every persisted abort cause must be handled explicitly"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStartingAbort {
+    /// The Store's `go` dispatch hold expired before `go` was written.
+    Expired,
+    /// Creator authorization was confirmed withdrawn before `go` was written.
+    Unauthorized,
+}
 
 /// Creation, start, end, and archive times of one Process in Unix milliseconds.
 #[expect(
@@ -61,6 +74,8 @@ pub struct ProcessRecord {
     pub termination: Option<Termination>,
     /// The supervisor ownership secret, held only while the Process is not terminal.
     pub secret: Option<[u8; 32]>,
+    /// Persisted abort intent while `state` is `Starting`.
+    pub starting_abort: Option<ProcessStartingAbort>,
     /// Lifecycle times.
     pub times: ProcessTimes,
 }
@@ -79,6 +94,7 @@ impl std::fmt::Debug for ProcessRecord {
             .field("reason", &self.reason)
             .field("termination", &self.termination)
             .field("secret", &self.secret.map(|_| "<redacted>"))
+            .field("starting_abort", &self.starting_abort)
             .field("times", &self.times)
             .finish_non_exhaustive()
     }
@@ -164,6 +180,25 @@ const fn termination(
     }
 }
 
+pub(crate) const fn starting_abort_code(abort: ProcessStartingAbort) -> u8 {
+    match abort {
+        ProcessStartingAbort::Expired => 0,
+        ProcessStartingAbort::Unauthorized => 1,
+    }
+}
+
+fn starting_abort(
+    code: Option<u8>,
+    state: ProcessState,
+) -> Result<Option<ProcessStartingAbort>, StoreError> {
+    match code {
+        None => Ok(None),
+        Some(0) if state == ProcessState::Starting => Ok(Some(ProcessStartingAbort::Expired)),
+        Some(1) if state == ProcessState::Starting => Ok(Some(ProcessStartingAbort::Unauthorized)),
+        _ => Err(MALFORMED),
+    }
+}
+
 fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], StoreError> {
     <[u8; N]>::try_from(bytes).map_err(|_| MALFORMED)
 }
@@ -171,7 +206,7 @@ fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], StoreError> {
 type RawRow = (
     (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>),
     (Option<Vec<u8>>, Option<String>, u8, Option<u8>),
-    (Option<u8>, Option<u32>, Option<Vec<u8>>),
+    (Option<u8>, Option<u32>, Option<Vec<u8>>, Option<u8>),
     (u64, Option<u64>, Option<u64>, Option<u64>),
 );
 
@@ -180,7 +215,7 @@ pub(crate) fn read_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
     Ok((
         (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
         (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
-        (row.get(8)?, row.get(9)?, row.get(10)?),
+        (row.get(8)?, row.get(9)?, row.get(10)?, row.get(15)?),
         (row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?),
     ))
 }
@@ -193,7 +228,8 @@ pub(crate) fn decode_row(raw: RawRow) -> Result<ProcessRecord, StoreError> {
         rest,
         times,
     ) = raw;
-    let (kind, value, secret) = rest;
+    let (kind, value, secret, abort_value) = rest;
+    let state = state(state_value)?;
     Ok(ProcessRecord {
         id: ProcessId::from_bytes(fixed(&id)?),
         creator: EndpointId::try_from(creator.as_slice()).map_err(|_| MALFORMED)?,
@@ -201,10 +237,11 @@ pub(crate) fn decode_row(raw: RawRow) -> Result<ProcessRecord, StoreError> {
         fingerprint: fixed(&fingerprint)?,
         start,
         name,
-        state: state(state_value)?,
+        state,
         reason: reason(reason_value)?,
         termination: termination(kind, value)?,
         secret: secret.as_deref().map(fixed).transpose()?,
+        starting_abort: starting_abort(abort_value, state)?,
         times: ProcessTimes {
             created_ms: times.0,
             started_ms: times.1,

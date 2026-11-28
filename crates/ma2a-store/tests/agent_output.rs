@@ -453,8 +453,9 @@ fn a_task_stored_before_schema_twelve_takes_its_newest_recorded_time() -> TestRe
              INSERT INTO local_mutation_fences(request_id, fingerprint)
              VALUES (NEW.request_id, NEW.fingerprint);
          END;
+         ALTER TABLE processes DROP COLUMN starting_abort;
          ALTER TABLE agent_tasks DROP COLUMN changed_at_ms;
-         DELETE FROM schema_migrations WHERE version IN (12, 13, 14); PRAGMA user_version = 11;",
+         DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15); PRAGMA user_version = 11;",
     )?;
     drop(connection);
 
@@ -516,8 +517,9 @@ fn schema_twelve_backfills_changed_at_ms_from_the_last_state_event() -> TestResu
              INSERT INTO local_mutation_fences(request_id, fingerprint)
              VALUES (NEW.request_id, NEW.fingerprint);
          END;
+         ALTER TABLE processes DROP COLUMN starting_abort;
          ALTER TABLE agent_tasks DROP COLUMN changed_at_ms;
-         DELETE FROM schema_migrations WHERE version IN (12, 13, 14); PRAGMA user_version = 11;",
+         DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15); PRAGMA user_version = 11;",
     )?;
     drop(connection);
 
@@ -1212,8 +1214,9 @@ fn schema_thirteen_prunes_orphaned_outbox_rows_on_upgrade() -> TestResult {
              INSERT INTO local_mutation_fences(request_id, fingerprint)
              VALUES (NEW.request_id, NEW.fingerprint);
          END;
+         ALTER TABLE processes DROP COLUMN starting_abort;
          DELETE FROM agent_tasks WHERE task_id = X'01010101010101010101010101010101';
-         DELETE FROM schema_migrations WHERE version IN (13, 14);
+         DELETE FROM schema_migrations WHERE version IN (13, 14, 15);
          PRAGMA user_version = 12;",
     )?;
     drop(connection);

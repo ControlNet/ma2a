@@ -233,7 +233,8 @@ impl Repository {
              termination_value = ?5,
              started_at_ms = CASE WHEN ?2 = 2 THEN ?6 ELSE started_at_ms END,
              ended_at_ms = CASE WHEN ?7 THEN ?6 ELSE NULL END,
-             secret = CASE WHEN ?7 THEN NULL ELSE secret END
+             secret = CASE WHEN ?7 THEN NULL ELSE secret END,
+             starting_abort = NULL
              WHERE process_id = ?1",
             params![
                 id.as_bytes().as_slice(),

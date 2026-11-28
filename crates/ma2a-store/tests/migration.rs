@@ -391,3 +391,63 @@ fn storage_doc_matches_current_schema_version_and_lists_every_migration() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn version_fourteen_starting_process_migrates_with_empty_abort_intent() -> TestResult {
+    use ma2a_core::service::{ProcessId, ProcessState};
+    use ma2a_store::ProcessStartingAbort;
+
+    let state = TempState::new("v14-process-starting-abort")?;
+    let config = StoreConfig::new(state.path());
+    let connection = Connection::open(config.database_path())?;
+    for migration in [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0002_web_auth.sql"),
+        include_str!("../migrations/0003_relay_persistence.sql"),
+        include_str!("../migrations/0004_local_mutation_replay.sql"),
+        include_str!("../migrations/0005_relay_advertisement_activity.sql"),
+        include_str!("../migrations/0006_mutation_fences.sql"),
+        include_str!("../migrations/0007_service_exposures.sql"),
+        include_str!("../migrations/0008_processes.sql"),
+        include_str!("../migrations/0009_agents.sql"),
+        include_str!("../migrations/0010_hosted_services.sql"),
+        include_str!("../migrations/0011_departure_receipts.sql"),
+        include_str!("../migrations/0012_agent_task_changed.sql"),
+        include_str!("../migrations/0013_agent_outbox_task_fk.sql"),
+        include_str!("../migrations/0014_retryable_mutation_fences.sql"),
+    ] {
+        connection.execute_batch(migration)?;
+    }
+    let id = ProcessId::from_bytes([0x55; 16]);
+    connection.execute(
+        "INSERT INTO processes (process_id, creator_endpoint_id, request_id, fingerprint,
+         start, name, state, secret, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'migrated', 1, ?6, 100)",
+        (
+            id.as_bytes().as_slice(),
+            [0x11_u8; 32].as_slice(),
+            [0x22_u8; 16].as_slice(),
+            [0x33_u8; 32].as_slice(),
+            b"start".as_slice(),
+            [0x44_u8; 32].as_slice(),
+        ),
+    )?;
+    connection.pragma_update(None, "user_version", 14_u32)?;
+    drop(connection);
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        fs::set_permissions(config.database_path(), fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut repository = Repository::open(&config)?;
+    let migrated = repository.process(id)?.ok_or("missing migrated Process")?;
+    assert_eq!(migrated.state, ProcessState::Starting);
+    assert_eq!(migrated.starting_abort, None);
+    let updated = repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    assert_eq!(
+        updated.value().starting_abort,
+        Some(ProcessStartingAbort::Expired)
+    );
+    Ok(())
+}

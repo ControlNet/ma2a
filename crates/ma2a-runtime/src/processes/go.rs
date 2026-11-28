@@ -1,26 +1,24 @@
 //! Ordered `go` dispatch against durable Process authorization.
 
+mod abort;
+
 use std::{pin::Pin, task::Poll};
 
 use ma2a_core::{
     EndpointId,
-    service::{FrameHeader, FrameKind, ProcessId, ServiceError},
+    service::{FrameHeader, FrameKind, ServiceError},
 };
 use ma2a_services::supervisor::{Channel, Credentials, SupervisorRequest, SupervisorStatus};
+pub(super) use ma2a_store::ProcessStartingAbort as AbortCause;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+
+pub(super) use abort::AbortOutcome;
 
 use super::{
     ProcessManager,
-    follow::{ANSWER_MARGIN, AbortOutcome, read_supervisor_status, request},
+    follow::{ANSWER_MARGIN, read_supervisor_status, request},
 };
 use crate::store::GoDispatchLease;
-
-/// Why a `starting` Process must be aborted instead of sending `go` on retries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AbortCause {
-    Expired,
-    Unauthorized,
-}
 
 /// Outcome of deciding and dispatching `go` on an authenticated supervisor channel.
 pub(super) enum GoDispatch {
@@ -122,36 +120,6 @@ pub(super) async fn write_go_with_lease<W: AsyncWrite + Unpin>(
 }
 
 impl ProcessManager {
-    pub(super) fn record_aborted_starting(&self, id: ProcessId, cause: AbortCause) {
-        let mut coordination = self.coordination();
-        coordination
-            .aborted_starting
-            .entry(id)
-            .and_modify(|existing| {
-                if cause == AbortCause::Unauthorized {
-                    *existing = AbortCause::Unauthorized;
-                }
-            })
-            .or_insert(cause);
-    }
-
-    pub(super) fn clear_expired_abort(&self, id: ProcessId) {
-        let mut coordination = self.coordination();
-        if coordination.aborted_starting.get(&id) == Some(&AbortCause::Expired) {
-            coordination.aborted_starting.remove(&id);
-        }
-    }
-
-    pub(super) fn aborted_starting_cause(&self, id: ProcessId) -> Option<AbortCause> {
-        self.coordination().aborted_starting.get(&id).copied()
-    }
-
-    pub(super) fn clear_process_coordination(&self, id: ProcessId) {
-        let mut coordination = self.coordination();
-        coordination.terminating.remove(&id);
-        coordination.aborted_starting.remove(&id);
-    }
-
     /// Checks remote authorization (if remote), then orders `go` dispatch with authorization
     /// changes on the Store so a completed withdrawal aborts instead of starting the child.
     pub(super) async fn dispatch_go(
@@ -188,24 +156,6 @@ impl ProcessManager {
         Self::wait_gate(&self.0.gates.after_authorize).await;
         self.authorize_and_send_go((credentials, creator), channel)
             .await
-    }
-
-    async fn abort_starting(
-        &self,
-        ((id, creator), cause): ((ProcessId, EndpointId), AbortCause),
-        channel: Channel,
-    ) -> GoDispatch {
-        self.record_aborted_starting(id, cause);
-        match self
-            .settle_starting_abort(((id, creator), cause), channel)
-            .await
-        {
-            Ok(AbortOutcome::Aborted) => GoDispatch::Aborted,
-            Ok(AbortOutcome::StillAuthorizedActive) => {
-                GoDispatch::Deferred(ServiceError::Unavailable)
-            }
-            Err(error) => GoDispatch::AbortFailed(error),
-        }
     }
 
     async fn authorize_and_send_go(
@@ -258,10 +208,14 @@ impl ProcessManager {
             Ok(WriteGoOutcome::Expired { .. }) => {
                 drop((reader, writer));
                 self.record_aborted_starting(id, AbortCause::Expired);
+                let _persisted = self.persist_aborted_starting(id, AbortCause::Expired).await;
                 return match self.address(id).connect(credentials).await {
                     Ok(channel) => {
-                        self.abort_starting(((id, creator), AbortCause::Expired), channel)
-                            .await
+                        self.settle_starting_abort_dispatch(
+                            ((id, creator), AbortCause::Expired),
+                            channel,
+                        )
+                        .await
                     }
                     Err(error) => GoDispatch::AbortFailed(error),
                 };

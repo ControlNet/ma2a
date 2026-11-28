@@ -109,6 +109,9 @@ impl ProcessManager {
             if record.state == ProcessState::Created {
                 self.settle_created((record.id, Some(record)), CreatedSettlement::Interrupted);
             } else {
+                if let Some(cause) = record.starting_abort {
+                    self.record_aborted_starting(record.id, cause);
+                }
                 self.follow(record.id, None);
             }
         }

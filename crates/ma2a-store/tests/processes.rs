@@ -11,7 +11,7 @@ use ma2a_core::{
 use ma2a_store::{
     ENDED_RETENTION_MS, LocalExposure, MAX_ACTIVE_PROCESSES, MAX_ACTIVE_PROCESSES_PER_CREATOR,
     MAX_RETAINED_PROCESSES_PER_CREATOR, NewProcess, ProcessArchive, ProcessCreation, ProcessFilter,
-    ProcessTransition, Repository, StoreConfig, StoreError,
+    ProcessStartingAbort, ProcessTransition, Repository, StoreConfig, StoreError,
 };
 use rusqlite::Connection;
 use support::{TempState, TestResult, TestResultValue as TestValue};
@@ -373,7 +373,7 @@ fn schema_seven_exposures_survive_the_process_migration() -> TestResult {
     drop(repository);
     let connection = Connection::open(config.database_path())?;
     connection.execute_batch(
-        "DROP TRIGGER reserve_mutation_fence; ALTER TABLE local_mutation_fences DROP COLUMN retryable; CREATE TRIGGER reserve_mutation_fence BEFORE INSERT ON local_mutation_replay BEGIN INSERT INTO local_mutation_fences(request_id, fingerprint) VALUES (NEW.request_id, NEW.fingerprint); END; DELETE FROM schema_migrations WHERE version IN (12, 13, 14); DROP TABLE departure_receipts; DELETE FROM schema_migrations WHERE version = 11; DROP TABLE hosted_services; DELETE FROM schema_migrations WHERE version = 10; DROP TABLE agent_outbox; DROP TABLE agent_tool_calls; DROP TABLE agent_artifacts; DROP TABLE agent_task_events; DROP TABLE agent_tasks; DROP TABLE agent_instances; DROP TABLE agents; DELETE FROM schema_migrations WHERE version = 9; DROP TABLE processes; DELETE FROM schema_migrations WHERE version = 8; PRAGMA user_version = 7;",
+        "DROP TRIGGER reserve_mutation_fence; ALTER TABLE local_mutation_fences DROP COLUMN retryable; CREATE TRIGGER reserve_mutation_fence BEFORE INSERT ON local_mutation_replay BEGIN INSERT INTO local_mutation_fences(request_id, fingerprint) VALUES (NEW.request_id, NEW.fingerprint); END; DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15); DROP TABLE departure_receipts; DELETE FROM schema_migrations WHERE version = 11; DROP TABLE hosted_services; DELETE FROM schema_migrations WHERE version = 10; DROP TABLE agent_outbox; DROP TABLE agent_tool_calls; DROP TABLE agent_artifacts; DROP TABLE agent_task_events; DROP TABLE agent_tasks; DROP TABLE agent_instances; DROP TABLE agents; DELETE FROM schema_migrations WHERE version = 9; DROP TABLE processes; DELETE FROM schema_migrations WHERE version = 8; PRAGMA user_version = 7;",
     )?;
     drop(connection);
     let mut reopened = Repository::open(&config)?;
@@ -586,5 +586,65 @@ fn local_creation_checks_live_limits_before_archiving_and_reclaims_atomically() 
             .ok_or("missing")?
             .is_archived()
     );
+    Ok(())
+}
+
+#[test]
+fn starting_abort_persists_upgrades_clears_and_resets_on_transition() -> TestResult {
+    let state = TempState::new("process-starting-abort")?;
+    let mut repository = Repository::open(&StoreConfig::new(state.path()))?;
+    let id = created(
+        repository
+            .create_process(&new_process(1, (endpoint(1), request(1)?), 1))?
+            .value(),
+    )?;
+
+    // No-op before Starting.
+    let before_rev = repository.revision()?;
+    let created_row =
+        repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    assert_eq!(created_row.revision(), before_rev);
+    assert_eq!(created_row.value().starting_abort, None);
+
+    // Persists Expired on Starting and clears it on explicit clear.
+    repository.transition_process(id, step(ProcessState::Starting, 2))?;
+    let expired = repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    assert_eq!(
+        expired.value().starting_abort,
+        Some(ProcessStartingAbort::Expired)
+    );
+    let cleared = repository.clear_process_starting_expired_abort(id)?;
+    assert_eq!(cleared.value().starting_abort, None);
+
+    // Upgrades Expired -> Unauthorized, ignores downgrade back to Expired, and ignores expired clear.
+    repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    let unauthorized =
+        repository.record_process_starting_abort(id, ProcessStartingAbort::Unauthorized)?;
+    assert_eq!(
+        unauthorized.value().starting_abort,
+        Some(ProcessStartingAbort::Unauthorized)
+    );
+    let kept = repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    assert_eq!(kept.revision(), unauthorized.revision());
+    assert_eq!(
+        kept.value().starting_abort,
+        Some(ProcessStartingAbort::Unauthorized)
+    );
+    let not_cleared = repository.clear_process_starting_expired_abort(id)?;
+    assert_eq!(not_cleared.revision(), unauthorized.revision());
+    assert_eq!(
+        not_cleared.value().starting_abort,
+        Some(ProcessStartingAbort::Unauthorized)
+    );
+
+    // Transitioning out of Starting clears starting_abort.
+    let failed = repository.transition_process(
+        id,
+        ProcessTransition {
+            reason: Some(ProcessReason::Interrupted),
+            ..step(ProcessState::Failed, 3)
+        },
+    )?;
+    assert_eq!(failed.value().starting_abort, None);
     Ok(())
 }

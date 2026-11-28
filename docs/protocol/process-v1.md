@@ -426,7 +426,7 @@ has a deadline: `terminate` waits its grace period plus 10 s, and every other re
 | Stored state | Supervisor proven | Supervisor proven gone |
 | --- | --- | --- |
 | `created` | send `abort`; the Process becomes `failed(interrupted)` | `failed(interrupted)` |
-| `starting` | send `go` again (idempotent), then follow its reports | a recorded end decides; otherwise `lost(supervisor_lost)` |
+| `starting` | send `go` again (idempotent), then follow its reports; if an abort decision was persisted on `starting`, send `abort` instead | a recorded end decides; otherwise `lost(supervisor_lost)` |
 | `running` | re-adopt and keep watching | a recorded end decides; otherwise `lost(supervisor_lost)` |
 
 A recorded end maps to a state as follows:
@@ -468,11 +468,13 @@ is terminated with a 5 s grace period and reason `unauthorized`.
   withdrawal, and current authorization is rechecked before recording a new remote start and ordered
   with dispatching `go` on the Store (both on initial bring-up and when resuming a `starting`
   Process) so a withdrawal that completes before `go` is sent cannot start a child. If authorization
-  was lost or the Store dispatch hold expired before `go` was written, the Runtime aborts the
-  supervisor (`failed(interrupted)`) without starting a child and keeps that abort decision across
-  transient settlement failures; if a resumed `starting` supervisor already has a running child
-  (`process_active`), a confirmed withdrawal terminates it (`terminated(unauthorized)`), whereas a
-  hold expiry rechecks authorization and re-adopts the child if still authorized. If the
+  was lost or the Store dispatch hold expired before `go` was written, the Runtime persists the
+  abort intent on the `starting` record before retrying settlement, aborts the supervisor
+  (`failed(interrupted)`) without starting a child, and honors that persisted abort decision across
+  transient settlement failures and daemon restarts; if a resumed `starting` supervisor already has
+  a running child (`process_active`), a confirmed withdrawal terminates it
+  (`terminated(unauthorized)`), whereas a hold expiry rechecks authorization and clears the
+  persisted intent to re-adopt the child if still authorized. If the
   authorization check is temporarily unavailable, the Runtime retries without sending `go`.
 
 The same sweep restarts the follower of any live Process that lost it.
