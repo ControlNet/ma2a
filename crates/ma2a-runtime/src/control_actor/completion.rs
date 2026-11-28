@@ -4,7 +4,20 @@ use crate::{
     control_sync::{ControlChanges, ControlFailure},
 };
 use ma2a_core::EndpointId;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
+
+const CONTROL_PROJECTION_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const CONTROL_PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5);
+
+pub(super) fn control_projection_retry_delay(failures: u32) -> Duration {
+    let Some(shift) = failures.checked_sub(1) else {
+        return Duration::ZERO;
+    };
+    let factor = 1_u32.checked_shl(shift.min(31)).unwrap_or(u32::MAX);
+    CONTROL_PROJECTION_RETRY_INITIAL
+        .saturating_mul(factor)
+        .min(CONTROL_PROJECTION_RETRY_MAX)
+}
 
 #[derive(Default)]
 struct LookupSignal(tokio::sync::watch::Sender<bool>);
@@ -108,12 +121,31 @@ impl Actor {
         let before_peers = self.synchronized_control_peers.peers().clone();
         let before_relay = self.state.relay.clone();
         let result = self.reconcile_control_completion_inner().await;
+        if result.is_ok() {
+            self.maintenance.control_projection_failures = 0;
+        }
         if self.synchronized_control_peers.peers() != &before_peers
             || self.state.relay != before_relay
         {
             self.view_sequence = self.view_sequence.saturating_add(1);
         }
         result
+    }
+
+    pub(crate) fn schedule_control_projection(&mut self) {
+        if self.maintenance.control_completion.is_some()
+            && self.maintenance.control_projections.is_empty()
+        {
+            let store = self.store.clone();
+            let delay =
+                control_projection_retry_delay(self.maintenance.control_projection_failures);
+            self.maintenance.control_projections.spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let _ = store.revision().await;
+            });
+        }
     }
 
     async fn reconcile_control_completion_inner(&mut self) -> Result<(), RuntimeError> {

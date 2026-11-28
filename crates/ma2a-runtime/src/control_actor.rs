@@ -21,6 +21,8 @@ mod fairness_tests;
 #[cfg(test)]
 mod inbound_projection_tests;
 #[cfg(test)]
+mod projection_backoff_tests;
+#[cfg(test)]
 mod projection_tests;
 #[cfg(test)]
 mod scheduling_tests;
@@ -164,17 +166,6 @@ impl Actor {
         Self::absorb_background("control projection", reconciled)?;
         self.schedule_control_projection();
         Ok(())
-    }
-
-    pub(crate) fn schedule_control_projection(&mut self) {
-        if self.maintenance.control_completion.is_some()
-            && self.maintenance.control_projections.is_empty()
-        {
-            let store = self.store.clone();
-            self.maintenance.control_projections.spawn(async move {
-                let _ = store.revision().await;
-            });
-        }
     }
 
     /// Retains a bounded in-memory round history. It is a diagnostic, never a log:

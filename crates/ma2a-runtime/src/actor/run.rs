@@ -194,6 +194,10 @@ impl Actor {
                     if let Some(joined) = joined {
                         joined.map_err(RuntimeError::from)?;
                         let reconciled = self.reconcile_control_completion().await;
+                        if reconciled.is_err() {
+                            self.maintenance.control_projection_failures =
+                                self.maintenance.control_projection_failures.saturating_add(1);
+                        }
                         Self::absorb_background("control projection", reconciled)?;
                         self.schedule_control_projection();
                     }
