@@ -85,27 +85,12 @@ async fn ipv6_wildcard_and_ipv4_loopback_same_port_reconfiguration_succeeds() ->
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", windows))]
-struct ProspectiveOnlyV6Guard;
-
-#[cfg(any(target_os = "linux", windows))]
-impl Drop for ProspectiveOnlyV6Guard {
-    fn drop(&mut self) {
-        *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dual_stack_wildcard_relay_stops_before_ipv4_replacement_when_prospective_is_ipv6_only()
 -> TestResult {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    let _serial = crate::actor::relay_server::PROPOSED_IPV6_ONLY_TEST_LOCK
-        .lock()
-        .await;
     let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
     let (_state, runtime, space, transport, bound) =
         setup_tls_relay("dual-stack-relay-prospective-v6only", ipv6_wildcard).await?;
@@ -113,10 +98,7 @@ async fn dual_stack_wildcard_relay_stops_before_ipv4_replacement_when_prospectiv
     if std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
         .is_ok_and(|value| value.trim() == "0")
     {
-        *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(true);
-        let _guard = ProspectiveOnlyV6Guard;
+        handle.set_proposed_ipv6_only_override(Some(true));
         let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
         handle
             .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
@@ -128,14 +110,11 @@ async fn dual_stack_wildcard_relay_stops_before_ipv4_replacement_when_prospectiv
 }
 
 #[cfg(windows)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn ipv6_only_wildcard_relay_survives_occupied_ipv4_when_prospective_is_dual_stack()
 -> TestResult {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    let _serial = crate::actor::relay_server::PROPOSED_IPV6_ONLY_TEST_LOCK
-        .lock()
-        .await;
     let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
     let (_state, runtime, space, transport, bound) =
         setup_tls_relay("v6only-relay-prospective-dualstack", ipv6_wildcard).await?;
@@ -143,10 +122,7 @@ async fn ipv6_only_wildcard_relay_survives_occupied_ipv4_when_prospective_is_dua
     let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
     let occupied_v4 = std::net::TcpListener::bind(ipv4_loopback)?;
 
-    *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
-    let _guard = ProspectiveOnlyV6Guard;
+    handle.set_proposed_ipv6_only_override(Some(false));
     assert!(
         handle
             .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
@@ -184,5 +160,85 @@ async fn ipv4_loopback_transitions_to_mapped_ipv4_and_mapped_wildcard_on_same_po
     assert_relay_state(&handle, (wildcard_v4, mapped_wildcard), false).await?;
 
     runtime.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn forced_prospective_override_does_not_affect_native_probe() -> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use crate::actor::relay_server::{
+        Ipv6WildcardMode, probe_proposed_ipv6_wildcard_mode,
+        probe_proposed_ipv6_wildcard_mode_with,
+    };
+
+    let probe_addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, 8443).into();
+    let native_mode = probe_proposed_ipv6_wildcard_mode(probe_addr)
+        .ok_or("native IPv6 wildcard probe unavailable")?;
+    let forced_only_v6 = native_mode == Ipv6WildcardMode::DualStack;
+
+    let initial_v4: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+    let (_state_forced, runtime_forced, space_forced, transport_forced, bound_forced) =
+        setup_tls_relay("forced-override-isolated-a", initial_v4).await?;
+    let (_state_native, runtime_native, space_native, transport_native, bound_native) =
+        setup_tls_relay("forced-override-isolated-b", initial_v4).await?;
+    let handle_forced = runtime_forced.handle();
+    let handle_native = runtime_native.handle();
+    handle_forced.set_proposed_ipv6_only_override(Some(forced_only_v6));
+
+    assert_eq!(probe_proposed_ipv6_wildcard_mode(probe_addr), Some(native_mode));
+    assert_eq!(
+        probe_proposed_ipv6_wildcard_mode_with(probe_addr, Some(forced_only_v6)),
+        Some(Ipv6WildcardMode::from_only_v6(forced_only_v6))
+    );
+
+    let wildcard_forced: SocketAddr = (Ipv6Addr::UNSPECIFIED, bound_forced.port()).into();
+    let wildcard_native: SocketAddr = (Ipv6Addr::UNSPECIFIED, bound_native.port()).into();
+    if native_mode == Ipv6WildcardMode::DualStack {
+        let (forced_res, native_res) = tokio::join!(
+            handle_forced.set_relay_configuration(native_tls_config(
+                space_forced,
+                wildcard_forced,
+                transport_forced,
+            )),
+            handle_native.set_relay_configuration(native_tls_config(
+                space_native,
+                wildcard_native,
+                transport_native,
+            )),
+        );
+        assert!(forced_res.is_err());
+        native_res?;
+        assert_relay_state(&handle_forced, (bound_forced, initial_v4), true).await?;
+        assert_relay_state(&handle_native, (wildcard_native, wildcard_native), false).await?;
+    } else {
+        let occupied_v6 = {
+            let socket = tokio::net::TcpSocket::new_v6()?;
+            rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+            socket.bind(wildcard_native)?;
+            socket.listen(1024)?
+        };
+        let (forced_res, native_res) = tokio::join!(
+            handle_forced.set_relay_configuration(native_tls_config(
+                space_forced,
+                wildcard_forced,
+                transport_forced,
+            )),
+            handle_native.set_relay_configuration(native_tls_config(
+                space_native,
+                wildcard_native,
+                transport_native,
+            )),
+        );
+        forced_res?;
+        assert!(native_res.is_err());
+        assert_relay_state(&handle_forced, (wildcard_forced, wildcard_forced), false).await?;
+        assert_relay_state(&handle_native, (bound_native, initial_v4), true).await?;
+        drop(occupied_v6);
+    }
+
+    runtime_forced.shutdown().await?;
+    runtime_native.shutdown().await?;
     Ok(())
 }

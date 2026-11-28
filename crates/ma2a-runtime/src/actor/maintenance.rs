@@ -30,6 +30,8 @@ pub(crate) struct Maintenance {
     pub(crate) relay_map_apply_attempts: usize,
     #[cfg(test)]
     pub(crate) control_round_gate: std::sync::Arc<std::sync::Mutex<Option<ControlRoundGate>>>,
+    #[cfg(test)]
+    pub(crate) proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 #[cfg(test)]

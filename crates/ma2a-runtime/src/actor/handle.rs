@@ -36,6 +36,8 @@ pub struct RuntimeHandle {
     #[cfg(test)]
     control_round_gate:
         std::sync::Arc<std::sync::Mutex<Option<super::maintenance::ControlRoundGate>>>,
+    #[cfg(test)]
+    proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 impl RuntimeHandle {
@@ -95,6 +97,7 @@ impl RuntimeHandle {
         #[cfg(test)] control_round_gate: std::sync::Arc<
             std::sync::Mutex<Option<super::maintenance::ControlRoundGate>>,
         >,
+        #[cfg(test)] proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     ) -> Self {
         Self {
             commands,
@@ -114,7 +117,17 @@ impl RuntimeHandle {
             candidate_refresh_attempts,
             #[cfg(test)]
             control_round_gate,
+            #[cfg(test)]
+            proposed_ipv6_only_override,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proposed_ipv6_only_override(&self, value: Option<bool>) {
+        *self
+            .proposed_ipv6_only_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
     }
 
     #[cfg(test)]

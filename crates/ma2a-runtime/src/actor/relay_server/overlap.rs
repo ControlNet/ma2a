@@ -49,29 +49,26 @@ pub(crate) fn ipv6_wildcard_mode<Fd: rustix::fd::AsFd>(
     }
 }
 
-#[cfg(test)]
-pub(crate) static PROPOSED_IPV6_ONLY_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-pub(crate) static PROPOSED_IPV6_ONLY_OVERRIDE: std::sync::Mutex<Option<bool>> =
-    std::sync::Mutex::new(None);
-
 pub(crate) fn probe_proposed_ipv6_wildcard_mode(addr: SocketAddr) -> Option<Ipv6WildcardMode> {
     match addr.ip().to_canonical() {
         IpAddr::V6(v6) if v6.is_unspecified() => {
-            #[cfg(test)]
-            {
-                let override_mode = *PROPOSED_IPV6_ONLY_OVERRIDE
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(only_v6) = override_mode {
-                    return Some(Ipv6WildcardMode::from_only_v6(only_v6));
-                }
-            }
             let socket = tokio::net::TcpSocket::new_v6().ok()?;
             ipv6_wildcard_mode(addr, &socket)
         }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn probe_proposed_ipv6_wildcard_mode_with(
+    addr: SocketAddr,
+    override_only_v6: Option<bool>,
+) -> Option<Ipv6WildcardMode> {
+    match addr.ip().to_canonical() {
+        IpAddr::V6(v6) if v6.is_unspecified() => match override_only_v6 {
+            Some(only_v6) => Some(Ipv6WildcardMode::from_only_v6(only_v6)),
+            None => probe_proposed_ipv6_wildcard_mode(addr),
+        },
         _ => None,
     }
 }

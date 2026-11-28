@@ -6,12 +6,12 @@ use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
 };
+#[cfg(test)]
+pub(crate) use overlap::probe_proposed_ipv6_wildcard_mode_with;
 pub(crate) use overlap::{
     Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
     probe_proposed_ipv6_wildcard_mode,
 };
-#[cfg(test)]
-pub(crate) use overlap::{PROPOSED_IPV6_ONLY_OVERRIDE, PROPOSED_IPV6_ONLY_TEST_LOCK};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PrivateRelayApply {
@@ -102,10 +102,18 @@ impl Actor {
                         old.listen_addr(),
                         old.listener_ipv6_only().map(Ipv6WildcardMode::from_only_v6),
                     );
-                    let proposed = ListenerEndpoint::new(
+                    #[cfg(test)]
+                    let proposed_mode = probe_proposed_ipv6_wildcard_mode_with(
                         new.listen_addr(),
-                        probe_proposed_ipv6_wildcard_mode(new.listen_addr()),
+                        *self
+                            .maintenance
+                            .proposed_ipv6_only_override
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
                     );
+                    #[cfg(not(test))]
+                    let proposed_mode = probe_proposed_ipv6_wildcard_mode(new.listen_addr());
+                    let proposed = ListenerEndpoint::new(new.listen_addr(), proposed_mode);
                     listeners_conflict(bound, proposed)
                 });
         if conflicts || desired.is_none() {
