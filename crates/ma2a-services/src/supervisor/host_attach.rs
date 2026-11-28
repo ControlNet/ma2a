@@ -43,9 +43,18 @@ pub(super) async fn attach<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Err(error) => return writer.reject(error).await,
         }
     };
-    let window = *shared.output.borrow();
-    let Some((start, truncated)) = window.resolve(from) else {
-        return writer.reject(ServiceError::InvalidInput).await;
+    let mut window = *shared.output.borrow();
+    let (start, truncated) = if let Some(resolved) = window.resolve(from) {
+        resolved
+    } else {
+        window = match shared.published_window().await {
+            Ok(window) => window,
+            Err(error) => return writer.reject(error).await,
+        };
+        let Some(resolved) = window.resolve(from) else {
+            return writer.reject(ServiceError::InvalidInput).await;
+        };
+        resolved
     };
     let accept = encode_reading((start, window.first_available, window.end), truncated);
     writer.frame(FrameKind::Accept, &accept).await?;

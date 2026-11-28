@@ -53,7 +53,7 @@ fn shared_fixture(
         start: ProcessStart::new(spec, false, 1_048_576)?,
         status: watch::Sender::new(SupervisorStatus::Awaiting),
         output: watch::Sender::new(log.window()),
-        log: Mutex::new(log),
+        log: Arc::new(Mutex::new(log)),
         stdin: tokio::sync::Mutex::new(None),
         writer: AtomicBool::new(false),
         requests,

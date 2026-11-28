@@ -1,7 +1,7 @@
 //! An attachment whose input the child does not take, under a paused clock.
 
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize},
 };
 
@@ -64,7 +64,7 @@ fn child() -> TestResult<Child> {
         start: ProcessStart::new(spec, true, 1 << 24)?,
         status: watch::Sender::new(SupervisorStatus::Running(1, 1)),
         output: watch::Sender::new(log.window()),
-        log: Mutex::new(log),
+        log: Arc::new(Mutex::new(log)),
         stdin: tokio::sync::Mutex::new(child.stdin.take()),
         writer: AtomicBool::new(false),
         requests: tokio::sync::mpsc::channel(1).0,

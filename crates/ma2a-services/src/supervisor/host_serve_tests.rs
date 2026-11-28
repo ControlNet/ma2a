@@ -60,7 +60,7 @@ impl ServerFixture {
             start: ProcessStart::new(spec, false, 1_048_576)?,
             status: watch::Sender::new(SupervisorStatus::Running(42, 1)),
             output: watch::Sender::new(log.window()),
-            log: Mutex::new(log),
+            log: Arc::new(Mutex::new(log)),
             stdin: tokio::sync::Mutex::new(None),
             writer: AtomicBool::new(false),
             requests: tx,

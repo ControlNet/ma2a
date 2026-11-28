@@ -43,7 +43,7 @@ pub(super) struct Shared {
     pub(super) directory: PathBuf,
     pub(super) start: ProcessStart,
     pub(super) status: watch::Sender<SupervisorStatus>,
-    pub(super) log: Mutex<LogWriter>,
+    pub(super) log: Arc<Mutex<LogWriter>>,
     pub(super) output: watch::Sender<LogWindow>,
     pub(super) stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pub(super) writer: AtomicBool,
@@ -90,6 +90,18 @@ impl Shared {
             shared.publish_window(log.window());
         })
         .await;
+    }
+
+    /// Waits for any in-flight log mutation to publish, then returns the watch window.
+    pub(super) async fn published_window(&self) -> Result<LogWindow, ServiceError> {
+        let log = Arc::clone(&self.log);
+        let output = self.output.subscribe();
+        tokio::task::spawn_blocking(move || {
+            let _guard = log.lock().unwrap_or_else(PoisonError::into_inner);
+            *output.borrow()
+        })
+        .await
+        .map_err(|_| ServiceError::Internal)
     }
 
     /// Appends one output chunk and publishes the new window.
@@ -174,7 +186,7 @@ pub async fn supervise(launch: Launch) -> io::Result<()> {
         directory: launch.directory,
         start: launch.start,
         status: watch::Sender::new(SupervisorStatus::Awaiting),
-        log: Mutex::new(log),
+        log: Arc::new(Mutex::new(log)),
         output: watch::Sender::new(window),
         stdin: tokio::sync::Mutex::new(None),
         writer: AtomicBool::new(false),

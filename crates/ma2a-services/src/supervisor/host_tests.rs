@@ -37,7 +37,7 @@ fn test_shared(label: &str, limit: u64) -> TestResult<(TempDir, Arc<Shared>)> {
         start: ProcessStart::new(spec, false, 1_048_576)?,
         status: watch::Sender::new(SupervisorStatus::Running(1, 1)),
         output: watch::Sender::new(log.window()),
-        log: Mutex::new(log),
+        log: Arc::new(Mutex::new(log)),
         stdin: tokio::sync::Mutex::new(None),
         writer: AtomicBool::new(false),
         requests,
@@ -154,4 +154,71 @@ async fn failed_write_with_unremovable_empty_segment_keeps_window_valid_and_mono
     assert!(!watcher.has_changed()?);
 
     assert_live_attach_accepts(&shared, LogFrom::Start, (0, 0, 0)).await
+}
+
+async fn assert_live_attach_rejects_invalid_input(shared: &Shared, from: LogFrom) -> TestResult {
+    let (one, two) = tokio::io::duplex(MAX_DATA_CHUNK_LEN);
+    let ((daemon_read, _daemon_write), (host_read, host_write)) =
+        (tokio::io::split(one), tokio::io::split(two));
+    let mut reader = FrameReader::new(daemon_read);
+    let (mut host_reader, mut host_writer) =
+        (FrameReader::new(host_read), FrameWriter::new(host_write));
+    let attached = host_attach::attach(
+        (&mut host_reader, &mut host_writer),
+        shared,
+        (from, StdinRelay::Disabled),
+    );
+    let daemon = async {
+        let reject = reader.expect().await?;
+        assert_eq!(reject.kind(), FrameKind::Reject, "{reject:?}");
+        assert_eq!(reject.payload(), &[ServiceError::InvalidInput.code()]);
+        TestResult::Ok(())
+    };
+    let (attached, daemon) = tokio::join!(attached, daemon);
+    attached?;
+    daemon?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_attach_accepts_retained_cursor_across_publication_gate() -> TestResult {
+    let (_root, shared) = test_shared("attach-publication-gate", 1_048_576)?;
+    let (entered_tx, entered_rx) = std_mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+
+    let append_shared = Arc::clone(&shared);
+    let appender = tokio::task::spawn_blocking(move || {
+        set_before_publish(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        append_shared.append(Channel::Output, b"aaaa");
+    });
+
+    tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
+    let log_dir = shared.log_directory();
+    let disk_window = crate::supervisor::log::window(&log_dir)?;
+    let retained = crate::supervisor::log::read(&log_dir, 0, 1024)?;
+    assert_eq!(disk_window, LogWindow::new(0, 4));
+    assert_eq!(retained.next, 4);
+    assert_eq!(*shared.output.borrow(), LogWindow::new(0, 0));
+
+    let attach_shared = Arc::clone(&shared);
+    let attach_task = tokio::spawn(async move {
+        assert_live_attach_accepts(&attach_shared, LogFrom::Cursor(retained.next), (4, 0, 4)).await
+    });
+
+    // An unrelated task on this single-threaded runtime must still make progress while Attach
+    // waits off-worker for the writer mutex before releasing the publication gate.
+    let progress = tokio::spawn(async { 42_u8 });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), progress).await??,
+        42
+    );
+
+    let _ = release_tx.send(());
+    appender.await?;
+    tokio::time::timeout(Duration::from_secs(5), attach_task).await???;
+
+    assert_live_attach_rejects_invalid_input(&shared, LogFrom::Cursor(5)).await
 }

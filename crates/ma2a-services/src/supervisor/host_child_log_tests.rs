@@ -81,7 +81,7 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
         start: ProcessStart::new(spec, false, 1_048_576)?,
         status: watch::Sender::new(SupervisorStatus::Awaiting),
         output: watch::Sender::new(log.window()),
-        log: std::sync::Mutex::new(log),
+        log: std::sync::Arc::new(std::sync::Mutex::new(log)),
         stdin: tokio::sync::Mutex::new(None),
         writer: std::sync::atomic::AtomicBool::new(false),
         requests,
