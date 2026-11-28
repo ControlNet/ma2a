@@ -4,14 +4,10 @@
 
 use std::{
     ffi::c_void,
-    fs::{File, OpenOptions},
+    fs::File,
     io,
     mem::{self, offset_of},
-    os::windows::{
-        ffi::OsStrExt as _,
-        fs::OpenOptionsExt as _,
-        io::{AsRawHandle as _, FromRawHandle as _},
-    },
+    os::windows::io::{AsRawHandle as _, FromRawHandle as _},
     path::Path,
     ptr,
 };
@@ -30,9 +26,8 @@ use windows_sys::Win32::{
         SetSecurityDescriptorDacl,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetDriveTypeW, READ_CONTROL,
-        WRITE_DAC, WRITE_OWNER,
+        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW,
+        GetFullPathNameW, READ_CONTROL,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
@@ -40,7 +35,10 @@ use windows_sys::Win32::{
     },
 };
 
-use super::windows_sid::{Sid, administrators, aligned_storage, current_user, local_system};
+use super::{
+    windows_ops::{check_bool, private_acl, status_result, verbatim_wide},
+    windows_sid::{Sid, administrators, aligned_storage, current_user, local_system},
+};
 
 /// Whether the drive named by `letter` is a network share, as a mapped network drive is.
 pub(super) fn is_remote_drive(letter: u8) -> bool {
@@ -50,38 +48,44 @@ pub(super) fn is_remote_drive(letter: u8) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
-/// Opens `path`, a file or a directory, itself rather than whatever a link there points at,
-/// to read its security descriptor and, when `write`, to replace its owner and DACL.
-pub(super) fn open(path: &Path, write: bool) -> io::Result<File> {
-    let extra = if write { WRITE_DAC | WRITE_OWNER } else { 0 };
-    OpenOptions::new()
-        .access_mode(READ_CONTROL | extra)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
-/// Makes the current user the owner and grants full control to the user and SYSTEM alone,
-/// under a protected DACL; `inherit` carries the ACE flags a directory's children inherit by.
-pub(super) fn protect(file: &File, inherit: ACE_FLAGS) -> io::Result<()> {
-    let (user, mut storage) = private_acl(inherit)?;
-    apply_owner_and_dacl(file, &user, storage.as_mut_ptr().cast::<ACL>())
-}
-
 /// Creates a new regular file at `path` atomically under a protected current-user-and-SYSTEM
 /// DACL so it never exists on disk with inherited permissions.
 pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    wide.push(0);
-    let (_user, mut storage) = private_acl(0)?;
+    with_private_attributes(path, 0, |wide, attributes| {
+        // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes`
+        // points to the live initialized security descriptor and ACL above.
+        let handle = unsafe {
+            CreateFileW(
+                wide,
+                GENERIC_WRITE | READ_CONTROL,
+                0,
+                attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: [Category 8 - FFI boundary] `handle` is an owned handle returned by CreateFileW.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
+}
+
+fn with_private_attributes<T>(
+    path: &Path,
+    inherit: ACE_FLAGS,
+    work: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    let wide = verbatim_wide(path, full_path_wide)?;
+    let (_user, mut storage) = private_acl(inherit)?;
     let acl = storage.as_mut_ptr().cast::<ACL>();
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let sd = ptr::from_mut(&mut descriptor).cast::<c_void>();
     // SAFETY: [Category 8 - FFI boundary] `sd` points to writable SECURITY_DESCRIPTOR storage.
     check_bool(unsafe { InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) })?;
-    // SAFETY: [Category 8 - FFI boundary] `sd` is initialized and `acl` outlives CreateFileW.
+    // SAFETY: [Category 8 - FFI boundary] `sd` is initialized and `acl` outlives `work`.
     check_bool(unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) })?;
     // SAFETY: [Category 8 - FFI boundary] `sd` is initialized; SE_DACL_PROTECTED blocks inheritance.
     check_bool(unsafe { SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) })?;
@@ -90,39 +94,39 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes` points
-    // to the live initialized security descriptor and ACL above.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE | READ_CONTROL,
-            0,
-            &raw const attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+    work(wide.as_ptr(), &attributes)
+}
+
+fn full_path_wide(wide: &[u16]) -> io::Result<Vec<u16>> {
+    let mut buffer = vec![0_u16; wide.len().max(260) + 16];
+    loop {
+        let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+        // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `buffer` has
+        // `capacity` writable UTF-16 code units.
+        let length = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                capacity,
+                buffer.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let needed = usize::try_from(length).unwrap_or(usize::MAX);
+        if needed < buffer.len() {
+            buffer.truncate(needed);
+            return Ok(buffer);
+        }
+        if needed > 65_536 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        buffer.resize(needed, 0);
     }
-    // SAFETY: [Category 8 - FFI boundary] `handle` is an owned handle returned by CreateFileW.
-    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// Replaces the owner and the DACL with a protected list of Allow `rules`, each an access mask,
-/// the ACE flags its inheritance is set by, and the account it is granted to.
-#[cfg(test)]
-pub(super) fn set_owner_and_dacl(
-    file: &File,
-    owner: &Sid,
-    rules: &[(u32, ACE_FLAGS, &Sid)],
-) -> io::Result<()> {
-    let mut storage = build_acl(rules)?;
-    apply_owner_and_dacl(file, owner, storage.as_mut_ptr().cast::<ACL>())
-}
-
-fn apply_owner_and_dacl(file: &File, owner: &Sid, acl: *mut ACL) -> io::Result<()> {
+pub(super) fn apply_owner_and_dacl(file: &File, owner: &Sid, acl: *mut ACL) -> io::Result<()> {
     let information = OWNER_SECURITY_INFORMATION
         | DACL_SECURITY_INFORMATION
         | PROTECTED_DACL_SECURITY_INFORMATION;
@@ -142,19 +146,7 @@ fn apply_owner_and_dacl(file: &File, owner: &Sid, acl: *mut ACL) -> io::Result<(
     status_result(status)
 }
 
-fn private_acl(inherit: ACE_FLAGS) -> io::Result<(Sid, Vec<usize>)> {
-    let (user, system) = (current_user()?, local_system()?);
-    let rules = [
-        (FILE_ALL_ACCESS, inherit, &user),
-        (FILE_ALL_ACCESS, inherit, &system),
-    ];
-    // Running as SYSTEM, the two are one account, granted once.
-    let count = if user.is(system.as_ptr()) { 1 } else { 2 };
-    let storage = build_acl(rules.get(..count).unwrap_or_default())?;
-    Ok((user, storage))
-}
-
-fn build_acl(rules: &[(u32, ACE_FLAGS, &Sid)]) -> io::Result<Vec<usize>> {
+pub(super) fn build_acl(rules: &[(u32, ACE_FLAGS, &Sid)]) -> io::Result<Vec<usize>> {
     let ace_base = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
     let size = rules
         .iter()
@@ -310,14 +302,4 @@ impl Drop for Descriptor {
         // GetSecurityInfo, or is null, and is freed exactly once, after its last use.
         let _freed = unsafe { LocalFree(self.raw) };
     }
-}
-
-fn check_bool(ok: i32) -> io::Result<()> {
-    (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
-}
-
-fn status_result(status: u32) -> io::Result<()> {
-    (status == 0)
-        .then_some(())
-        .ok_or_else(|| io::Error::from_raw_os_error(i32::try_from(status).unwrap_or(i32::MAX)))
 }

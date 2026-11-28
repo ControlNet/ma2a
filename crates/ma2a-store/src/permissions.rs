@@ -235,39 +235,18 @@ fn check_type(
     Ok(())
 }
 
-/// Checks the object itself through one handle, so a link put in its place is seen as a link.
 #[cfg(windows)]
 fn validate_private_path(
     path: &Path,
     target: &'static str,
     kind: PathKind,
 ) -> Result<(), StoreError> {
-    let file = windows_acl::open(path, false)?;
-    check_type(&file.metadata()?, target, kind)?;
-    if !windows_acl::is_private(&file).unwrap_or(false) {
-        return Err(StoreError::WindowsAcl {
-            operation: "validation",
-        });
-    }
-    Ok(())
+    windows_ops::validate_private(path, target, kind)
 }
 
-/// Protects the object `path` names, after checking through the same handle that it is not a
-/// link or another kind of object put there since the caller looked.
 #[cfg(windows)]
 fn apply_windows_acl(path: &Path, target: &'static str, kind: PathKind) -> Result<(), StoreError> {
-    use windows_sys::Win32::Security::{CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE};
-
-    let inherit = match kind {
-        PathKind::Directory => CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
-        PathKind::File => 0,
-    };
-    let failed = |_: std::io::Error| StoreError::WindowsAcl {
-        operation: "application",
-    };
-    let file = windows_acl::open(path, true).map_err(failed)?;
-    check_type(&file.metadata()?, target, kind)?;
-    windows_acl::protect(&file, inherit).map_err(failed)
+    windows_ops::apply_acl(path, target, kind)
 }
 
 #[cfg(not(windows))]
@@ -275,40 +254,9 @@ const fn is_remote(_path: &Path) -> bool {
     false
 }
 
-/// Only a drive letter names a local volume for certain: `\\?\GLOBALROOT\Device\Mup\…` and
-/// other verbatim or device paths can reach a network share as well as a UNC path can. A drive
-/// letter can be mapped to a network share too, and a directory link on a local drive can point
-/// at one, so the nearest level that exists, with every link resolved, must be on a local drive
-/// as well. A link counts as existing even when its target cannot be reached. Whatever cannot be
-/// resolved, or read, counts as remote.
 #[cfg(windows)]
 fn is_remote(path: &Path) -> bool {
-    if !is_on_local_drive(path) {
-        return true;
-    }
-    for level in path.ancestors() {
-        match fs::symlink_metadata(level) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return true,
-            Ok(_) => return !fs::canonicalize(level).is_ok_and(|real| is_on_local_drive(&real)),
-        }
-    }
-    true
-}
-
-/// Whether `path` starts with the letter of a drive that is not a network share.
-#[cfg(windows)]
-fn is_on_local_drive(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(
-            prefix.kind(),
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)
-                if !windows_acl::is_remote_drive(letter)
-        )
-    )
+    windows_ops::is_remote(path)
 }
 
 #[derive(Clone, Copy)]
@@ -321,5 +269,7 @@ enum PathKind {
 mod windows_acl;
 #[cfg(all(test, windows))]
 mod windows_acl_tests;
+#[cfg(windows)]
+mod windows_ops;
 #[cfg(windows)]
 mod windows_sid;

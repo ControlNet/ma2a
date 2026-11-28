@@ -1,15 +1,30 @@
 use std::path::Path;
 
 use windows_sys::Win32::{
-    Security::{CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE},
+    Security::{ACE_FLAGS, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE},
     Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
 };
 
 use super::{
     PathKind, apply_windows_acl, ensure_private_dir, validate_local_absolute,
-    validate_private_file, validate_private_path, windows_acl, windows_sid,
+    validate_private_file, validate_private_path, windows_acl, windows_ops, windows_sid,
 };
 use crate::StoreError;
+
+fn set_owner_and_dacl(
+    path: &Path,
+    owner: &windows_sid::Sid,
+    rules: &[(u32, ACE_FLAGS, &windows_sid::Sid)],
+) -> std::io::Result<()> {
+    let mut storage = windows_acl::build_acl(rules)?;
+    windows_acl::apply_owner_and_dacl(
+        &windows_ops::open(path, true)?,
+        owner,
+        storage
+            .as_mut_ptr()
+            .cast::<windows_sys::Win32::Security::ACL>(),
+    )
+}
 
 /// Replaces the file's DACL with protected rules: the current user with `rights`, and
 /// SYSTEM with full control when `system`.
@@ -19,7 +34,7 @@ fn set_rules(path: &Path, rights: u32, system: bool) -> std::io::Result<()> {
     if system {
         rules.push((FILE_ALL_ACCESS, 0, &local_system));
     }
-    windows_acl::set_owner_and_dacl(&windows_acl::open(path, true)?, &user, &rules)
+    set_owner_and_dacl(path, &user, &rules)
 }
 
 #[test]
@@ -157,7 +172,7 @@ fn a_rule_for_children_alone_is_not_full_control_over_the_directory()
             (FILE_ALL_ACCESS, inherit, &user),
             (FILE_ALL_ACCESS, flags, &system),
         ];
-        windows_acl::set_owner_and_dacl(&windows_acl::open(&path, true)?, &user, &rules)
+        set_owner_and_dacl(&path, &user, &rules)
     };
     // SYSTEM's full control applies to the directory's children only.
     set_system_flags(inherit | INHERIT_ONLY_ACE)?;
