@@ -70,6 +70,7 @@ pub(crate) struct StoreClient {
 pub(crate) struct StoreBackend {
     repository: Repository,
     key_store: KeyStore,
+    lookup_version: u64,
     pending_relay_publication: Option<pending_relay::PendingRelayPublication>,
     #[cfg(test)]
     relay_publication_fail_after: Option<usize>,

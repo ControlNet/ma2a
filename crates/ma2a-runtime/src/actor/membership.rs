@@ -110,6 +110,7 @@ impl Actor {
                 },
                 BTreeSet::new(),
             );
+            self.schedule_control_projection();
             let _receivers = self
                 .events
                 .send(RuntimeEvent::memberships_changed(revision));

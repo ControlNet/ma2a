@@ -180,11 +180,7 @@ impl StoreBackend {
                 local_endpoint_id,
                 now_ms,
                 reply,
-            } => drop(reply.send(crate::control_sync::load_lookup(
-                &self.repository,
-                local_endpoint_id,
-                now_ms,
-            ))),
+            } => drop(reply.send(self.load_control_lookup(local_endpoint_id, now_ms))),
             StoreCommand::LoadRelayMap {
                 local_endpoint_id,
                 now_ms,
@@ -204,10 +200,10 @@ impl StoreBackend {
                 reply,
             } => self.reply_relay_authorizations(local_endpoint_id, reply),
             StoreCommand::PrepareControlRound { input, reply } => {
-                drop(reply.send(crate::control_sync::prepare_round(&self.repository, &input)));
+                drop(reply.send(self.prepare_control_round(&input)));
             }
             StoreCommand::RespondControl { input, reply } => {
-                local_control::respond(&mut self.repository, &input, reply);
+                self.respond_control(&input, reply);
             }
             StoreCommand::AuthorizeControl { input, reply } => {
                 local_control::authorize(&self.repository, &input, reply);
@@ -222,7 +218,7 @@ impl StoreBackend {
                     let _ = lease.cancel();
                     let _unsent = reply.send(Err(ma2a_net::ControlRejection::Unavailable.into()));
                 } else {
-                    local_control::apply(&mut self.repository, &input, reply);
+                    self.apply_control(&input, reply);
                 }
             }
             StoreCommand::AuthorizeEcho {

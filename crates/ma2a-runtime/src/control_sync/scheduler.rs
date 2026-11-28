@@ -26,6 +26,7 @@ pub(crate) struct ControlRoundRunner {
     client: ControlClient,
     clock: Arc<dyn RuntimeClock>,
     lookup_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    lookup_version: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl ControlRoundRunner {
@@ -39,6 +40,7 @@ impl ControlRoundRunner {
             client,
             clock,
             lookup_ready: None,
+            lookup_version: None,
         }
     }
 
@@ -47,6 +49,14 @@ impl ControlRoundRunner {
         lookup_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         self.lookup_ready = Some(lookup_ready);
+        self
+    }
+
+    pub(crate) fn with_lookup_version(
+        mut self,
+        lookup_version: tokio::sync::watch::Receiver<u64>,
+    ) -> Self {
+        self.lookup_version = Some(lookup_version);
         self
     }
 
@@ -102,7 +112,18 @@ impl ControlRoundRunner {
         let local_endpoint_id = request.local_endpoint_id;
         let prepared =
             run_before_deadline(&mut deadline, self.store.prepare_control_round(request)).await??;
-        let mut pending = DialQueue::new(prepared);
+        if !prepared.peers.is_empty()
+            && let Some(mut lookup_version) = self.lookup_version.take()
+            && prepared.lookup_version > *lookup_version.borrow()
+        {
+            let required = prepared.lookup_version;
+            let _installed = run_before_deadline(
+                &mut deadline,
+                lookup_version.wait_for(|installed| *installed >= required),
+            )
+            .await?;
+        }
+        let mut pending = DialQueue::new(prepared.peers);
         let had_peers = !pending.is_empty();
         let mut dials = JoinSet::new();
         let mut synchronized_peers = BTreeSet::new();

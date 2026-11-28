@@ -29,8 +29,15 @@ use crate::error::{RuntimeError, RuntimeErrorKind};
 
 #[derive(Debug)]
 pub(crate) struct ControlLookupState {
+    pub(crate) lookup_version: u64,
     pub(crate) authorizations: Vec<SpaceAuthorizationView>,
     pub(crate) addresses: Vec<ValidatedAddressRecord>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedControlRound {
+    pub(crate) peers: Vec<PreparedControlPeer>,
+    pub(crate) lookup_version: u64,
 }
 
 #[derive(Debug)]
@@ -143,6 +150,7 @@ pub(crate) fn load_lookup(
         }
     }
     Ok(ControlLookupState {
+        lookup_version: 0,
         authorizations,
         addresses,
     })

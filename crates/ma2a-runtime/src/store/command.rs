@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 use crate::{
     control_sync::{
         ControlApplyOutcome, ControlAuthorizationInput, ControlExchangeInput, ControlLookupState,
-        ControlRespondOutcome, ControlRoundRequest, PreparedControlPeer,
+        ControlRespondOutcome, ControlRoundRequest, PreparedControlRound,
     },
     error::RuntimeError,
 };
@@ -149,7 +149,7 @@ pub(crate) enum StoreCommand {
     },
     PrepareControlRound {
         input: ControlRoundRequest,
-        reply: oneshot::Sender<Result<Vec<PreparedControlPeer>, RuntimeError>>,
+        reply: oneshot::Sender<Result<PreparedControlRound, RuntimeError>>,
     },
     RespondControl {
         input: ControlExchangeInput,

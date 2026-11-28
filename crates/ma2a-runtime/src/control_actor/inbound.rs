@@ -149,11 +149,13 @@ impl Actor {
                 Err(error) => {
                     responder.respond(Err(ControlRejection::Unavailable));
                     Self::absorb_background("inbound control projection", Err(error))?;
+                    self.schedule_control_projection();
                 }
             },
             Err(error) => {
                 responder.respond(Err(error.rejection()));
                 Self::absorb_background("inbound control projection", reconciled)?;
+                self.schedule_control_projection();
                 Self::control_failure(error)?;
             }
         }

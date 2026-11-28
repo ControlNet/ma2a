@@ -19,6 +19,8 @@ pub(crate) use queue::{ControlRoundQueue, ScheduledControlRound, SynchronizedCon
 #[cfg(test)]
 mod fairness_tests;
 #[cfg(test)]
+mod inbound_projection_tests;
+#[cfg(test)]
 mod projection_tests;
 #[cfg(test)]
 mod scheduling_tests;
@@ -76,10 +78,12 @@ impl Actor {
             .control_completion
             .as_ref()
             .and_then(completion::PendingControl::lookup_waiter);
+        let lookup_version = self.maintenance.lookup_version.subscribe();
         #[cfg(test)]
         let gate = std::sync::Arc::clone(&self.maintenance.control_round_gate);
         self.control_rounds.spawn(async move {
-            let mut runner = ControlRoundRunner::new(store, client, clock);
+            let mut runner =
+                ControlRoundRunner::new(store, client, clock).with_lookup_version(lookup_version);
             if let Some(lookup_ready) = lookup_ready {
                 runner = runner.with_lookup_ready(lookup_ready);
             }
@@ -258,6 +262,16 @@ impl Actor {
             .store
             .load_control_lookup(self.state.endpoint_id, now_ms)
             .await?;
-        install_lookup(&self.lookup, state)
+        let version = state.lookup_version;
+        install_lookup(&self.lookup, state)?;
+        self.maintenance.lookup_version.send_if_modified(|current| {
+            if version > *current {
+                *current = version;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(())
     }
 }

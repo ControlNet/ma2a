@@ -16,7 +16,7 @@ mod test_support;
 use crate::{
     RuntimeClock as _,
     clock::SystemClock,
-    control_sync::{ControlLookupState, PreparedControlPeer},
+    control_sync::{ControlLookupState, PreparedControlRound},
     error::{RuntimeError, RuntimeErrorKind},
     store::{Identity, StoreClient, StoreCommand},
 };
@@ -254,7 +254,7 @@ impl StoreClient {
     pub(crate) async fn prepare_control_round(
         &self,
         input: crate::control_sync::ControlRoundRequest,
-    ) -> Result<Vec<PreparedControlPeer>, RuntimeError> {
+    ) -> Result<PreparedControlRound, RuntimeError> {
         let (reply, response) = oneshot::channel();
         self.send(StoreCommand::PrepareControlRound { input, reply })
             .await?;

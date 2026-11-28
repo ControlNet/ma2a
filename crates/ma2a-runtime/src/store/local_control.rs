@@ -31,29 +31,63 @@ pub(super) fn authorize(
     let _unsent = reply.send(result);
 }
 
-pub(super) fn respond(
-    repository: &mut ma2a_store::Repository,
-    input: &crate::control_sync::ControlExchangeInput,
-    reply: tokio::sync::oneshot::Sender<
-        Result<crate::control_sync::ControlRespondOutcome, crate::control_sync::ControlFailure>,
-    >,
-) {
-    let result = crate::control_sync::respond(repository, input);
-    let _unsent = reply.send(result);
-}
+impl StoreBackend {
+    pub(super) fn load_control_lookup(
+        &self,
+        local_endpoint_id: ma2a_core::EndpointId,
+        now_ms: u64,
+    ) -> Result<crate::control_sync::ControlLookupState, RuntimeError> {
+        let mut state =
+            crate::control_sync::load_lookup(&self.repository, local_endpoint_id, now_ms)?;
+        state.lookup_version = self.lookup_version;
+        Ok(state)
+    }
 
-pub(super) fn apply(
-    repository: &mut ma2a_store::Repository,
-    (input, requested): &(
-        crate::control_sync::ControlExchangeInput,
-        Vec<ma2a_core::SpaceId>,
-    ),
-    reply: tokio::sync::oneshot::Sender<
-        Result<crate::control_sync::ControlApplyOutcome, crate::control_sync::ControlFailure>,
-    >,
-) {
-    let result = crate::control_sync::apply_response(repository, input, requested);
-    let _unsent = reply.send(result);
+    pub(super) fn prepare_control_round(
+        &self,
+        input: &crate::control_sync::ControlRoundRequest,
+    ) -> Result<crate::control_sync::PreparedControlRound, RuntimeError> {
+        let peers = crate::control_sync::prepare_round(&self.repository, input)?;
+        Ok(crate::control_sync::PreparedControlRound {
+            peers,
+            lookup_version: self.lookup_version,
+        })
+    }
+
+    pub(super) fn respond_control(
+        &mut self,
+        input: &crate::control_sync::ControlExchangeInput,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::control_sync::ControlRespondOutcome, crate::control_sync::ControlFailure>,
+        >,
+    ) {
+        let result = crate::control_sync::respond(&mut self.repository, input);
+        if let Ok(outcome) = &result
+            && (outcome.changes.manifest || outcome.changes.address)
+        {
+            self.lookup_version = self.lookup_version.saturating_add(1);
+        }
+        let _unsent = reply.send(result);
+    }
+
+    pub(super) fn apply_control(
+        &mut self,
+        (input, requested): &(
+            crate::control_sync::ControlExchangeInput,
+            Vec<ma2a_core::SpaceId>,
+        ),
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::control_sync::ControlApplyOutcome, crate::control_sync::ControlFailure>,
+        >,
+    ) {
+        let result = crate::control_sync::apply_response(&mut self.repository, input, requested);
+        if let Ok(outcome) = &result
+            && (outcome.changes.manifest || outcome.changes.address)
+        {
+            self.lookup_version = self.lookup_version.saturating_add(1);
+        }
+        let _unsent = reply.send(result);
+    }
 }
 
 impl StoreBackend {
