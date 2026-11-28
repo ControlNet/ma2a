@@ -136,24 +136,63 @@ async fn concurrent_appends_publish_windows_in_write_order_and_keep_live_attach_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn failed_write_with_unremovable_empty_segment_keeps_window_valid_and_monotonic() -> TestResult
-{
-    let (_root, shared) = test_shared("unremovable-empty", 0)?;
-    let watcher = shared.output.subscribe();
-    assert!(!watcher.has_changed()?);
+async fn failed_append_window_update_stays_clamped_and_monotonic() -> TestResult {
+    // Real retention before a failed write advances first_available without moving end.
+    let (_root, shared) = test_shared("failed-append-retain", 0)?;
+    let chunk = vec![b'x'; usize::try_from(crate::supervisor::log::MAX_RECORD_LEN)?];
+    for _ in 0..16 {
+        shared.append(Channel::Output, &chunk);
+    }
+    let seg1_first = shared.output.borrow().end;
+    shared.log.lock().unwrap().blocked_deletes.insert(0);
+    shared.append(Channel::Output, b"seg1");
+    assert_eq!(*shared.output.borrow(), LogWindow::new(0, seg1_first + 4));
 
+    let mut retain_watcher = shared.output.subscribe();
+    shared.log.lock().unwrap().blocked_deletes.remove(&0);
     shared.log.lock().unwrap().max_file_bytes = Some(4);
-    shared.append(Channel::Output, b"aaaa");
-    shared.log.lock().unwrap().blocked_deletes.insert(4);
-    shared.append(Channel::Output, b"bbbb");
+    shared.append(Channel::Output, b"fail");
     shared.log.lock().unwrap().max_file_bytes = None;
+    assert!(retain_watcher.has_changed()?);
+    let after_retain = *retain_watcher.borrow_and_update();
+    assert_eq!(after_retain, LogWindow::new(seg1_first, seg1_first + 4));
+    assert_live_attach_accepts(
+        &shared,
+        LogFrom::Start,
+        (seg1_first, seg1_first, seg1_first + 4),
+    )
+    .await?;
 
-    let window = *shared.output.borrow();
-    assert!(window.first_available <= window.end, "{window:?}");
-    assert_eq!(window, LogWindow::new(0, 0));
-    assert!(!watcher.has_changed()?);
+    // Upper clamp (first_available.min(current.end)) and monotonicity (.max(current.first_available)).
+    let (_clamp_root, clamp_shared) = test_shared("failed-append-clamp", 0)?;
+    clamp_shared.log.lock().unwrap().max_file_bytes = Some(4);
+    clamp_shared.append(Channel::Output, b"aaaa");
+    clamp_shared.log.lock().unwrap().max_file_bytes = None;
+    clamp_shared.append(Channel::Output, b"ok");
+    assert_eq!(
+        clamp_shared.log.lock().unwrap().window(),
+        LogWindow::new(4, 6)
+    );
 
-    assert_live_attach_accepts(&shared, LogFrom::Start, (0, 0, 0)).await
+    // When log.window().first_available (4) exceeds current.end (2), clamp to current.end (2).
+    clamp_shared.output.send_replace(LogWindow::new(0, 2));
+    let upper_watcher = clamp_shared.output.subscribe();
+    clamp_shared.log.lock().unwrap().max_file_bytes = Some(4);
+    clamp_shared.append(Channel::Output, b"bbbb");
+    let clamped = *clamp_shared.output.borrow();
+    assert!(clamped.first_available <= clamped.end, "{clamped:?}");
+    assert_eq!(clamped, LogWindow::new(2, 2));
+    assert!(upper_watcher.has_changed()?);
+    assert_live_attach_accepts(&clamp_shared, LogFrom::Start, (2, 2, 2)).await?;
+
+    // When log.window().first_available (4) is behind current.first_available (6), stay monotonic.
+    clamp_shared.output.send_replace(LogWindow::new(6, 6));
+    let mono_watcher = clamp_shared.output.subscribe();
+    clamp_shared.append(Channel::Output, b"cccc");
+    clamp_shared.log.lock().unwrap().max_file_bytes = None;
+    assert_eq!(*clamp_shared.output.borrow(), LogWindow::new(6, 6));
+    assert!(!mono_watcher.has_changed()?);
+    Ok(())
 }
 
 async fn assert_live_attach_rejects_invalid_input(shared: &Shared, from: LogFrom) -> TestResult {
