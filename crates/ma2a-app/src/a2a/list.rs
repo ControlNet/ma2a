@@ -73,13 +73,21 @@ async fn all(served: Served<'_>) -> Result<Vec<Value>, Refusal> {
 }
 
 pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, RpcError> {
-    list_with_budget(served, params, MAX_RESPONSE_BYTES).await
+    list_with_budget(served, params, (&Value::Null, MAX_RESPONSE_BYTES)).await
+}
+
+pub(super) async fn list_for_request(
+    served: Served<'_>,
+    id: &Value,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    list_with_budget(served, params, (id, MAX_RESPONSE_BYTES)).await
 }
 
 pub(super) async fn list_with_budget(
     served: Served<'_>,
     params: &Value,
-    budget: usize,
+    (id, budget): (&Value, usize),
 ) -> Result<Value, RpcError> {
     let refused = |refusal: Refusal| RpcError::refused("ListTasks", &refusal);
     let page_size = count(params, "pageSize")?.unwrap_or(DEFAULT_PAGE);
@@ -122,13 +130,16 @@ pub(super) async fn list_with_budget(
             .position(|task| task_id(task).as_str() > token)
             .unwrap_or(matching.len())
     });
-    let envelope_bytes = serde_json::to_vec(&json!({
-        "tasks": [],
-        "nextPageToken": "0".repeat(32),
-        "pageSize": page_size,
-        "totalSize": matching.len(),
-    }))
-    .map_or(0, |bytes| bytes.len());
+    let envelope_bytes = serde_json::to_vec(&super::rpc::success(
+        id,
+        &json!({
+            "tasks": [],
+            "nextPageToken": "0".repeat(32),
+            "pageSize": page_size,
+            "totalSize": matching.len(),
+        }),
+    ))
+    .map_or(usize::MAX, |bytes| bytes.len());
     let mut tasks = Vec::with_capacity(page_size.min(matching.len().saturating_sub(start)));
     let mut used_bytes = 0_usize;
     let mut last_id = None;

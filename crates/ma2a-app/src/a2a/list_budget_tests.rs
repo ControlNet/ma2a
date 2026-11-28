@@ -22,15 +22,18 @@ use crate::a2a::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-struct LocalStandIn {
-    state_dir: std::path::PathBuf,
-    paths: IpcPaths,
+#[path = "list_envelope_tests.rs"]
+mod envelope_tests;
+
+pub(super) struct LocalStandIn {
+    pub(super) state_dir: std::path::PathBuf,
+    pub(super) paths: IpcPaths,
     serving: JoinHandle<()>,
     _lock: File,
 }
 
 impl LocalStandIn {
-    fn start(count: u8, message_bytes: usize) -> TestResult<Self> {
+    pub(super) fn start(count: u8, message_bytes: usize) -> TestResult<Self> {
         let mut nonce = [0_u8; 8];
         getrandom::fill(&mut nonce)?;
         let state_dir = std::env::temp_dir().join(format!(
@@ -165,12 +168,13 @@ async fn serve_local(listener: UnixListener, count: u8, message_bytes: usize) {
 async fn collect_pages(served: Served<'_>, budget: usize) -> TestResult<Vec<(Vec<String>, usize)>> {
     let mut pages = Vec::new();
     let mut token = String::new();
+    let id = json!(1);
     for _ in 0..10 {
         let params = json!({"historyLength": 10, "pageSize": 100, "pageToken": token});
-        let page = list_with_budget(served, &params, budget)
+        let page = list_with_budget(served, &params, (&id, budget))
             .await
             .map_err(|error| error.message)?;
-        let encoded_len = serde_json::to_vec(&page)?.len();
+        let encoded_len = serde_json::to_vec(&crate::a2a::rpc::success(&id, &page))?.len();
         let ids: Vec<String> = page
             .get("tasks")
             .and_then(Value::as_array)

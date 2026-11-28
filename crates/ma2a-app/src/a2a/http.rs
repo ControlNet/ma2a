@@ -17,7 +17,7 @@ use serde_json::Value;
 use super::{
     artifact,
     backend::{Backend, Route},
-    card, methods, rpc,
+    card, list, methods, rpc,
     stream::{self, Lifecycle, Owned},
     view::Served,
 };
@@ -174,6 +174,9 @@ async fn dispatch(shared: Shared, route: Route, request: Request) -> Response {
             return stream::respond(owned, lifecycle);
         }
         Some(Err(error)) => Err(error),
+        None if request.method == "ListTasks" => {
+            list::list_for_request(served, &request.id, &request.params).await
+        }
         None => methods::call(served, &request).await,
     };
     let response = match answer {
