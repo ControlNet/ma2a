@@ -33,6 +33,8 @@ mod relay_admission_retry_tests;
 #[cfg(test)]
 mod scheduling_tests;
 #[cfg(test)]
+mod sleeper_abort_tests;
+#[cfg(test)]
 mod source_tests;
 
 const CONTROL_PERIOD_BASE_SECS: u64 = 60;

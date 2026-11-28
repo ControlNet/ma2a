@@ -172,9 +172,7 @@ impl Actor {
         if let Some(trigger) = self.maintenance.membership_pending.take() {
             self.schedule_control_round(trigger, None);
         }
-        if !self.has_pending_control_projection() {
-            self.maintenance.control_projection_failures = 0;
-        }
+        self.reset_control_projection_backoff_if_clear().await;
         Ok(())
     }
 

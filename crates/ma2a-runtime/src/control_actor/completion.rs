@@ -123,6 +123,13 @@ impl Actor {
             || self.maintenance.enrollment.is_some()
     }
 
+    pub(crate) async fn reset_control_projection_backoff_if_clear(&mut self) {
+        if !self.has_pending_control_projection() {
+            self.maintenance.control_projection_failures = 0;
+            self.maintenance.control_projections.shutdown().await;
+        }
+    }
+
     pub(crate) async fn reconcile_control_completion(&mut self) -> Result<(), RuntimeError> {
         if self.maintenance.control_completion.is_none() {
             return Ok(());
@@ -130,8 +137,8 @@ impl Actor {
         let before_peers = self.synchronized_control_peers.peers().clone();
         let before_relay = self.state.relay.clone();
         let result = self.reconcile_control_completion_inner().await;
-        if result.is_ok() && !self.has_pending_control_projection() {
-            self.maintenance.control_projection_failures = 0;
+        if result.is_ok() {
+            self.reset_control_projection_backoff_if_clear().await;
         }
         if self.synchronized_control_peers.peers() != &before_peers
             || self.state.relay != before_relay
