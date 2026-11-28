@@ -54,6 +54,8 @@ mod read_revisions;
 mod relay_public_fallback;
 #[path = "server_tests/remote_mutations.rs"]
 mod remote_mutations;
+#[path = "server_tests/request_bounds.rs"]
+mod request_bounds;
 #[path = "server_tests/services.rs"]
 mod services;
 #[path = "server_tests/space_leave.rs"]

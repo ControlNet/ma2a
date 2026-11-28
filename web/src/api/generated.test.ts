@@ -71,6 +71,11 @@ test("machine schema describes nested commands, envelopes, results, and events",
   expect(schema.results.snapshot.payload.ref).toBe("runtime_snapshot")
   expect(schema.results.ui_status.payload.ref).toBe("ui_status")
   expect(schema.events.spaces_changed.fields.changed.ref).toBe("changed_space_ids")
+  expect(schema.bounds.request_bytes).toBe(16_384)
+  expect(schema.bounds.request_bytes_exceptions).toEqual({
+    agent_task_submit: 81_920,
+    agent_task_send: 81_920,
+  })
 })
 
 test("generated TypeScript wire types recursively match the machine schema", () => {

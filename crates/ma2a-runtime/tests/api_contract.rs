@@ -386,6 +386,73 @@ fn generated_types_embed_the_exact_machine_contract() {
     assert!(!generated_types.contains("invite_secret"));
 }
 
+#[test]
+fn schema_request_bounds_match_parser_and_command_limits() {
+    let schema: serde_json::Value =
+        serde_json::from_str(LOCAL_API_SCHEMA_JSON).expect("schema JSON must parse");
+    let default_bound = schema
+        .pointer("/bounds/request_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .expect("schema.bounds.request_bytes must be a usize");
+    assert_eq!(default_bound, MAX_LOCAL_REQUEST_BYTES);
+
+    let exceptions = schema
+        .pointer("/bounds/request_bytes_exceptions")
+        .and_then(serde_json::Value::as_object)
+        .expect("schema.bounds.request_bytes_exceptions must describe per-operation exceptions");
+    assert_eq!(exceptions.len(), 2);
+    for operation in ["agent_task_submit", "agent_task_send"] {
+        let bound = exceptions
+            .get(operation)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .expect("exception operation must specify an integer byte bound");
+        assert_eq!(bound, ma2a_runtime::api::MAX_LOCAL_AGENT_REQUEST_BYTES);
+    }
+
+    // Valid escaped Agent messages exceeding the default bound decode within the advertised limit.
+    let content = "\t".repeat(12_000);
+    let submit = serde_json::json!({
+        "version": 1,
+        "operation": "agent_task_submit",
+        "request_id": REQUEST_ID,
+        "agent": "reviewer",
+        "message": {"role": "user", "parts": [{"kind": "text", "content": content}]},
+    })
+    .to_string();
+    let send = serde_json::json!({
+        "version": 1,
+        "operation": "agent_task_send",
+        "request_id": REQUEST_ID,
+        "task_id": PROCESS_ID,
+        "message": {"role": "user", "parts": [{"kind": "text", "content": content}]},
+    })
+    .to_string();
+    for (operation, request) in [("agent_task_submit", submit), ("agent_task_send", send)] {
+        let bound = usize::try_from(exceptions[operation].as_u64().expect("bound")).expect("usize");
+        assert!(request.len() > default_bound && request.len() <= bound);
+        let decoded = decode_command(request.as_bytes()).expect("escaped agent command must parse");
+        assert_eq!(
+            encode_command(&decoded).expect("must re-encode").len(),
+            request.len()
+        );
+    }
+
+    // Ordinary commands remain bounded by schema.bounds.request_bytes.
+    let ordinary = format!(
+        r#"{{"version":1,"operation":"status"}}{}"#,
+        " ".repeat(default_bound)
+    );
+    assert!(ordinary.len() > default_bound);
+    assert_eq!(
+        decode_command(ordinary.as_bytes())
+            .expect_err("ordinary command above default bound must fail")
+            .code(),
+        ProtocolError::INVALID_INPUT
+    );
+}
+
 /// Every `agent_*` command, in inventory order.
 fn agent_requests() -> Vec<String> {
     vec![
