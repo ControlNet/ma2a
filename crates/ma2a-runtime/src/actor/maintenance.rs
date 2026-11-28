@@ -49,6 +49,7 @@ pub(crate) enum FaultPoint {
     PrivateRelayStart,
     PrivateRelayShutdown,
     EnrollmentCompletion,
+    ControlLookupLoad,
     RelayCandidateLoad,
     RelayMapApply,
     RelayObservationPersist,

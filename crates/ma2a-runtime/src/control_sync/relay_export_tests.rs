@@ -153,7 +153,7 @@ fn a_stored_address_record_the_policy_now_refuses_is_skipped_and_not_exported() 
     let mut repository = Repository::open(&config)?;
 
     // When: the Runtime loads its lookup, as at startup, and answers the peer.
-    let lookup = super::load_lookup(&mut repository, local_id, 50);
+    let lookup = super::load_lookup(&repository, local_id, 50);
     let outcome = super::respond(
         &mut repository,
         &super::ControlExchangeInput {

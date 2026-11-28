@@ -2,6 +2,8 @@ mod dial_queue;
 mod exchange;
 mod failure;
 pub(crate) use failure::ControlFailure;
+#[cfg(test)]
+mod lookup_tests;
 mod pages;
 #[cfg(test)]
 mod relay_export_tests;
@@ -89,7 +91,7 @@ pub(crate) fn install_lookup(
 }
 
 pub(crate) fn load_lookup(
-    repository: &mut Repository,
+    repository: &Repository,
     local_endpoint_id: EndpointId,
     now_ms: u64,
 ) -> Result<ControlLookupState, RuntimeError> {
@@ -115,12 +117,19 @@ pub(crate) fn load_lookup(
                 continue;
             }
             let target = AddressRecordTarget::new(record.space_id(), record.endpoint_id());
-            match AddressRecordValidator::validate_and_store(
-                repository,
+            match AddressRecordValidator::validate(
                 record.signed_record(),
                 target.validation(&authorization, now_ms),
             ) {
-                Ok(validated) => addresses.push(validated),
+                Ok(validated) => {
+                    if !matches_persisted(&validated, record) {
+                        return Err(ma2a_store::StoreError::SchemaMismatch {
+                            detail: "persisted address metadata does not match signed record",
+                        }
+                        .into());
+                    }
+                    addresses.push(validated);
+                }
                 // A record an earlier version accepted, such as one carrying a relay URL that
                 // names a user, no longer decodes; it is left out like an expired one.
                 Err(
@@ -128,6 +137,7 @@ pub(crate) fn load_lookup(
                     | AddressRecordValidationError::ExpiredRecord
                     | AddressRecordValidationError::InvalidEncoding,
                 ) => {}
+                Err(AddressRecordValidationError::Store(error)) => return Err(error.into()),
                 Err(_) => return Err(RuntimeError::new(RuntimeErrorKind::Control)),
             }
         }
@@ -136,6 +146,21 @@ pub(crate) fn load_lookup(
         authorizations,
         addresses,
     })
+}
+
+fn matches_persisted(
+    validated: &ValidatedAddressRecord,
+    persisted: &ma2a_store::PersistedAddressRecord,
+) -> bool {
+    let signed = validated.record();
+    let record = signed.record();
+    record.space_id() == persisted.space_id()
+        && record.endpoint_id() == persisted.endpoint_id()
+        && record.sequence() == persisted.sequence()
+        && i64::try_from(record.issued_at_ms()) == Ok(persisted.issued_at_ms())
+        && i64::try_from(record.expires_at_ms()) == Ok(persisted.expires_at_ms())
+        && signed.record_hash() == persisted.record_hash()
+        && signed.canonical_bytes() == persisted.signed_record()
 }
 
 /// Spaces sent in one request: one fewer than the wire allows, so each response page's share of

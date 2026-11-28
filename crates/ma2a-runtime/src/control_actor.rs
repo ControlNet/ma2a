@@ -249,6 +249,9 @@ impl Actor {
     }
 
     pub(crate) async fn refresh_control_lookup(&self) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        self.maintenance
+            .check(crate::actor::maintenance::FaultPoint::ControlLookupLoad)?;
         let now_ms = u64::try_from(self.clock.now_ms()?)
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Clock))?;
         let state = self

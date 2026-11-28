@@ -181,7 +181,7 @@ impl StoreBackend {
                 now_ms,
                 reply,
             } => drop(reply.send(crate::control_sync::load_lookup(
-                &mut self.repository,
+                &self.repository,
                 local_endpoint_id,
                 now_ms,
             ))),
