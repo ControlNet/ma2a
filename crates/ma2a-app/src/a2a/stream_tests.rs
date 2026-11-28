@@ -132,3 +132,44 @@ async fn a_disconnected_client_ends_a_stream_still_reading_its_task() {
     // Then
     assert!(ended.is_ok());
 }
+
+#[test]
+fn elided_agent_message_sets_prompt_elided_for_waiting_and_resets_on_new_turn() {
+    let mut position = Position::new(("running".to_owned(), 1_000), settled, 1);
+    let elided_agent = json!({
+        "seq": 2, "kind": "message", "message": null, "message_role": "agent", "message_elided": true,
+    });
+    let elided_user = json!({
+        "seq": 3, "kind": "message", "message": null, "message_role": "user", "message_elided": true,
+    });
+    assert_eq!(position.forward(&elided_agent, ("t", "b")), (None, false));
+    assert_eq!(position.forward(&elided_user, ("t", "b")), (None, false));
+
+    let waiting = json!({"seq": 4, "at_ms": 2_000, "kind": "state", "state": "waiting"});
+    let (update, closes) = position.forward(&waiting, ("t", "b"));
+    assert!(closes);
+    assert_eq!(
+        update
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/metadata/ma2a/promptElided")),
+        Some(&json!(true))
+    );
+
+    // Moving back to running and waiting with a short Agent message clears promptElided.
+    let running = json!({"seq": 5, "at_ms": 2_500, "kind": "state", "state": "running"});
+    let short_agent = json!({
+        "seq": 6, "kind": "message", "message_role": "agent", "message_elided": false,
+        "message": {"role": "agent", "parts": [{"kind": "text", "content": "ok?"}]},
+    });
+    let waiting_again = json!({"seq": 7, "at_ms": 3_000, "kind": "state", "state": "waiting"});
+    assert!(!position.forward(&running, ("t", "b")).1);
+    assert!(position.forward(&short_agent, ("t", "b")).0.is_some());
+    let (second_wait, closes) = position.forward(&waiting_again, ("t", "b"));
+    assert!(closes);
+    assert_eq!(
+        second_wait
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/metadata")),
+        None
+    );
+}

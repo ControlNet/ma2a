@@ -18,7 +18,7 @@ Unknown fields, duplicate JSON object members, and unknown operations are reject
 
 ## Commands And Results
 
-The canonical machine schema is embedded in `LOCAL_API_SCHEMA_JSON` and pinned by SHA-256 `ffa49a6df8a5f66fc77c216586bf4b6e220d6cfda9a0c74dfdcfd8db7f5c7755`. It defines every command field, nested result model, success/error response envelope, event payload, literal, nullability rule, numeric width, string bound, and collection bound. Rust tests recursively validate serialized commands, all 55 results, both response envelopes, all nine errors, and all nine events against it. Web tests use the TypeScript compiler API to recursively compare the exported command, result, response, nested model, and event types against the same schema, including primitive kinds, requiredness, nullability, literals, arrays, and references.
+The canonical machine schema is embedded in `LOCAL_API_SCHEMA_JSON` and pinned by SHA-256 `16a9b825d8620d70b599a9db5a76a66cde7a65d84ccb49b59686717398e31f9c`. It defines every command field, nested result model, success/error response envelope, event payload, literal, nullability rule, numeric width, string bound, and collection bound. Rust tests recursively validate serialized commands, all 55 results, both response envelopes, all nine errors, and all nine events against it. Web tests use the TypeScript compiler API to recursively compare the exported command, result, response, nested model, and event types against the same schema, including primitive kinds, requiredness, nullability, literals, arrays, and references.
 
 Successful responses contain required `version`, nullable `request_id`, `revision`, and discriminated `result` fields. Error responses contain required `version`, `error`, and nullable `remediation` fields. TypeScript exposes `LocalApiSuccessResponse`, `LocalApiErrorResponse`, and their `LocalApiResponse` union.
 
@@ -236,7 +236,8 @@ Tasks:
   `result_elided` flag is set.
 - **`agent_task_events`** carries a `task_id` and `after` (a sequence number). It returns
   `agent_task_events`: at most 64 retained events after `after`, oldest first, and `more`. A
-  message larger than 20 KiB encoded is elided and flagged in the same way.
+  message larger than 20 KiB encoded is elided and flagged in the same way, while `message_role`
+  retains `user` or `agent` (and is `null` for non-message events).
 - **`agent_task_artifact_read`** carries a `task_id`, an artifact `name`, and an `offset`. It
   returns `agent_task_artifact`, which carries:
   - `artifact`, the reference: name, media type, size, and BLAKE3;

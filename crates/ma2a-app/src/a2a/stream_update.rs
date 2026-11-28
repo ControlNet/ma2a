@@ -12,12 +12,22 @@ pub(super) fn text<'a>(value: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+fn message_role(event: &Value) -> &str {
+    let direct = text(event, "/message_role");
+    if direct.is_empty() {
+        text(event, "/message/role")
+    } else {
+        direct
+    }
+}
+
 /// The status or artifact update one local API event becomes, if any.
 fn update(
     event: &Value,
     (task, current, changed_ms, base): (&str, &str, u64, &str),
+    prompt_elided: bool,
 ) -> Option<Value> {
-    let status = |message: Option<Value>| {
+    let status = |message: Option<Value>, elided: bool| {
         let mut status = json!({
             "state": mapping::state(current),
             "timestamp": time::format(changed_ms),
@@ -25,25 +35,36 @@ fn update(
         if let (Some(message), Some(object)) = (message, status.as_object_mut()) {
             object.insert("message".to_owned(), message);
         }
-        json!({"statusUpdate": {"taskId": task, "contextId": task, "status": status}})
+        let mut update = json!({"taskId": task, "contextId": task, "status": status});
+        if elided && let Some(object) = update.as_object_mut() {
+            object.insert(
+                "metadata".to_owned(),
+                json!({"ma2a": {"promptElided": true}}),
+            );
+        }
+        json!({"statusUpdate": update})
     };
     let seq = event.get("seq").and_then(Value::as_u64).unwrap_or_default();
     match text(event, "/kind") {
-        "state" => Some(status(None)),
+        "state" => Some(status(None, current == "waiting" && prompt_elided)),
         // The creator's own messages are already in the task's history.
-        "message" if text(event, "/message/role") == "agent" => {
-            let message = event.get("message").unwrap_or(&Value::Null);
-            Some(status(Some(mapping::message(
-                message,
-                (task, &format!("m{seq}")),
-            ))))
+        "message" if message_role(event) == "agent" => {
+            if event.get("message_elided") == Some(&Value::Bool(true)) {
+                (current == "waiting").then(|| status(None, true))
+            } else {
+                let message = event.get("message").unwrap_or(&Value::Null);
+                Some(status(
+                    Some(mapping::message(message, (task, &format!("m{seq}")))),
+                    false,
+                ))
+            }
         }
         "progress" => {
             let progress = text(event, "/text");
-            Some(status(Some(mapping::agent_text(
-                task,
-                (&format!("p{seq}"), progress),
-            ))))
+            Some(status(
+                Some(mapping::agent_text(task, (&format!("p{seq}"), progress))),
+                false,
+            ))
         }
         "artifact" => {
             let artifact =
@@ -72,6 +93,8 @@ pub(super) struct Position {
     shown: u64,
     /// Whether the first frame showed a state the stream closes on.
     shown_finished: bool,
+    /// Whether the newest Agent message in this turn was elided by the local API view.
+    prompt_elided: bool,
 }
 
 impl Position {
@@ -87,6 +110,7 @@ impl Position {
             changed_ms,
             finishes,
             shown,
+            prompt_elided: false,
         }
     }
 
@@ -105,17 +129,27 @@ impl Position {
         event: &Value,
         (task, base): (&str, &str),
     ) -> (Option<Value>, bool) {
-        let state = text(event, "/kind") == "state";
+        let kind = text(event, "/kind");
+        let state = kind == "state";
         if state {
             text(event, "/state").clone_into(&mut self.current);
+            if self.current == "running" || ended(&self.current) {
+                self.prompt_elided = false;
+            }
             self.changed_ms = event
                 .get("at_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(self.changed_ms);
+        } else if kind == "message" && message_role(event) == "agent" {
+            self.prompt_elided = event.get("message_elided") == Some(&Value::Bool(true));
         }
         let seq = event.get("seq").and_then(Value::as_u64).unwrap_or_default();
         let update = if seq > self.shown {
-            update(event, (task, &self.current, self.changed_ms, base))
+            update(
+                event,
+                (task, &self.current, self.changed_ms, base),
+                self.prompt_elided,
+            )
         } else {
             None
         };

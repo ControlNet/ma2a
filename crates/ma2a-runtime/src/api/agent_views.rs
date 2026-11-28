@@ -141,7 +141,7 @@ pub fn details_value(details: &AgentTaskDetails) -> Value {
 /// The local API view of one task event.
 pub fn event_value(event: &AgentEvent) -> Value {
     let (mut state, mut reason, mut text, mut artifact) = (None, None, None, None);
-    let (mut message, mut message_elided) = (Value::Null, false);
+    let (mut message, mut message_role, mut message_elided) = (Value::Null, None, false);
     let kind = match &event.body {
         AgentEventBody::State(next, why) => {
             state = Some(next.name());
@@ -149,6 +149,7 @@ pub fn event_value(event: &AgentEvent) -> Value {
             "state"
         }
         AgentEventBody::Message(body) => {
+            message_role = Some(body.role().name());
             (message, message_elided) = bounded_message(Some(body));
             "message"
         }
@@ -168,6 +169,7 @@ pub fn event_value(event: &AgentEvent) -> Value {
         "state": state,
         "reason": reason,
         "message": message,
+        "message_role": message_role,
         "message_elided": message_elided,
         "text": text,
         "artifact": artifact,

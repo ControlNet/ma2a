@@ -100,9 +100,9 @@ fn a_newer_agent_message_clears_an_earlier_elided_message() {
     let second = json!({"role": "agent", "parts": [{"kind": "text", "content": "q2"}]});
     let page = json!({
         "events": [
-            {"seq": 1, "kind": "message", "message": first, "message_elided": false},
-            {"seq": 2, "kind": "message", "message": null, "message_elided": true},
-            {"seq": 3, "kind": "message", "message": second, "message_elided": false},
+            {"seq": 1, "kind": "message", "message": first, "message_role": "agent", "message_elided": false},
+            {"seq": 2, "kind": "message", "message": null, "message_role": "agent", "message_elided": true},
+            {"seq": 3, "kind": "message", "message": second, "message_role": "agent", "message_elided": false},
         ],
         "more": false,
     });
@@ -113,5 +113,24 @@ fn a_newer_agent_message_clears_an_earlier_elided_message() {
     assert!(matches!(
         prompt,
         WaitingPrompt::Message(ref value) if value.pointer("/parts/0/text") == Some(&json!("q2"))
+    ));
+}
+
+#[test]
+fn an_elided_creator_message_does_not_clear_an_earlier_agent_prompt() {
+    let question = json!({"role": "agent", "parts": [{"kind": "text", "content": "q1"}]});
+    let page = json!({
+        "events": [
+            {"seq": 1, "kind": "message", "message": question, "message_role": "agent", "message_elided": false},
+            {"seq": 2, "kind": "message", "message": null, "message_role": "user", "message_elided": true},
+        ],
+        "more": false,
+    });
+    let mut scan = EventScan::new(None, None);
+    assert_eq!(add_page(&mut scan, &page, (0, 2)), None);
+    let (_, prompt) = scan.finish("t", true);
+    assert!(matches!(
+        prompt,
+        WaitingPrompt::Message(ref value) if value.pointer("/parts/0/text") == Some(&json!("q1"))
     ));
 }

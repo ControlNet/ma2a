@@ -155,6 +155,7 @@ export type AgentEventView = {
   readonly state: AgentTaskStateName | null
   readonly reason: AgentTaskReasonName | null
   readonly message: AgentMessage | null
+  readonly message_role: "user" | "agent" | null
   readonly message_elided: boolean
   readonly text: string | null
   readonly artifact: AgentArtifactView | null

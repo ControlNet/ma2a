@@ -138,15 +138,20 @@ pub(super) fn add_page(
         after = seq;
         if let Some(message) = event.get("message").filter(|message| !message.is_null()) {
             let id = format!("m{seq}");
-            if message.get("role").and_then(Value::as_str) == Some("agent") {
+            let role = event
+                .get("message_role")
+                .and_then(Value::as_str)
+                .or_else(|| message.get("role").and_then(Value::as_str));
+            if role == Some("agent") {
                 scan.prompt = RawPrompt::Message(id.clone(), message.clone());
             }
             scan.push_history(id, message.clone());
         } else if event.get("kind").and_then(Value::as_str) == Some("message")
             && event.get("message_elided") == Some(&Value::Bool(true))
+            && event.get("message_role").and_then(Value::as_str) == Some("agent")
         {
-            // The local API omits role when eliding an oversized message; clear any earlier
-            // Agent prompt so an older question cannot stand in for a newer elided one.
+            // Only an elided Agent message clears an earlier question; an elided creator reply
+            // leaves the waiting prompt intact.
             scan.prompt = RawPrompt::Elided;
         }
     }
