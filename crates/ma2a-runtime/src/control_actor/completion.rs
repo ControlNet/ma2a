@@ -117,11 +117,20 @@ impl Actor {
         pending.peers.extend(peers);
     }
 
+    pub(crate) const fn has_pending_control_projection(&self) -> bool {
+        self.maintenance.control_completion.is_some()
+            || self.maintenance.membership_pending.is_some()
+            || self.maintenance.enrollment.is_some()
+    }
+
     pub(crate) async fn reconcile_control_completion(&mut self) -> Result<(), RuntimeError> {
+        if self.maintenance.control_completion.is_none() {
+            return Ok(());
+        }
         let before_peers = self.synchronized_control_peers.peers().clone();
         let before_relay = self.state.relay.clone();
         let result = self.reconcile_control_completion_inner().await;
-        if result.is_ok() {
+        if result.is_ok() && !self.has_pending_control_projection() {
             self.maintenance.control_projection_failures = 0;
         }
         if self.synchronized_control_peers.peers() != &before_peers
@@ -132,9 +141,13 @@ impl Actor {
         result
     }
 
+    pub(crate) async fn reconcile_pending_projections(&mut self) -> Result<(), RuntimeError> {
+        self.reconcile_membership_completion_inner().await?;
+        self.reconcile_enrollment_inner().await
+    }
+
     pub(crate) fn schedule_control_projection(&mut self) {
-        if self.maintenance.control_completion.is_some()
-            && self.maintenance.control_projections.is_empty()
+        if self.has_pending_control_projection() && self.maintenance.control_projections.is_empty()
         {
             let store = self.store.clone();
             let delay =

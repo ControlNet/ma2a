@@ -89,6 +89,7 @@ impl StoreBackend {
             update = update.answering(departure);
         }
         let advanced = self.repository.advance_owned_space(&update)?;
+        self.bump_lookup_version();
         let projection = self
             .repository
             .membership_projection(request.local_endpoint_id)
@@ -125,6 +126,7 @@ impl StoreBackend {
         local_endpoint_id: EndpointId,
     ) -> Result<(u64, BTreeSet<SpaceId>), RuntimeError> {
         let advanced = self.repository.advance_owned_space(update)?;
+        self.bump_lookup_version();
         let projection = self
             .repository
             .membership_projection(local_endpoint_id)
@@ -160,6 +162,9 @@ impl StoreBackend {
         let persisted = self.repository.persist_space_chain(chain)?;
         if let Some(error) = persisted.error() {
             return Err(ma2a_store::StoreError::Manifest(error).into());
+        }
+        if persisted.revision().is_some() {
+            self.bump_lookup_version();
         }
         let revision = persisted
             .revision()

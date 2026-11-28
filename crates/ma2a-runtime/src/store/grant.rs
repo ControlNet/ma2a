@@ -103,6 +103,7 @@ impl StoreBackend {
             Err(StoreError::SpaceAuthorityUnavailable) => return Ok(Err(GrantRefusal::NotOwner)),
             Err(error) => return Err(error.into()),
         };
+        self.bump_lookup_version();
         let projection = self
             .repository
             .membership_projection(request.local_endpoint_id)

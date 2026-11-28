@@ -17,9 +17,13 @@ mod queue;
 pub(crate) use queue::{ControlRoundQueue, ScheduledControlRound, SynchronizedControlPeers};
 
 #[cfg(test)]
+mod enrollment_wait_tests;
+#[cfg(test)]
 mod fairness_tests;
 #[cfg(test)]
 mod inbound_projection_tests;
+#[cfg(test)]
+mod membership_lookup_tests;
 #[cfg(test)]
 mod projection_backoff_tests;
 #[cfg(test)]

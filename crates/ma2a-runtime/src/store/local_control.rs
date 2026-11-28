@@ -32,6 +32,10 @@ pub(super) fn authorize(
 }
 
 impl StoreBackend {
+    pub(super) const fn bump_lookup_version(&mut self) {
+        self.lookup_version = self.lookup_version.saturating_add(1);
+    }
+
     pub(super) fn load_control_lookup(
         &self,
         local_endpoint_id: ma2a_core::EndpointId,
@@ -65,7 +69,7 @@ impl StoreBackend {
         if let Ok(outcome) = &result
             && (outcome.changes.manifest || outcome.changes.address)
         {
-            self.lookup_version = self.lookup_version.saturating_add(1);
+            self.bump_lookup_version();
         }
         let _unsent = reply.send(result);
     }
@@ -84,7 +88,7 @@ impl StoreBackend {
         if let Ok(outcome) = &result
             && (outcome.changes.manifest || outcome.changes.address)
         {
-            self.lookup_version = self.lookup_version.saturating_add(1);
+            self.bump_lookup_version();
         }
         let _unsent = reply.send(result);
     }
@@ -217,3 +221,10 @@ impl StoreBackend {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "lookup_version_member_tests.rs"]
+mod lookup_version_member_tests;
+#[cfg(test)]
+#[path = "lookup_version_tests.rs"]
+mod lookup_version_tests;

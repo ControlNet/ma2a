@@ -51,28 +51,25 @@ async fn enrollment_completion_failure_reports_durable_membership() -> TestResul
     );
     assert!(error.committed_revision().is_some());
     assert_eq!(error.stage(), Some(crate::EnrollmentStage::ControlLookup));
-    // No invitation is submitted again. The normal maintenance tick retries retained work.
-    tokio::time::pause();
+    // No invitation is submitted again. The projection retry reconciles retained work promptly
+    // without waiting for the periodic maintenance tick.
     let handle = candidate.handle();
-    let before = handle.candidate_refresh_attempts();
-    tokio::time::advance(std::time::Duration::from_secs(90)).await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while handle.candidate_refresh_attempts() < before + 2 {
+    let expected = crate::control_sync::ControlRoundTrigger::Explicit(
+        crate::control_sync::ControlRoundScope::peer(owner.handle().status().await?.endpoint_id()),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !handle.status().await?.memberships.contains(&space)
+        || Repository::open(&candidate_config)?
+            .address_record(space, endpoint)?
+            .is_none()
+        || !handle.control_schedules().contains(&expected)
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "retained enrollment was not retried"
         );
         tokio::task::yield_now().await;
     }
-    assert!(handle.status().await?.memberships.contains(&space));
-    assert!(
-        Repository::open(&candidate_config)?
-            .address_record(space, endpoint)?
-            .is_some()
-    );
-    let expected = crate::control_sync::ControlRoundTrigger::Explicit(
-        crate::control_sync::ControlRoundScope::peer(owner.handle().status().await?.endpoint_id()),
-    );
     assert_eq!(
         handle
             .control_schedules()
@@ -81,8 +78,10 @@ async fn enrollment_completion_failure_reports_durable_membership() -> TestResul
             .count(),
         1
     );
+    tokio::time::pause();
     let before = handle.candidate_refresh_attempts();
     tokio::time::advance(std::time::Duration::from_secs(90)).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while handle.candidate_refresh_attempts() <= before {
         assert!(
             std::time::Instant::now() < deadline,
@@ -126,23 +125,19 @@ async fn created_space_completion_failure_retains_projection_work() -> TestResul
     let memberships = repository.memberships_for(endpoint)?;
     assert_eq!(memberships.len(), 1);
     let space = *memberships.first().ok_or("missing committed Space")?;
-    assert_eq!(repository.revision()?, revision);
-    let before = handle.candidate_refresh_attempts();
-    tokio::time::advance(std::time::Duration::from_secs(90)).await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while handle.candidate_refresh_attempts() < before + 2 {
+    assert!(repository.revision()? >= revision);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !handle.status().await?.is_ready()
+        || Repository::open(&config)?
+            .address_record(space, endpoint)?
+            .is_none()
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "membership completion was lost"
         );
         tokio::task::yield_now().await;
     }
-    assert!(handle.status().await?.is_ready());
-    assert!(
-        Repository::open(&config)?
-            .address_record(space, endpoint)?
-            .is_some()
-    );
     runtime.shutdown().await?;
     Ok(())
 }

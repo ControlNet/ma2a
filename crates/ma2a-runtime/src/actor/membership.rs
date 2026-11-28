@@ -141,8 +141,21 @@ impl Actor {
         Ok(revision)
     }
 
-    /// Re-derives every projection that depends on the signed membership set.
+    /// Re-derives every projection that depends on the signed membership set,
+    /// scheduling bounded retry on transient failures.
     pub(crate) async fn refresh_after_membership_change(&mut self) -> Result<(), RuntimeError> {
+        let result = self.refresh_after_membership_change_inner().await;
+        if let Err(error) = &result
+            && error.is_retryable_background()
+        {
+            self.schedule_control_projection();
+        }
+        result
+    }
+
+    pub(crate) async fn refresh_after_membership_change_inner(
+        &mut self,
+    ) -> Result<(), RuntimeError> {
         self.maintenance
             .membership_pending
             .get_or_insert(crate::control_sync::ControlRoundTrigger::ManifestAdvanced);
@@ -159,13 +172,28 @@ impl Actor {
         if let Some(trigger) = self.maintenance.membership_pending.take() {
             self.schedule_control_round(trigger, None);
         }
+        if !self.has_pending_control_projection() {
+            self.maintenance.control_projection_failures = 0;
+        }
         Ok(())
     }
 
     pub(crate) async fn reconcile_membership_completion(&mut self) -> Result<(), RuntimeError> {
+        let result = self.reconcile_membership_completion_inner().await;
+        if let Err(error) = &result
+            && error.is_retryable_background()
+        {
+            self.schedule_control_projection();
+        }
+        result
+    }
+
+    pub(crate) async fn reconcile_membership_completion_inner(
+        &mut self,
+    ) -> Result<(), RuntimeError> {
         self.reconcile_control_completion().await?;
         if self.maintenance.membership_pending.is_some() {
-            self.refresh_after_membership_change().await?;
+            self.refresh_after_membership_change_inner().await?;
         }
         Ok(())
     }

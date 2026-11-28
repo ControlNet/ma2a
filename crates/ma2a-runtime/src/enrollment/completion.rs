@@ -8,6 +8,16 @@ pub(crate) struct PendingEnrollment {
 
 impl Actor {
     pub(crate) async fn reconcile_enrollment(&mut self) -> Result<(), RuntimeError> {
+        let result = self.reconcile_enrollment_inner().await;
+        if let Err(error) = &result
+            && error.is_retryable_background()
+        {
+            self.schedule_control_projection();
+        }
+        result
+    }
+
+    pub(crate) async fn reconcile_enrollment_inner(&mut self) -> Result<(), RuntimeError> {
         let Some(pending) = self.maintenance.enrollment.as_mut() else {
             return Ok(());
         };
@@ -42,6 +52,9 @@ impl Actor {
             );
         }
         self.maintenance.enrollment = None;
+        if !self.has_pending_control_projection() {
+            self.maintenance.control_projection_failures = 0;
+        }
         Ok(())
     }
 }

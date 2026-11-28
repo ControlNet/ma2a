@@ -46,6 +46,9 @@ impl StoreBackend {
         )?;
         let revision = committed.revision();
         let projection = committed.into_value();
+        if projection.memberships.contains(&request.chain.space_id()) {
+            self.bump_lookup_version();
+        }
         Ok(super::PersistedEnrollment {
             revision,
             chain: projection.chain,

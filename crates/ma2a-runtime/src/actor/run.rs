@@ -193,7 +193,7 @@ impl Actor {
                 joined = self.maintenance.control_projections.join_next(), if !self.maintenance.control_projections.is_empty() => {
                     if let Some(joined) = joined {
                         joined.map_err(RuntimeError::from)?;
-                        let reconciled = self.reconcile_control_completion().await;
+                        let reconciled = self.reconcile_pending_projections().await;
                         if reconciled.is_err() {
                             self.maintenance.control_projection_failures =
                                 self.maintenance.control_projection_failures.saturating_add(1);

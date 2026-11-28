@@ -45,13 +45,13 @@ impl StoreBackend {
             StoreCommand::MutationReplay(command) => {
                 mutation_replay::dispatch(&mut self.repository, command);
             }
-            StoreCommand::CreateOwnedSpace { creation, reply } => drop(
-                reply.send(
-                    self.repository
-                        .create_owned_space(&creation)
-                        .map_err(Into::into),
-                ),
-            ),
+            StoreCommand::CreateOwnedSpace { creation, reply } => {
+                let result = self.repository.create_owned_space(&creation);
+                if result.is_ok() {
+                    self.bump_lookup_version();
+                }
+                drop(reply.send(result.map_err(Into::into)));
+            }
             StoreCommand::RevokeOwnedSpaceMember { request, reply } => {
                 drop(reply.send(self.revoke_owned_space_member(request)));
             }
@@ -123,13 +123,13 @@ impl StoreBackend {
                         .map_err(Into::into),
                 ),
             ),
-            StoreCommand::RedeemEnrollment { authorized, reply } => drop(
-                reply.send(
-                    self.repository
-                        .redeem_enrollment(&authorized)
-                        .map_err(Into::into),
-                ),
-            ),
+            StoreCommand::RedeemEnrollment { authorized, reply } => {
+                let result = self.repository.redeem_enrollment(&authorized);
+                if matches!(result, Ok(ma2a_store::EnrollmentOutcome::Redeemed { .. })) {
+                    self.bump_lookup_version();
+                }
+                drop(reply.send(result.map_err(Into::into)));
+            }
             StoreCommand::PersistEnrollment { request, reply } => {
                 drop(reply.send(self.persist_enrollment(*request)));
             }
