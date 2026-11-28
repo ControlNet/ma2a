@@ -159,9 +159,9 @@ impl Actor {
         self.maintenance
             .membership_pending
             .get_or_insert(crate::control_sync::ControlRoundTrigger::ManifestAdvanced);
+        self.refresh_private_relay_access().await?;
         self.refresh_control_lookup().await?;
         self.refresh_relay_candidates().await?;
-        self.refresh_private_relay_access().await?;
         if let Err(error) = self.refresh_local_control_publications().await {
             if error.is_deferred_publication() {
                 Self::absorb_background("membership publication", Err(error))?;

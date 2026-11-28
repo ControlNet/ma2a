@@ -207,12 +207,12 @@ impl Actor {
         }
         self.endpoint
             .set_control_enabled(!self.state.memberships.is_empty());
+        self.refresh_private_relay_access().await?;
         self.refresh_control_lookup().await?;
         if let Some(pending) = self.maintenance.control_completion.as_ref() {
             pending.lookup_signal.set_installed(true);
         }
         self.refresh_relay_candidates().await?;
-        self.refresh_private_relay_access().await?;
         if let Err(error) = self.refresh_local_control_publications().await {
             if error.is_deferred_publication() {
                 Self::absorb_background("control publication", Err(error))?;

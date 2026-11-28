@@ -26,12 +26,12 @@ impl Actor {
         #[cfg(test)]
         self.maintenance
             .check(crate::actor::maintenance::FaultPoint::EnrollmentCompletion)?;
+        self.refresh_private_relay_access().await?;
         self.refresh_control_lookup().await?;
         if let Some(pending) = self.maintenance.enrollment.as_mut() {
             pending.stage = EnrollmentStage::RelayCandidates;
         }
         self.refresh_relay_candidates().await?;
-        self.refresh_private_relay_access().await?;
         if let Some(pending) = self.maintenance.enrollment.as_mut() {
             pending.stage = EnrollmentStage::Publications;
         }

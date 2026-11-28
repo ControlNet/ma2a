@@ -29,6 +29,8 @@ mod projection_backoff_tests;
 #[cfg(test)]
 mod projection_tests;
 #[cfg(test)]
+mod relay_admission_retry_tests;
+#[cfg(test)]
 mod scheduling_tests;
 #[cfg(test)]
 mod source_tests;
