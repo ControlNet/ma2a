@@ -3,6 +3,7 @@ use crate::Runtime;
 use ma2a_store::{Repository, StoreConfig};
 
 mod failures;
+mod ipv6_wildcard;
 mod same_port_deactivation;
 mod tls_generation;
 mod tls_retry;

@@ -18,6 +18,8 @@ async fn setup_space(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     let state = TempState::new(name)?;
+    #[cfg(windows)]
+    ma2a_store::protect_private_directory(&state.0, "test state directory")?;
     let config = StoreConfig::new(&state.0);
     let runtime = Runtime::start(config.clone()).await?;
     let space = runtime.handle().create_owned_space(name.to_owned()).await?;
@@ -167,7 +169,7 @@ async fn ephemeral_to_assigned_port_reconfiguration_stops_old_listener_first() -
     Ok(())
 }
 
-async fn assert_relay_state(
+pub(super) async fn assert_relay_state(
     handle: &crate::RuntimeHandle,
     (expected_listen, expected_applied): (std::net::SocketAddr, std::net::SocketAddr),
     pending: bool,
@@ -190,7 +192,7 @@ type TlsRelaySetup = (
     std::net::SocketAddr,
 );
 
-async fn setup_tls_relay(
+pub(super) async fn setup_tls_relay(
     name: &str,
     listen: std::net::SocketAddr,
 ) -> Result<TlsRelaySetup, Box<dyn std::error::Error + Send + Sync>> {

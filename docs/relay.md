@@ -100,8 +100,9 @@ normal Runtime maintenance, including after restart. A failed mutation response
 after configuration commit retains its RequestId outcome; it does not undo the
 desired configuration or execute the mutation again.
 
-Reconfiguring a conflicting listener (same port with matching canonical IP, a native IPv6 wildcard, or an IPv4 wildcard paired with an IPv4 address) joins the old server before binding its replacement.
-Non-conflicting listeners can prepare the replacement while the old server still serves.
+Reconfiguring a conflicting listener on the same port joins the old server before binding its replacement.
+Two listeners on the same port conflict when they share a canonical IP, when an IPv4 wildcard (`0.0.0.0` or `[::ffff:0.0.0.0]`) is paired with an IPv4 address, or when a native IPv6 wildcard (`[::]`) is paired with another native IPv6 address — or with an IPv4 address on hosts whose default IPv6 sockets are dual-stack (such as Linux with `net.ipv6.bindv6only=0` or macOS; on Windows and other IPv6-only hosts, `[::]` conflicts only with native IPv6 addresses).
+Non-conflicting listeners prepare the replacement while the old server still serves.
 Explicit private reconfiguration reloads certificate files; unchanged maintenance
 does not restart the server. Invalid TLS files are rejected before changing desired
 state. A server shutdown failure terminates the Runtime rather than reporting a

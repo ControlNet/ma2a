@@ -1,0 +1,86 @@
+#[cfg(any(target_os = "linux", windows))]
+use super::{
+    TestResult,
+    same_port_deactivation::{assert_relay_state, setup_tls_relay},
+    tls_retry::native_tls_config,
+};
+
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn ipv6_wildcard_to_occupied_ipv4_loopback_keeps_old_relay_online() -> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::tick;
+
+    let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+    let (_state, runtime, space, transport, bound) =
+        setup_tls_relay("ipv6-wildcard-v4-occupied", ipv6_wildcard).await?;
+    let handle = runtime.handle();
+    let ipv6_loopback: SocketAddr = (Ipv6Addr::LOCALHOST, bound.port()).into();
+    drop(tokio::net::TcpStream::connect(ipv6_loopback).await?);
+
+    let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
+    let occupied_v4 = std::net::TcpListener::bind(ipv4_loopback)?;
+    assert!(
+        handle
+            .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport.clone()))
+            .await
+            .is_err()
+    );
+    assert_relay_state(&handle, (bound, ipv6_wildcard), true).await?;
+    drop(tokio::net::TcpStream::connect(ipv6_loopback).await?);
+
+    drop(occupied_v4);
+    tick(&handle).await;
+    assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), false).await?;
+
+    let occupied_v6 = std::net::TcpListener::bind(bound)?;
+    assert!(
+        handle
+            .set_relay_configuration(native_tls_config(space, bound, transport))
+            .await
+            .is_err()
+    );
+    assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), true).await?;
+    drop(tokio::net::TcpStream::connect(ipv4_loopback).await?);
+
+    drop(occupied_v6);
+    tick(&handle).await;
+    assert_relay_state(&handle, (bound, bound), false).await?;
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ipv6_wildcard_and_ipv4_loopback_same_port_reconfiguration_succeeds() -> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+    let (_state, runtime, space, transport, bound) =
+        setup_tls_relay("ipv6-wildcard-v4-dualstack", ipv6_wildcard).await?;
+    let handle = runtime.handle();
+    let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
+    if std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+        .is_ok_and(|value| value.trim() == "0")
+    {
+        assert_eq!(
+            std::net::TcpListener::bind(ipv4_loopback)
+                .expect_err("dual-stack [::] must occupy same-port IPv4")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+
+    handle
+        .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport.clone()))
+        .await?;
+    assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), false).await?;
+
+    handle
+        .set_relay_configuration(native_tls_config(space, bound, transport))
+        .await?;
+    assert_relay_state(&handle, (bound, bound), false).await?;
+    runtime.shutdown().await?;
+    Ok(())
+}

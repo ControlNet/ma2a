@@ -1,9 +1,12 @@
 //! Durable relay configuration is desired state; the server owns its applied configuration.
+mod overlap;
+
 use super::Actor;
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
 };
+pub(crate) use overlap::listeners_conflict;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PrivateRelayApply {
@@ -144,106 +147,5 @@ impl Actor {
             self.maintenance.relay_configuration = Some(RelayCompletion::ShutdownFailed);
         }
         stopped
-    }
-}
-
-pub(crate) fn listeners_conflict(
-    bound: std::net::SocketAddr,
-    desired: std::net::SocketAddr,
-) -> bool {
-    desired.port() != 0 && bound.port() == desired.port() && ips_conflict(bound.ip(), desired.ip())
-}
-
-fn ips_conflict(bound: std::net::IpAddr, desired: std::net::IpAddr) -> bool {
-    use std::net::IpAddr::{V4, V6};
-    match (bound.to_canonical(), desired.to_canonical()) {
-        (a, b) if a == b => true,
-        (V6(a), V6(b)) => a.is_unspecified() || b.is_unspecified(),
-        (V6(v6), V4(_)) | (V4(_), V6(v6)) => v6.is_unspecified(),
-        (V4(a), V4(b)) => a.is_unspecified() || b.is_unspecified(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::listeners_conflict;
-
-    #[test]
-    fn listeners_conflict_detects_bound_ephemeral_and_wildcard_overlaps() {
-        let addr = |text: &str| text.parse::<std::net::SocketAddr>().expect("valid socket");
-        assert!(listeners_conflict(
-            addr("127.0.0.1:8443"),
-            addr("127.0.0.1:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("0.0.0.0:8443"),
-            addr("127.0.0.1:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("127.0.0.1:8443"),
-            addr("0.0.0.0:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("[::]:8443"),
-            addr("127.0.0.1:8443")
-        ));
-        assert!(listeners_conflict(addr("[::]:8443"), addr("0.0.0.0:8443")));
-        assert!(listeners_conflict(
-            addr("[::ffff:127.0.0.1]:8443"),
-            addr("127.0.0.1:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("[::ffff:0.0.0.0]:8443"),
-            addr("127.0.0.1:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("127.0.0.1:8443"),
-            addr("[::ffff:0.0.0.0]:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("[::ffff:0.0.0.0]:8443"),
-            addr("[::ffff:127.0.0.1]:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("[::ffff:127.0.0.1]:8443"),
-            addr("[::ffff:0.0.0.0]:8443")
-        ));
-        assert!(!listeners_conflict(
-            addr("127.0.0.1:8443"),
-            addr("127.0.0.1:0")
-        ));
-        assert!(!listeners_conflict(
-            addr("127.0.0.1:8443"),
-            addr("127.0.0.2:8443")
-        ));
-        assert!(!listeners_conflict(
-            addr("0.0.0.0:8443"),
-            addr("127.0.0.1:8444")
-        ));
-        assert!(!listeners_conflict(
-            addr("[::ffff:0.0.0.0]:8443"),
-            addr("[::1]:8443")
-        ));
-        assert!(!listeners_conflict(
-            addr("[::1]:8443"),
-            addr("[::ffff:0.0.0.0]:8443")
-        ));
-        assert!(!listeners_conflict(
-            addr("0.0.0.0:8443"),
-            addr("[::1]:8443")
-        ));
-        assert!(!listeners_conflict(
-            addr("[::1]:8443"),
-            addr("0.0.0.0:8443")
-        ));
-        assert!(listeners_conflict(addr("[::]:8443"), addr("[::1]:8443")));
-        assert!(listeners_conflict(
-            addr("[::]:8443"),
-            addr("[::ffff:0.0.0.0]:8443")
-        ));
-        assert!(listeners_conflict(
-            addr("[::ffff:0.0.0.0]:8443"),
-            addr("[::]:8443")
-        ));
     }
 }
