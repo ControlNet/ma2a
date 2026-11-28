@@ -18,16 +18,16 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
         AddAccessAllowedAceEx,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
         GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
-        InitializeSecurityDescriptor, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl,
+        InitializeSecurityDescriptor, IsValidAcl, IsValidSid, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW,
-        GetFullPathNameW, READ_CONTROL,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        GetDriveTypeW, GetFullPathNameW, READ_CONTROL,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
@@ -71,6 +71,19 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
         // SAFETY: [Category 8 - FFI boundary] `handle` is an owned handle returned by CreateFileW.
         Ok(unsafe { File::from_raw_handle(handle) })
     })
+}
+
+/// Creates a new directory at `path` atomically under a protected current-user-and-SYSTEM DACL.
+pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+    with_private_attributes(
+        path,
+        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+        |wide, attributes| {
+            // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes`
+            // points to the live initialized security descriptor and ACL above.
+            check_bool(unsafe { CreateDirectoryW(wide, attributes) })
+        },
+    )
 }
 
 fn with_private_attributes<T>(

@@ -67,8 +67,8 @@ pub(crate) fn create_new_private_dir(path: &Path) -> Result<(), StoreError> {
     }
     #[cfg(windows)]
     {
-        fs::create_dir(path)?;
-        apply_windows_acl(path, "private directory", PathKind::Directory)
+        windows_acl::create_private_dir(path)?;
+        validate_private_path(path, "private directory", PathKind::Directory)
     }
 }
 
@@ -169,8 +169,7 @@ fn create_private_dir(path: &Path, _target: &'static str) -> Result<(), StoreErr
 
 #[cfg(windows)]
 fn create_private_dir(path: &Path, target: &'static str) -> Result<(), StoreError> {
-    fs::create_dir_all(path)?;
-    apply_windows_acl(path, target, PathKind::Directory)
+    windows_ops::create_private_dir(path, target)
 }
 
 #[cfg(unix)]

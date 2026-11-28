@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    PathKind, check_type, windows_acl,
+    PathKind, check_type, create_new_private_dir, validate_private_path, windows_acl,
     windows_sid::{Sid, current_user, local_system},
 };
 use crate::StoreError;
@@ -116,6 +116,33 @@ fn wrap_verbatim(full: Vec<u16>) -> Vec<u16> {
     verbatim.extend_from_slice(suffix);
     verbatim.push(0);
     verbatim
+}
+
+/// Walks missing components from the nearest existing ancestor down to `path`, creating each
+/// directory atomically with the private DACL.
+pub(super) fn create_private_dir(path: &Path, target: &'static str) -> Result<(), StoreError> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(level) = cursor {
+        match fs::symlink_metadata(level) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(level);
+                cursor = level.parent();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for level in missing.into_iter().rev() {
+        match create_new_private_dir(level) {
+            Ok(()) => {}
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                validate_private_path(level, target, PathKind::Directory)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Checks the object itself through one handle, so a link put in its place is seen as a link.

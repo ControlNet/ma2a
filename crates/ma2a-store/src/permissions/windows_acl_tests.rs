@@ -235,3 +235,52 @@ fn create_private_file_passes_validation_immediately_without_post_hoc_protect()
     std::fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn ensure_private_dir_creates_intermediate_directories_with_protected_dacl()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let base = std::env::temp_dir().join(format!("ma2a-acl-mkdirs-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base)?;
+    let (user, system, admins) = (
+        windows_sid::current_user()?,
+        windows_sid::local_system()?,
+        windows_sid::administrators()?,
+    );
+    let inherit = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+    set_owner_and_dacl(
+        &base,
+        &user,
+        &[
+            (FILE_ALL_ACCESS, inherit, &user),
+            (FILE_ALL_ACCESS, inherit, &system),
+            (FILE_ALL_ACCESS, inherit, &admins),
+        ],
+    )?;
+    assert!(validate_private_path(&base, "test", PathKind::Directory).is_err());
+
+    let atomic = base.join("atomic");
+    windows_acl::create_private_dir(&atomic)?;
+    validate_private_path(&atomic, "test", PathKind::Directory)?;
+    let duplicate = windows_acl::create_private_dir(&atomic);
+    assert!(
+        matches!(duplicate, Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists),
+        "{duplicate:?}"
+    );
+
+    let mid = base.join("mid");
+    let leaf = mid.join("leaf");
+    ensure_private_dir(&leaf, "test")?;
+    validate_private_path(&mid, "test", PathKind::Directory)?;
+    validate_private_path(&leaf, "test", PathKind::Directory)?;
+
+    let pad = 250_usize.saturating_sub(base.as_os_str().encode_wide().count());
+    let long_dir = base.join("d".repeat(pad.max(32))).join("nested");
+    ensure_private_dir(&long_dir, "test")?;
+    validate_private_path(&long_dir, "test", PathKind::Directory)?;
+
+    std::fs::remove_dir_all(&base)?;
+    Ok(())
+}
