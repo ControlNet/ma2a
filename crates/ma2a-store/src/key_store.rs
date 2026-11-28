@@ -14,6 +14,7 @@ use crate::{StoreError, permissions};
 mod tests;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const MAX_TEMP_ATTEMPTS: usize = 64;
 
 /// The two private-key classes allowed in Phase 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,9 @@ pub struct KeyStore {
 }
 
 trait PublicationOperations {
+    fn next_serial(&self) -> u64 {
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    }
     fn hard_link(&self, temporary: &Path, destination: &Path) -> std::io::Result<()>;
     fn remove_temporary(&self, temporary: &Path) -> std::io::Result<()>;
     fn sync_parent(&self, destination: &Path) -> Result<(), StoreError>;
@@ -202,13 +206,7 @@ impl KeyStore {
         operations: &impl PublicationOperations,
     ) -> Result<(), StoreError> {
         let destination = self.path_for(material.kind, material.reference);
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temporary = destination.with_extension(format!("tmp-{}-{serial}", std::process::id()));
-        let write_result = Self::write_temporary(&temporary, material.secret);
-        if let Err(error) = write_result {
-            let _cleanup_result = operations.remove_temporary(&temporary);
-            return Err(error);
-        }
+        let temporary = Self::create_temporary(&destination, material.secret, operations)?;
         if let Err(error) = operations.hard_link(&temporary, &destination) {
             let _cleanup_result = operations.remove_temporary(&temporary);
             return if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -262,11 +260,34 @@ impl KeyStore {
         permissions::validate_private_file(&path, "protected-key file")
     }
 
-    fn write_temporary(path: &Path, secret: &[u8]) -> Result<(), StoreError> {
-        let mut file = permissions::create_new_private_file(path, "protected-key temporary file")?;
-        file.write_all(secret)?;
-        file.sync_all()?;
-        Ok(())
+    fn create_temporary(
+        destination: &Path,
+        secret: &[u8],
+        operations: &impl PublicationOperations,
+    ) -> Result<PathBuf, StoreError> {
+        let pid = std::process::id();
+        let mut attempt = 0;
+        loop {
+            let serial = operations.next_serial();
+            let candidate = destination.with_extension(format!("tmp-{pid}-{serial}"));
+            match permissions::create_new_private_file(&candidate, "protected-key temporary file") {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(secret).and_then(|()| file.sync_all()) {
+                        drop(file);
+                        let _cleanup_result = operations.remove_temporary(&candidate);
+                        return Err(error.into());
+                    }
+                    return Ok(candidate);
+                }
+                Err(StoreError::Io(error))
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && attempt + 1 < MAX_TEMP_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn validate_all(&self) -> Result<(), StoreError> {
