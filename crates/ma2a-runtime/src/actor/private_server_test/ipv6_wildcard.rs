@@ -159,3 +159,30 @@ async fn ipv6_only_wildcard_relay_survives_occupied_ipv4_when_prospective_is_dua
     runtime.shutdown().await?;
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn ipv4_loopback_transitions_to_mapped_ipv4_and_mapped_wildcard_on_same_port() -> TestResult {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+    let (_state, runtime, space, transport, bound) =
+        setup_tls_relay("v4-to-mapped-same-port", ipv4_loopback).await?;
+    let handle = runtime.handle();
+
+    let mapped_loopback: SocketAddr = format!("[::ffff:127.0.0.1]:{}", bound.port()).parse()?;
+    handle
+        .set_relay_configuration(native_tls_config(space, mapped_loopback, transport.clone()))
+        .await?;
+    assert_relay_state(&handle, (bound, mapped_loopback), false).await?;
+
+    let mapped_wildcard: SocketAddr = format!("[::ffff:0.0.0.0]:{}", bound.port()).parse()?;
+    let wildcard_v4: SocketAddr = (Ipv4Addr::UNSPECIFIED, bound.port()).into();
+    handle
+        .set_relay_configuration(native_tls_config(space, mapped_wildcard, transport))
+        .await?;
+    assert_relay_state(&handle, (wildcard_v4, mapped_wildcard), false).await?;
+
+    runtime.shutdown().await?;
+    Ok(())
+}

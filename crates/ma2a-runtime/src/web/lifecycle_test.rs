@@ -157,3 +157,24 @@ async fn running_ipv4_survives_occupied_ipv6_only_wildcard_and_stops_for_dual_st
     let _stopped = web.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv4_loopback_transitions_to_mapped_ipv4_and_mapped_wildcard_when_ipv6_is_only_v6()
+-> TestResult {
+    let (_state, web) = setup_web("v4-to-mapped-only-v6").await?;
+    let ipv4 = bound_addr(&web.start("127.0.0.1", 0).await?)?;
+
+    set_forced_only_v6(&web, Some(true));
+    let mapped_loopback = bound_addr(&web.start("::ffff:127.0.0.1", ipv4.port()).await?)?;
+    assert_eq!(mapped_loopback, ipv4);
+    drop(tokio::net::TcpStream::connect(ipv4).await?);
+
+    let mapped_wildcard = bound_addr(&web.start("::ffff:0.0.0.0", ipv4.port()).await?)?;
+    assert_eq!(
+        mapped_wildcard,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4.port()))
+    );
+    drop(tokio::net::TcpStream::connect(ipv4).await?);
+    let _stopped = web.stop().await;
+    Ok(())
+}

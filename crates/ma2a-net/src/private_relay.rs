@@ -49,6 +49,7 @@ impl PrivateRelayServer {
         access: PrivateRelayAccess,
         preloaded_tls: Option<LoadedRelayTls>,
     ) -> Result<Self, PrivateRelayServerError> {
+        let bind_addr = canonical_socket_addr(config.listen_addr());
         let (relay, native_tls) = match config.transport() {
             PrivateRelayTransport::NativeTls(tls) => {
                 let server_config = match preloaded_tls {
@@ -61,27 +62,25 @@ impl PrivateRelayServer {
                 };
                 // Iroh also binds a plain HTTP listener for its captive-portal check; nothing
                 // uses it, so it stays on loopback instead of beside the TLS listener.
-                let loopback: IpAddr = if config.listen_addr().is_ipv4() {
+                let loopback: IpAddr = if bind_addr.is_ipv4() {
                     Ipv4Addr::LOCALHOST.into()
                 } else {
                     Ipv6Addr::LOCALHOST.into()
                 };
                 let mut relay = RelayConfig::new((loopback, 0));
                 relay.tls = Some(TlsConfig::new(
-                    config.listen_addr(),
+                    bind_addr,
                     CertConfig::Manual { server_config },
                 ));
                 (relay, true)
             }
-            PrivateRelayTransport::ExternalTlsTermination => {
-                (RelayConfig::new(config.listen_addr()), false)
-            }
+            PrivateRelayTransport::ExternalTlsTermination => (RelayConfig::new(bind_addr), false),
         };
         let mut relay = relay;
         relay.access = Arc::new(access.clone());
         let mut server_config = ServerConfig::default();
         server_config.relay = Some(relay);
-        let wildcard_v6 = matches!(config.listen_addr().ip().to_canonical(), IpAddr::V6(v6) if v6.is_unspecified());
+        let wildcard_v6 = matches!(bind_addr.ip(), IpAddr::V6(v6) if v6.is_unspecified());
         let before_only_v6 = if wildcard_v6 {
             probe_ipv6_wildcard_only_v6()
         } else {
@@ -165,6 +164,10 @@ impl PrivateRelayServer {
             .await
             .map_err(PrivateRelayServerError::Supervisor)
     }
+}
+
+const fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 fn probe_ipv6_wildcard_only_v6() -> Option<bool> {

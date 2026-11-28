@@ -20,11 +20,7 @@ async fn native_tls_on_every_interface_keeps_its_plain_listener_on_loopback() ->
     let (cert_path, key_path) = (directory.join("cert.pem"), directory.join("key.pem"));
     fs::write(&cert_path, generated.cert.pem())?;
     fs::write(&key_path, generated.signing_key.serialize_pem())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-    }
+    ma2a_store::protect_private_file(&key_path, "test relay key")?;
     let space = ma2a_core::SpaceId::derive(b"private-relay-plain-listener");
     let config = PrivateRelayProviderConfig::new(
         PrivateRelayProviderLocation::new(
@@ -225,5 +221,50 @@ async fn readmitting_member_during_in_flight_handshake_cancels_pending_disconnec
     );
     drop(client);
     server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_ipv4_addresses_bind_as_normalized_ipv4_listeners() -> TestResult {
+    let directory =
+        std::env::temp_dir().join(format!("ma2a-private-relay-mapped-{}", std::process::id()));
+    fs::create_dir_all(&directory)?;
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let (cert_path, key_path) = (directory.join("cert.pem"), directory.join("key.pem"));
+    fs::write(&cert_path, generated.cert.pem())?;
+    fs::write(&key_path, generated.signing_key.serialize_pem())?;
+    ma2a_store::protect_private_file(&key_path, "test relay key")?;
+    let space = ma2a_core::SpaceId::derive(b"private-relay-mapped-ipv4");
+    let transport =
+        PrivateRelayTransport::NativeTls(NativeRelayTlsConfig::new(cert_path, key_path));
+    let access =
+        PrivateRelayAccess::new(SecretKey::from_bytes(&[0x77; 32]).public().into(), &[space]);
+
+    for (raw, expected_ip) in [
+        (
+            "[::ffff:127.0.0.1]:0",
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ),
+        (
+            "[::ffff:0.0.0.0]:0",
+            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        ),
+    ] {
+        let config = PrivateRelayProviderConfig::new(
+            PrivateRelayProviderLocation::new(
+                raw.parse()?,
+                "https://localhost".parse::<RelayUrl>()?,
+            ),
+            vec![space],
+            transport.clone(),
+        )?;
+        let server = PrivateRelayServer::spawn(&config, access.clone()).await?;
+        let plain = server.server.http_addr().ok_or("no plain listener")?;
+        assert_eq!(server.listen_addr().ip(), expected_ip);
+        assert!(plain.is_ipv4(), "{plain}");
+        assert_eq!(server.listener_ipv6_only(), None);
+        server.shutdown().await?;
+    }
+    let _cleanup = fs::remove_dir_all(&directory);
     Ok(())
 }
