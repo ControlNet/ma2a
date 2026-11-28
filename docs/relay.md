@@ -101,7 +101,7 @@ after configuration commit retains its RequestId outcome; it does not undo the
 desired configuration or execute the mutation again.
 
 Reconfiguring a conflicting listener on the same port joins the old server before binding its replacement.
-Two listeners on the same port conflict when they share a canonical IP, when an IPv4 wildcard (`0.0.0.0` or `[::ffff:0.0.0.0]`) is paired with an IPv4 address, or when a native IPv6 wildcard (`[::]`) is paired with another native IPv6 address — or with an IPv4 address on hosts whose default IPv6 sockets are dual-stack (such as Linux with `net.ipv6.bindv6only=0` or macOS; on Windows and other IPv6-only hosts, `[::]` conflicts only with native IPv6 addresses).
+Two listeners on the same port conflict when they share a canonical IP, when an IPv4 wildcard (`0.0.0.0` or `[::ffff:0.0.0.0]`) is paired with an IPv4 address, or when a native IPv6 wildcard (`[::]`) is paired with another native IPv6 address — or with an IPv4 address when that `[::]` listener's socket is dual-stack (`IPV6_V6ONLY=0`). Conflict detection uses the running listener's bound `IPV6_V6ONLY` mode and the proposed socket's `IPV6_V6ONLY` mode rather than assuming one global default for both sides.
 Non-conflicting listeners prepare the replacement while the old server still serves.
 Explicit private reconfiguration reloads certificate files; unchanged maintenance
 does not restart the server. Invalid TLS files are rejected before changing desired

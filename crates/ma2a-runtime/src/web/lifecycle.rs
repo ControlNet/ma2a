@@ -1,11 +1,19 @@
+mod socket;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use ma2a_core::ProtocolError;
+use socket::{ManagedWebServer, prepare_listeners};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{WebAuthService, WebRuntimeDependencies, WebServerConfig};
-use crate::api::UiStatusView;
+use super::{WebAuthService, WebRuntimeDependencies};
+use crate::{
+    actor::relay_server::{
+        Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
+    },
+    api::UiStatusView,
+};
 
 /// Daemon-owned Web UI service. New instances are always stopped.
 #[derive(Clone, Debug)]
@@ -13,13 +21,22 @@ pub struct WebLifecycle {
     auth: WebAuthService,
     dependencies: WebRuntimeDependencies,
     running: Arc<Mutex<Option<RunningWeb>>>,
+    #[cfg(test)]
+    forced_only_v6: Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 #[derive(Debug)]
 struct RunningWeb {
     address: SocketAddr,
+    ipv6_wildcard: Option<Ipv6WildcardMode>,
     cancellation: CancellationToken,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl RunningWeb {
+    const fn endpoint(&self) -> ListenerEndpoint {
+        ListenerEndpoint::new(self.address, self.ipv6_wildcard)
+    }
 }
 
 impl Drop for RunningWeb {
@@ -36,6 +53,8 @@ impl WebLifecycle {
             auth,
             dependencies,
             running: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            forced_only_v6: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -62,27 +81,38 @@ impl WebLifecycle {
         .map_err(|_| ProtocolError::UNAVAILABLE)?
         .map_err(|_| ProtocolError::UNAVAILABLE)?
         .collect();
+        #[cfg(test)]
+        let forced_only_v6 = *self
+            .forced_only_v6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(test))]
+        let forced_only_v6 = None;
+        let prepared = prepare_listeners(&addresses, forced_only_v6)
+            .map_err(|_| ProtocolError::UNAVAILABLE)?;
         // Reusing the same socket requires releasing the old listener first.
         // A different requested socket can be bound before stopping the old service.
         if running.as_ref().is_some_and(|web| {
-            addresses.iter().any(|address| {
-                crate::actor::relay_server::listeners_conflict(web.address, *address)
-            })
+            let bound = web.endpoint();
+            prepared
+                .iter()
+                .any(|candidate| listeners_conflict(bound, candidate.endpoint()))
         }) {
             stop_running(&mut running).await;
         }
-        let server = ManagedWebServer::bind_at(self.dependencies.clone(), host, &addresses)
-            .await
+        let server = ManagedWebServer::bind_at(self.dependencies.clone(), host, prepared)
             .map_err(|_| ProtocolError::UNAVAILABLE)?;
         let address = server
             .listener
             .local_addr()
             .map_err(|_| ProtocolError::INTERNAL)?;
+        let ipv6_wildcard = ipv6_wildcard_mode(address, &server.listener);
         stop_running(&mut running).await;
         let cancellation = CancellationToken::new();
         let task = tokio::spawn(server.serve(cancellation.clone()));
         *running = Some(RunningWeb {
             address,
+            ipv6_wildcard,
             cancellation,
             task,
         });
@@ -113,38 +143,6 @@ async fn stop_running(running: &mut Option<RunningWeb>) {
     if let Some(mut web) = running.take() {
         web.cancellation.cancel();
         let _result = (&mut web.task).await;
-    }
-}
-
-struct ManagedWebServer {
-    listener: tokio::net::TcpListener,
-    router: axum::Router,
-}
-
-impl ManagedWebServer {
-    async fn bind_at(
-        dependencies: WebRuntimeDependencies,
-        host: &str,
-        addresses: &[SocketAddr],
-    ) -> std::io::Result<Self> {
-        let listener = tokio::net::TcpListener::bind(addresses).await?;
-        let address = listener.local_addr()?;
-        let config = WebServerConfig {
-            binding: Some(Arc::new(super::router::WebBinding {
-                host: host.to_owned(),
-                address,
-            })),
-            ..WebServerConfig::default()
-        };
-        Ok(Self {
-            listener,
-            router: super::build_runtime_router(dependencies, config, address.port()),
-        })
-    }
-
-    async fn serve(self, cancellation: CancellationToken) -> std::io::Result<()> {
-        serve_connections(self.listener, self.router, (cancellation, Duration::ZERO)).await;
-        Ok(())
     }
 }
 
@@ -218,3 +216,7 @@ pub async fn serve_connections(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
 }
+
+#[cfg(test)]
+#[path = "lifecycle_test.rs"]
+mod tests;

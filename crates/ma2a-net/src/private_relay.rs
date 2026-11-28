@@ -23,6 +23,7 @@ pub struct PrivateRelayServer {
     access: PrivateRelayAccess,
     clients: Clients,
     listen_addr: SocketAddr,
+    ipv6_only: Option<bool>,
     native_tls: bool,
     pending_disconnects: PendingDisconnects,
 }
@@ -80,6 +81,12 @@ impl PrivateRelayServer {
         relay.access = Arc::new(access.clone());
         let mut server_config = ServerConfig::default();
         server_config.relay = Some(relay);
+        let wildcard_v6 = matches!(config.listen_addr().ip().to_canonical(), IpAddr::V6(v6) if v6.is_unspecified());
+        let before_only_v6 = if wildcard_v6 {
+            probe_ipv6_wildcard_only_v6()
+        } else {
+            None
+        };
         let server = Server::spawn(server_config)
             .await
             .map_err(PrivateRelayServerError::Spawn)?;
@@ -94,6 +101,18 @@ impl PrivateRelayServer {
             server.http_addr()
         }
         .ok_or(PrivateRelayServerError::MissingListener)?;
+        let ipv6_only = if wildcard_v6 {
+            let after_only_v6 = probe_ipv6_wildcard_only_v6();
+            match (before_only_v6, after_only_v6) {
+                (Some(before), Some(after)) if before == after => Some(before),
+                _ => Some(
+                    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, listen_addr.port()))
+                        .is_ok(),
+                ),
+            }
+        } else {
+            None
+        };
         let pending_disconnects = PendingDisconnects::spawn(access.clone(), clients.clone());
         Ok(Self {
             configuration: config.clone(),
@@ -101,6 +120,7 @@ impl PrivateRelayServer {
             access,
             clients,
             listen_addr,
+            ipv6_only,
             native_tls,
             pending_disconnects,
         })
@@ -114,6 +134,11 @@ impl PrivateRelayServer {
     /// Returns the actual relay listener address.
     pub const fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
+    }
+
+    /// Returns the bound `IPV6_V6ONLY` mode when listening on the native IPv6 wildcard (`[::]`).
+    pub const fn listener_ipv6_only(&self) -> Option<bool> {
+        self.ipv6_only
     }
 
     /// Returns whether the embedded relay terminates TLS itself.
@@ -140,6 +165,11 @@ impl PrivateRelayServer {
             .await
             .map_err(PrivateRelayServerError::Supervisor)
     }
+}
+
+fn probe_ipv6_wildcard_only_v6() -> Option<bool> {
+    let socket = tokio::net::TcpSocket::new_v6().ok()?;
+    rustix::net::sockopt::ipv6_v6only(&socket).ok()
 }
 
 /// Private relay startup or lifecycle failure.

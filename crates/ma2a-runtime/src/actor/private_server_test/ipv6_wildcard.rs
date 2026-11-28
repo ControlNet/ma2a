@@ -84,3 +84,78 @@ async fn ipv6_wildcard_and_ipv4_loopback_same_port_reconfiguration_succeeds() ->
     runtime.shutdown().await?;
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", windows))]
+struct ProspectiveOnlyV6Guard;
+
+#[cfg(any(target_os = "linux", windows))]
+impl Drop for ProspectiveOnlyV6Guard {
+    fn drop(&mut self) {
+        *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dual_stack_wildcard_relay_stops_before_ipv4_replacement_when_prospective_is_ipv6_only()
+-> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let _serial = crate::actor::relay_server::PROPOSED_IPV6_ONLY_TEST_LOCK
+        .lock()
+        .await;
+    let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+    let (_state, runtime, space, transport, bound) =
+        setup_tls_relay("dual-stack-relay-prospective-v6only", ipv6_wildcard).await?;
+    let handle = runtime.handle();
+    if std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+        .is_ok_and(|value| value.trim() == "0")
+    {
+        *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(true);
+        let _guard = ProspectiveOnlyV6Guard;
+        let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
+        handle
+            .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
+            .await?;
+        assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), false).await?;
+    }
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn ipv6_only_wildcard_relay_survives_occupied_ipv4_when_prospective_is_dual_stack()
+-> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let _serial = crate::actor::relay_server::PROPOSED_IPV6_ONLY_TEST_LOCK
+        .lock()
+        .await;
+    let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+    let (_state, runtime, space, transport, bound) =
+        setup_tls_relay("v6only-relay-prospective-dualstack", ipv6_wildcard).await?;
+    let handle = runtime.handle();
+    let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
+    let occupied_v4 = std::net::TcpListener::bind(ipv4_loopback)?;
+
+    *crate::actor::relay_server::PROPOSED_IPV6_ONLY_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
+    let _guard = ProspectiveOnlyV6Guard;
+    assert!(
+        handle
+            .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
+            .await
+            .is_err()
+    );
+    assert_relay_state(&handle, (bound, ipv6_wildcard), true).await?;
+    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, bound.port())).await?);
+    drop(occupied_v4);
+    runtime.shutdown().await?;
+    Ok(())
+}

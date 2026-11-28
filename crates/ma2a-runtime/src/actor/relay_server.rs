@@ -6,7 +6,12 @@ use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
 };
-pub(crate) use overlap::listeners_conflict;
+pub(crate) use overlap::{
+    Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
+    probe_proposed_ipv6_wildcard_mode,
+};
+#[cfg(test)]
+pub(crate) use overlap::{PROPOSED_IPV6_ONLY_OVERRIDE, PROPOSED_IPV6_ONLY_TEST_LOCK};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PrivateRelayApply {
@@ -88,11 +93,21 @@ impl Actor {
         }
         // A conflicting listener must release the current socket first.
         // Non-conflicting listeners can prepare the replacement while the old server serves.
-        let conflicts = self
-            .private_relay_server
-            .as_ref()
-            .zip(desired)
-            .is_some_and(|(old, new)| listeners_conflict(old.listen_addr(), new.listen_addr()));
+        let conflicts =
+            self.private_relay_server
+                .as_ref()
+                .zip(desired)
+                .is_some_and(|(old, new)| {
+                    let bound = ListenerEndpoint::new(
+                        old.listen_addr(),
+                        old.listener_ipv6_only().map(Ipv6WildcardMode::from_only_v6),
+                    );
+                    let proposed = ListenerEndpoint::new(
+                        new.listen_addr(),
+                        probe_proposed_ipv6_wildcard_mode(new.listen_addr()),
+                    );
+                    listeners_conflict(bound, proposed)
+                });
         if conflicts || desired.is_none() {
             self.stop_private_relay().await?;
         }

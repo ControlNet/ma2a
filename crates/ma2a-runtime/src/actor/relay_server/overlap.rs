@@ -1,64 +1,96 @@
 use std::net::{IpAddr, SocketAddr};
 
-/// Effective socket mode of a native IPv6 wildcard (`[::]`) TCP listener bound with OS defaults.
+/// Socket mode of a native IPv6 wildcard (`[::]`) TCP listener from `IPV6_V6ONLY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ipv6WildcardMode {
+pub(crate) enum Ipv6WildcardMode {
     DualStack,
     Ipv6Only,
 }
 
-pub(crate) fn listeners_conflict(bound: SocketAddr, desired: SocketAddr) -> bool {
-    listeners_conflict_for(bound, desired, effective_ipv6_wildcard_mode)
+impl Ipv6WildcardMode {
+    pub(crate) const fn from_only_v6(only_v6: bool) -> Self {
+        if only_v6 {
+            Self::Ipv6Only
+        } else {
+            Self::DualStack
+        }
+    }
 }
 
-fn listeners_conflict_for(
-    bound: SocketAddr,
-    desired: SocketAddr,
-    ipv6_wildcard: fn() -> Ipv6WildcardMode,
-) -> bool {
+/// Listener address paired with its socket `IPV6_V6ONLY` mode when binding `[::]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListenerEndpoint {
+    addr: SocketAddr,
+    ipv6_wildcard: Option<Ipv6WildcardMode>,
+}
+
+impl ListenerEndpoint {
+    pub(crate) const fn new(addr: SocketAddr, ipv6_wildcard: Option<Ipv6WildcardMode>) -> Self {
+        Self {
+            addr,
+            ipv6_wildcard,
+        }
+    }
+
+    const fn is_dual_stack(self) -> bool {
+        !matches!(self.ipv6_wildcard, Some(Ipv6WildcardMode::Ipv6Only))
+    }
+}
+
+pub(crate) fn ipv6_wildcard_mode<Fd: rustix::fd::AsFd>(
+    addr: SocketAddr,
+    socket: Fd,
+) -> Option<Ipv6WildcardMode> {
+    match addr.ip().to_canonical() {
+        IpAddr::V6(v6) if v6.is_unspecified() => rustix::net::sockopt::ipv6_v6only(socket)
+            .ok()
+            .map(Ipv6WildcardMode::from_only_v6),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static PROPOSED_IPV6_ONLY_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) static PROPOSED_IPV6_ONLY_OVERRIDE: std::sync::Mutex<Option<bool>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn probe_proposed_ipv6_wildcard_mode(addr: SocketAddr) -> Option<Ipv6WildcardMode> {
+    match addr.ip().to_canonical() {
+        IpAddr::V6(v6) if v6.is_unspecified() => {
+            #[cfg(test)]
+            {
+                let override_mode = *PROPOSED_IPV6_ONLY_OVERRIDE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(only_v6) = override_mode {
+                    return Some(Ipv6WildcardMode::from_only_v6(only_v6));
+                }
+            }
+            let socket = tokio::net::TcpSocket::new_v6().ok()?;
+            ipv6_wildcard_mode(addr, &socket)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn listeners_conflict(bound: ListenerEndpoint, desired: ListenerEndpoint) -> bool {
     use IpAddr::{V4, V6};
-    if desired.port() == 0 || bound.port() != desired.port() {
+    if desired.addr.port() == 0 || bound.addr.port() != desired.addr.port() {
         return false;
     }
-    match (bound.ip().to_canonical(), desired.ip().to_canonical()) {
+    match (
+        bound.addr.ip().to_canonical(),
+        desired.addr.ip().to_canonical(),
+    ) {
         (a, b) if a == b => true,
         (V6(a), V6(b)) => a.is_unspecified() || b.is_unspecified(),
-        (V6(v6), V4(_)) | (V4(_), V6(v6)) => {
-            v6.is_unspecified() && ipv6_wildcard() == Ipv6WildcardMode::DualStack
-        }
+        (V6(v6), V4(_)) => v6.is_unspecified() && bound.is_dual_stack(),
+        (V4(_), V6(v6)) => v6.is_unspecified() && desired.is_dual_stack(),
         (V4(a), V4(b)) => a.is_unspecified() || b.is_unspecified(),
     }
-}
-
-#[cfg(any(
-    windows,
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const fn effective_ipv6_wildcard_mode() -> Ipv6WildcardMode {
-    Ipv6WildcardMode::Ipv6Only
-}
-
-#[cfg(target_os = "linux")]
-fn effective_ipv6_wildcard_mode() -> Ipv6WildcardMode {
-    match std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only") {
-        Ok(value) if value.trim() == "1" => Ipv6WildcardMode::Ipv6Only,
-        _ => Ipv6WildcardMode::DualStack,
-    }
-}
-
-#[cfg(not(any(
-    windows,
-    target_os = "linux",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-)))]
-const fn effective_ipv6_wildcard_mode() -> Ipv6WildcardMode {
-    Ipv6WildcardMode::DualStack
 }
 
 #[cfg(test)]
@@ -66,147 +98,97 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::{
-        Ipv6WildcardMode, effective_ipv6_wildcard_mode, listeners_conflict, listeners_conflict_for,
+        Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
+        probe_proposed_ipv6_wildcard_mode,
     };
-
-    const fn dual_stack() -> Ipv6WildcardMode {
-        Ipv6WildcardMode::DualStack
-    }
-
-    const fn ipv6_only() -> Ipv6WildcardMode {
-        Ipv6WildcardMode::Ipv6Only
-    }
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().expect("valid socket")
     }
 
+    fn endpoint(text: &str, mode: Ipv6WildcardMode) -> ListenerEndpoint {
+        ListenerEndpoint::new(addr(text), Some(mode))
+    }
+
     #[test]
     fn listeners_conflict_detects_bound_ephemeral_and_same_family_overlaps() {
-        for mode in [dual_stack as fn() -> Ipv6WildcardMode, ipv6_only] {
-            assert!(listeners_conflict_for(
-                addr("127.0.0.1:8443"),
-                addr("127.0.0.1:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("0.0.0.0:8443"),
-                addr("127.0.0.1:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("127.0.0.1:8443"),
-                addr("0.0.0.0:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::ffff:127.0.0.1]:8443"),
-                addr("127.0.0.1:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::ffff:0.0.0.0]:8443"),
-                addr("127.0.0.1:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("127.0.0.1:8443"),
-                addr("[::ffff:0.0.0.0]:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::ffff:0.0.0.0]:8443"),
-                addr("[::ffff:127.0.0.1]:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::ffff:127.0.0.1]:8443"),
-                addr("[::ffff:0.0.0.0]:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::]:8443"),
-                addr("[::]:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::]:8443"),
-                addr("[::1]:8443"),
-                mode
-            ));
-            assert!(listeners_conflict_for(
-                addr("[::1]:8443"),
-                addr("[::]:8443"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("127.0.0.1:8443"),
-                addr("127.0.0.1:0"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("127.0.0.1:8443"),
-                addr("127.0.0.2:8443"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("0.0.0.0:8443"),
-                addr("127.0.0.1:8444"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("[::ffff:0.0.0.0]:8443"),
-                addr("[::1]:8443"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("[::1]:8443"),
-                addr("[::ffff:0.0.0.0]:8443"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("0.0.0.0:8443"),
-                addr("[::1]:8443"),
-                mode
-            ));
-            assert!(!listeners_conflict_for(
-                addr("[::1]:8443"),
-                addr("0.0.0.0:8443"),
-                mode
-            ));
+        for mode in [Ipv6WildcardMode::DualStack, Ipv6WildcardMode::Ipv6Only] {
+            for (bound, desired) in [
+                ("127.0.0.1:8443", "127.0.0.1:8443"),
+                ("0.0.0.0:8443", "127.0.0.1:8443"),
+                ("127.0.0.1:8443", "0.0.0.0:8443"),
+                ("[::ffff:127.0.0.1]:8443", "127.0.0.1:8443"),
+                ("[::ffff:0.0.0.0]:8443", "127.0.0.1:8443"),
+                ("127.0.0.1:8443", "[::ffff:0.0.0.0]:8443"),
+                ("[::ffff:0.0.0.0]:8443", "[::ffff:127.0.0.1]:8443"),
+                ("[::ffff:127.0.0.1]:8443", "[::ffff:0.0.0.0]:8443"),
+                ("[::]:8443", "[::]:8443"),
+                ("[::]:8443", "[::1]:8443"),
+                ("[::1]:8443", "[::]:8443"),
+            ] {
+                assert!(
+                    listeners_conflict(endpoint(bound, mode), endpoint(desired, mode)),
+                    "expected conflict for {bound} -> {desired}"
+                );
+            }
+            for (bound, desired) in [
+                ("127.0.0.1:8443", "127.0.0.1:0"),
+                ("127.0.0.1:8443", "127.0.0.2:8443"),
+                ("0.0.0.0:8443", "127.0.0.1:8444"),
+                ("[::ffff:0.0.0.0]:8443", "[::1]:8443"),
+                ("[::1]:8443", "[::ffff:0.0.0.0]:8443"),
+                ("0.0.0.0:8443", "[::1]:8443"),
+                ("[::1]:8443", "0.0.0.0:8443"),
+            ] {
+                assert!(
+                    !listeners_conflict(endpoint(bound, mode), endpoint(desired, mode)),
+                    "expected no conflict for {bound} -> {desired}"
+                );
+            }
         }
     }
 
     #[test]
-    fn native_ipv6_wildcard_overlap_with_ipv4_follows_socket_mode() {
-        let pairs = [
-            ("[::]:8443", "127.0.0.1:8443"),
-            ("127.0.0.1:8443", "[::]:8443"),
-            ("[::]:8443", "0.0.0.0:8443"),
-            ("0.0.0.0:8443", "[::]:8443"),
-            ("[::]:8443", "[::ffff:0.0.0.0]:8443"),
-            ("[::ffff:0.0.0.0]:8443", "[::]:8443"),
-            ("[::]:8443", "[::ffff:127.0.0.1]:8443"),
-            ("[::ffff:127.0.0.1]:8443", "[::]:8443"),
+    fn native_ipv6_wildcard_overlap_uses_each_listeners_own_socket_mode() {
+        let ipv4_addrs = [
+            "127.0.0.1:8443",
+            "0.0.0.0:8443",
+            "[::ffff:0.0.0.0]:8443",
+            "[::ffff:127.0.0.1]:8443",
         ];
-        for (bound, desired) in pairs {
-            assert!(
-                listeners_conflict_for(addr(bound), addr(desired), dual_stack),
-                "expected dual-stack conflict for {bound} -> {desired}"
-            );
-            assert!(
-                !listeners_conflict_for(addr(bound), addr(desired), ipv6_only),
-                "expected IPv6-only disjointness for {bound} -> {desired}"
-            );
+        for ipv4 in ipv4_addrs {
+            // Running [::] uses bound socket mode regardless of proposed mode.
+            assert!(listeners_conflict(
+                endpoint("[::]:8443", Ipv6WildcardMode::DualStack),
+                endpoint(ipv4, Ipv6WildcardMode::Ipv6Only),
+            ));
+            assert!(!listeners_conflict(
+                endpoint("[::]:8443", Ipv6WildcardMode::Ipv6Only),
+                endpoint(ipv4, Ipv6WildcardMode::DualStack),
+            ));
+            // Proposed [::] uses proposed socket mode regardless of running mode.
+            assert!(listeners_conflict(
+                endpoint(ipv4, Ipv6WildcardMode::Ipv6Only),
+                endpoint("[::]:8443", Ipv6WildcardMode::DualStack),
+            ));
+            assert!(!listeners_conflict(
+                endpoint(ipv4, Ipv6WildcardMode::DualStack),
+                endpoint("[::]:8443", Ipv6WildcardMode::Ipv6Only),
+            ));
         }
-        let host_conflicts = effective_ipv6_wildcard_mode() == Ipv6WildcardMode::DualStack;
+
+        let socket = tokio::net::TcpSocket::new_v6().expect("ipv6 socket");
+        let expected = rustix::net::sockopt::ipv6_v6only(&socket)
+            .map(Ipv6WildcardMode::from_only_v6)
+            .ok();
+        assert_eq!(ipv6_wildcard_mode(addr("[::]:8443"), &socket), expected);
         assert_eq!(
-            listeners_conflict(addr("[::]:8443"), addr("127.0.0.1:8443")),
-            host_conflicts
+            probe_proposed_ipv6_wildcard_mode(addr("[::]:8443")),
+            expected
         );
         assert_eq!(
-            listeners_conflict(addr("127.0.0.1:8443"), addr("[::]:8443")),
-            host_conflicts
+            probe_proposed_ipv6_wildcard_mode(addr("127.0.0.1:8443")),
+            None
         );
     }
 }
