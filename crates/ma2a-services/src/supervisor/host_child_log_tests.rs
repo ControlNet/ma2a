@@ -1,17 +1,24 @@
 //! Supervisor log failure recovery across live and reopened attachments.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+        mpsc as std_mpsc,
+    },
+    time::{Duration, Instant},
+};
 
 use ma2a_core::service::{
     Channel, FrameKind, LogFrom, MAX_DATA_CHUNK_LEN, ProcessId, ProcessSpec, ProcessStart,
     Termination, decode_skipped,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::super::{
-    host::Shared,
+    host::{Lifecycle, Shared},
     host_attach::{self, StdinRelay},
-    log::{self, LogWriter},
+    log::{self, LogWriter, SEGMENT_BYTES},
     proof::Credentials,
     status::{EndCause, SupervisorStatus},
 };
@@ -137,5 +144,78 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
     let after = log::read(&log_dir, 15, usize::MAX)?;
     assert_eq!((after.start, after.truncated, after.next), (21, true, 28));
     assert_eq!(after.records, vec![(Channel::Output, b"commit\n".to_vec())]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_lifecycle_does_not_block_unrelated_timers_when_log_is_stalled() -> TestResult {
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)?;
+    let directory = TempDirectory(std::env::temp_dir().join(format!(
+        "ma2a-child-stall-{:016x}",
+        u64::from_le_bytes(nonce)
+    )));
+    std::fs::create_dir(&directory.0)?;
+    let log = LogWriter::create(&directory.0.join("log"), SEGMENT_BYTES)?;
+    let spec = ProcessSpec::new(
+        Some("sh".to_owned()),
+        vec!["-c".to_owned(), "printf 'hello-from-child\\n'".to_owned()],
+        None,
+    )?;
+    let (requests, receiver) = mpsc::channel(16);
+    let shared = Arc::new(Shared {
+        credentials: Credentials::new(ProcessId::random()?, [7; 32]),
+        directory: directory.0.clone(),
+        start: ProcessStart::new(spec, false, u32::try_from(SEGMENT_BYTES)?)?,
+        status: watch::Sender::new(SupervisorStatus::Awaiting),
+        output: watch::Sender::new(log.window()),
+        log: Arc::new(Mutex::new(log)),
+        stdin: tokio::sync::Mutex::new(None),
+        writer: AtomicBool::new(false),
+        requests,
+        connections: AtomicUsize::new(0),
+    });
+
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+    let blocker_shared = Arc::clone(&shared);
+    let blocker = std::thread::spawn(move || {
+        let guard = blocker_shared.log.lock().unwrap();
+        let _sent = locked_tx.send(());
+        let released_in_time = release_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(guard);
+        released_in_time
+    });
+    locked_rx.await?;
+
+    let lifecycle = tokio::spawn(super::lifecycle(Arc::clone(&shared), receiver));
+    let (go_reply, go_answer) = oneshot::channel();
+    shared.requests.send(Lifecycle::Go(go_reply)).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), go_answer).await??,
+        SupervisorStatus::Running(..)
+    ));
+
+    let started = Instant::now();
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "unrelated timers on current_thread runtime stalled for {elapsed:?}"
+    );
+    let _ = release_tx.send(());
+    assert!(
+        blocker.join().map_err(|_| "blocker panicked")?,
+        "log blocker hit safety timeout because async runtime was blocked"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), lifecycle).await??;
+    let read = log::read(&directory.0.join("log"), 0, 1024)?;
+    assert_eq!(
+        read.records,
+        vec![(Channel::Output, b"hello-from-child\n".to_vec())]
+    );
     Ok(())
 }

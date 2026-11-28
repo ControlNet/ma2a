@@ -2,15 +2,11 @@
 
 use std::{process::Stdio, sync::Arc, time::Duration};
 
-use ma2a_core::service::{Channel, ProcessSignal, ServiceError, Termination};
-use tokio::{
-    io::AsyncReadExt as _,
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+use ma2a_core::service::{ProcessSignal, ServiceError, Termination};
+use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    host::{Lifecycle, Shared},
+    host::{Lifecycle, LogPumps, Shared},
     status::{EndCause, SupervisorStatus},
 };
 use crate::process::{self, Spawned};
@@ -19,7 +15,6 @@ use crate::process::{self, Spawned};
 pub const GO_DEADLINE: Duration = Duration::from_secs(30);
 /// Bound on draining output left in the pipes after the child ended.
 const DRAIN: Duration = Duration::from_secs(5);
-const CHUNK: usize = 32_768;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -87,9 +82,7 @@ async fn await_go(
     None
 }
 
-type Pumps = [JoinHandle<()>; 2];
-
-async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, Pumps)> {
+async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, LogPumps)> {
     let spec = shared.start.spec();
     let spawned = spec
         .program()
@@ -120,34 +113,14 @@ async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, Pumps)> {
     shared
         .record(SupervisorStatus::Running(pid, now_ms()))
         .await;
-    let pumps = [
-        tokio::spawn(pump(Arc::clone(shared), Channel::Output, stdout)),
-        tokio::spawn(pump(Arc::clone(shared), Channel::Error, stderr)),
-    ];
+    let pumps = shared.log_pumps(stdout, stderr);
     Some((Spawned::new(child), pumps))
-}
-
-async fn pump<R: tokio::io::AsyncRead + Unpin>(
-    shared: Arc<Shared>,
-    channel: Channel,
-    source: Option<R>,
-) {
-    let Some(mut source) = source else {
-        return;
-    };
-    let mut buffer = vec![0; CHUNK];
-    while let Ok(read) = source.read(&mut buffer).await {
-        let Some(bytes) = buffer.get(..read).filter(|bytes| !bytes.is_empty()) else {
-            return;
-        };
-        shared.append(channel, bytes);
-    }
 }
 
 /// Serves requests while the child runs, then records how it ended.
 async fn run(
     shared: &Arc<Shared>,
-    (mut spawned, pumps): (Spawned, Pumps),
+    (mut spawned, pumps): (Spawned, LogPumps),
     requests: &mut mpsc::Receiver<Lifecycle>,
 ) {
     let mut terminating: Option<(tokio::time::Instant, Vec<oneshot::Sender<SupervisorStatus>>)> =
@@ -202,13 +175,7 @@ async fn run(
     spawned.kill_all();
     // Both pipes share one drain; a pump still reading after it (a process outside the group
     // holds the pipe) is stopped, so nothing is logged after the final status.
-    let drained = tokio::time::Instant::now() + DRAIN;
-    for mut pump in pumps {
-        if tokio::time::timeout_at(drained, &mut pump).await.is_err() {
-            pump.abort();
-            let _stopped = pump.await;
-        }
-    }
+    pumps.drain(tokio::time::Instant::now() + DRAIN).await;
     shared.sync_log().await;
     #[cfg(debug_assertions)]
     if std::env::var_os("MA2A_TEST_SUPERVISOR_FAULT").is_some_and(|point| point == "before_status")
@@ -277,6 +244,9 @@ fn signal_group(spawned: &mut Spawned, signal: ProcessSignal) -> Result<(), Serv
 #[cfg(all(test, unix))]
 #[path = "host_child_log_tests.rs"]
 mod log_tests;
+#[cfg(test)]
+#[path = "host_child_pump_tests.rs"]
+mod pump_tests;
 #[cfg(test)]
 #[path = "host_child_tests.rs"]
 mod tests;

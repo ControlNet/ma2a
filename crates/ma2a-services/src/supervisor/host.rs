@@ -10,10 +10,12 @@ use std::{
     time::Duration,
 };
 
-use ma2a_core::service::{LogWindow, ProcessSignal, ProcessStart, ServiceError};
+use ma2a_core::service::{Channel, LogWindow, ProcessSignal, ProcessStart, ServiceError};
 use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
     process::ChildStdin,
     sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +28,53 @@ use super::{
 
 /// How long connected daemons may keep reading after the child ended.
 const LINGER: Duration = Duration::from_secs(5);
+/// Bounded queue between child pipe readers and the blocking log writer.
+const LOG_QUEUE_CAPACITY: usize = 8;
+/// Read buffer size per child output pipe.
+pub(super) const LOG_PUMP_CHUNK: usize = 32_768;
+
+/// Pipe reader tasks paired with the dedicated blocking log writer task.
+pub(super) struct LogPumps {
+    readers: [JoinHandle<()>; 2],
+    writer: JoinHandle<()>,
+}
+
+impl LogPumps {
+    /// Waits until `deadline` for both pipes to hit EOF, aborts any remaining reader, and
+    /// drains the blocking writer queue before exit synchronization.
+    pub(super) async fn drain(self, deadline: tokio::time::Instant) {
+        for mut reader in self.readers {
+            if tokio::time::timeout_at(deadline, &mut reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+                let _stopped = reader.await;
+            }
+        }
+        // Drain every accepted chunk before `sync_log` and the final status are published.
+        let _flushed = self.writer.await;
+    }
+}
+
+async fn pump_stream<R: AsyncRead + Unpin>(
+    sink: mpsc::Sender<(Channel, Vec<u8>)>,
+    channel: Channel,
+    source: Option<R>,
+) {
+    let Some(mut source) = source else {
+        return;
+    };
+    let mut buffer = vec![0; LOG_PUMP_CHUNK];
+    while let Ok(read) = source.read(&mut buffer).await {
+        let Some(bytes) = buffer.get(..read).filter(|bytes| !bytes.is_empty()) else {
+            return;
+        };
+        if sink.send((channel, bytes.to_vec())).await.is_err() {
+            return;
+        }
+    }
+}
 
 /// A request for the lifecycle task, answered once it has been carried out.
 #[derive(Debug)]
@@ -102,6 +151,33 @@ impl Shared {
         })
         .await
         .map_err(|_| ServiceError::Internal)
+    }
+
+    /// Spawns async pipe readers feeding a dedicated blocking log writer over a bounded queue.
+    ///
+    /// Moving writes and segment rotations off Tokio workers prevents slow disks or `sync_all`
+    /// from stalling async timers and IPC handling while preserving chunk order and backpressure.
+    pub(super) fn log_pumps<R1, R2>(
+        self: &Arc<Self>,
+        stdout: Option<R1>,
+        stderr: Option<R2>,
+    ) -> LogPumps
+    where
+        R1: AsyncRead + Send + Unpin + 'static,
+        R2: AsyncRead + Send + Unpin + 'static,
+    {
+        let (sink, mut receiver) = mpsc::channel::<(Channel, Vec<u8>)>(LOG_QUEUE_CAPACITY);
+        let shared = Arc::clone(self);
+        let writer = tokio::task::spawn_blocking(move || {
+            while let Some((channel, bytes)) = receiver.blocking_recv() {
+                shared.append(channel, &bytes);
+            }
+        });
+        let readers = [
+            tokio::spawn(pump_stream(sink.clone(), Channel::Output, stdout)),
+            tokio::spawn(pump_stream(sink, Channel::Error, stderr)),
+        ];
+        LogPumps { readers, writer }
     }
 
     /// Appends one output chunk and publishes the new window.
