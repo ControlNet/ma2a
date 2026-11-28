@@ -308,7 +308,7 @@ fn cancellation_ends_queued_tasks_at_once_and_live_ones_after_their_instance_or_
 }
 
 #[test]
-fn cancellation_grace_recovers_within_one_window_after_wall_clock_rollback() -> TestResult {
+fn cancellation_expiry_preserves_stamp_and_avoids_overflow_at_extremes() -> TestResult {
     let (_state, mut repository) = open("agent-cancel-rollback")?;
     let _generation = ready_agent(&mut repository, 4)?;
     let rollback = created(
@@ -329,7 +329,7 @@ fn cancellation_grace_recovers_within_one_window_after_wall_clock_rollback() -> 
     repository.assign_agent_tasks(&agent()?, 20)?;
     let requested = AgentTaskReason::Requested;
 
-    // Roll back from 10_000_000 to 5_000_000: must not expire early, and must expire after 10 s.
+    // A wall-clock rollback check must not rewrite `cancel_requested_at_ms` or expire early later.
     repository.request_agent_cancel(rollback, (requested, 10_000_000))?;
     assert!(
         repository
@@ -337,23 +337,22 @@ fn cancellation_grace_recovers_within_one_window_after_wall_clock_rollback() -> 
             .into_value()
             .is_empty()
     );
+    let preserved = repository.agent_task(rollback)?.ok_or("missing")?;
+    assert_eq!(preserved.cancel, Some((requested, 10_000_000)));
     assert!(
         repository
-            .expire_agent_cancels((5_009_999, 10_000))?
+            .expire_agent_cancels((10_009_999, 10_000))?
             .into_value()
             .is_empty()
     );
     assert_eq!(
         repository
-            .expire_agent_cancels((5_010_000, 10_000))?
+            .expire_agent_cancels((10_010_000, 10_000))?
             .into_value(),
         [rollback]
     );
-    let record = repository.agent_task(rollback)?.ok_or("missing")?;
-    assert_eq!(record.summary.state, AgentTaskState::Cancelled);
-    assert_eq!(record.summary.reason, Some(requested));
 
-    // Roll back below grace_ms (to 1_000): must clamp to 1_000 without expiring immediately.
+    // `now_ms < grace_ms` must not underflow or expire early.
     repository.request_agent_cancel(near_zero, (requested, 10_000_000))?;
     assert!(
         repository
@@ -361,34 +360,32 @@ fn cancellation_grace_recovers_within_one_window_after_wall_clock_rollback() -> 
             .into_value()
             .is_empty()
     );
+    assert_eq!(
+        repository
+            .expire_cancelled_agent_tasks(&[near_zero, rollback], 1_000)?
+            .into_value(),
+        [near_zero]
+    );
+
+    // Near i64::MAX must not overflow SQLite signed addition and expires once past grace.
+    let max_storable = u64::try_from(i64::MAX)?;
+    let near_max = max_storable - 10_000;
+    repository.request_agent_cancel(near_max_task, (requested, near_max))?;
     assert!(
         repository
-            .expire_agent_cancels((10_999, 10_000))?
+            .expire_agent_cancels((max_storable - 1, 10_000))?
             .into_value()
             .is_empty()
     );
     assert_eq!(
         repository
-            .expire_agent_cancels((11_000, 10_000))?
+            .expire_agent_cancels((max_storable, 10_000))?
             .into_value(),
-        [near_zero]
+        [near_max_task]
     );
-
-    // Near i64::MAX must not overflow SQLite signed addition.
-    let near_max = u64::try_from(i64::MAX)? - 5_000;
-    repository.request_agent_cancel(near_max_task, (requested, near_max))?;
-    assert!(
-        repository
-            .expire_agent_cancels((near_max, 10_000))?
-            .into_value()
-            .is_empty()
-    );
-    assert!(
-        repository
-            .expire_agent_cancels((near_max - 1, 10_000))?
-            .into_value()
-            .is_empty()
-    );
+    let record = repository.agent_task(near_max_task)?.ok_or("missing")?;
+    assert_eq!(record.summary.state, AgentTaskState::Cancelled);
+    assert_eq!(record.summary.reason, Some(requested));
     Ok(())
 }
 

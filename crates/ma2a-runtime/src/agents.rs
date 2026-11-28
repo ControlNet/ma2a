@@ -76,6 +76,8 @@ struct Coordination {
     calls: HashSet<(AgentTaskId, String)>,
     /// Listeners that live as long as their task.
     listeners: HashMap<AgentTaskId, Vec<CancellationToken>>,
+    /// Monotonic cancellation grace deadlines for live tasks, immune to wall-clock steps.
+    cancel_deadlines: HashMap<AgentTaskId, tokio::time::Instant>,
     /// Per-Agent lock serializing lifecycle changes through process termination.
     lifecycle: HashMap<AgentId, Weak<tokio::sync::Mutex<()>>>,
     /// Last usable wall-clock reading paired with its monotonic instant, so a failing clock
@@ -173,6 +175,10 @@ impl AgentManager {
     }
 
     fn now_ms(&self) -> u64 {
+        self.now_with_wall().0
+    }
+
+    fn now_with_wall(&self) -> (u64, Option<u64>) {
         let wall = self
             .0
             .clock
@@ -183,13 +189,16 @@ impl AgentManager {
         let mut coordination = self.coordination();
         if let Some(wall) = wall {
             coordination.clock_anchor = Some((wall, monotonic));
-            return wall;
+            return (wall, Some(wall));
         }
         let (base, since) = *coordination.clock_anchor.get_or_insert((0, monotonic));
         drop(coordination);
         let elapsed = u64::try_from(monotonic.saturating_duration_since(since).as_millis())
             .unwrap_or(u64::MAX);
-        base.saturating_add(elapsed).min(i64::MAX.cast_unsigned())
+        (
+            base.saturating_add(elapsed).min(i64::MAX.cast_unsigned()),
+            None,
+        )
     }
 
     /// Wakes every link, watcher, and waiter to re-read durable state.

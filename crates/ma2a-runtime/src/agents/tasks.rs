@@ -178,19 +178,11 @@ impl AgentManager {
         (task, reason): (AgentTaskId, AgentTaskReason),
     ) -> Result<(AgentTaskRecord, u64), ServiceError> {
         self.visible_task(viewer, task).await?;
-        let at_ms = self.now_ms();
-        let (changed, revision) = self
-            .commit_at(move |repository| repository.request_agent_cancel(task, (reason, at_ms)))
-            .await?;
+        let (changed, revision) = self.commit_cancel(task, reason).await?;
         match changed {
             AgentTaskChange::Changed(record)
             | AgentTaskChange::Ended(record)
-            | AgentTaskChange::Failed(record) => {
-                if record.summary.state.is_terminal() {
-                    self.task_ended(task);
-                }
-                Ok((*record, revision))
-            }
+            | AgentTaskChange::Failed(record) => Ok((*record, revision)),
             AgentTaskChange::Refused => Ok((self.visible_task(viewer, task).await?, revision)),
             AgentTaskChange::Missing => Err(ServiceError::UnknownTask),
         }

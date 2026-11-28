@@ -153,45 +153,57 @@ impl Repository {
         (now_ms, grace_ms): (u64, u64),
     ) -> Result<Committed<Vec<AgentTaskId>>, StoreError> {
         let transaction = self.immediate()?;
-        // Clamp future cancellation stamps down to `now_ms` so a wall-clock rollback cannot
-        // stretch the grace period beyond `grace_ms`.
-        transaction.execute(
-            "UPDATE agent_tasks SET cancel_requested_at_ms = ?1
-             WHERE state IN (1, 2) AND cancel_requested_at_ms IS NOT NULL
-             AND cancel_requested_at_ms > ?1",
-            params![now_ms],
-        )?;
-        let due: Vec<(Vec<u8>, u8)> = if let Some(cutoff) = now_ms.checked_sub(grace_ms) {
-            let mut statement = transaction.prepare(
-                "SELECT task_id, cancel_reason FROM agent_tasks WHERE state IN (1, 2)
-                 AND cancel_requested_at_ms IS NOT NULL AND cancel_requested_at_ms <= ?1",
-            )?;
-            let rows =
-                statement.query_map(params![cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<Result<_, _>>()?
-        } else {
-            Vec::new()
-        };
-        let mut ended = Vec::with_capacity(due.len());
-        for (id, reason) in due {
-            let task = AgentTaskId::try_from(id.as_slice())?;
-            let reason = AgentTaskReason::from_code(reason.into())?;
-            // The instance already has the cancellation; only the calls it still waits for
-            // need answers.
-            if let Some(record) = load_task(&transaction, task)? {
-                crate::agent_tools::answer_open_calls(&transaction, (&record, now_ms))?;
+        let due: Vec<(AgentTaskRecord, AgentTaskReason)> =
+            if let Some(cutoff) = now_ms.checked_sub(grace_ms) {
+                let cutoff = cutoff.min(i64::MAX.cast_unsigned());
+                let rows: Vec<(Vec<u8>, u8)> = {
+                    let mut statement = transaction.prepare(
+                        "SELECT task_id, cancel_reason FROM agent_tasks WHERE state IN (1, 2)
+                         AND cancel_requested_at_ms IS NOT NULL AND cancel_requested_at_ms <= ?1",
+                    )?;
+                    let mapped = statement
+                        .query_map(params![cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    mapped.collect::<Result<_, _>>()?
+                };
+                let mut due = Vec::with_capacity(rows.len());
+                for (id, reason) in rows {
+                    let task = AgentTaskId::try_from(id.as_slice())?;
+                    let reason = AgentTaskReason::from_code(reason.into())?;
+                    if let Some(record) = load_task(&transaction, task)? {
+                        due.push((record, reason));
+                    }
+                }
+                due
+            } else {
+                Vec::new()
+            };
+        finish_expired_cancels(transaction, due, now_ms)
+    }
+
+    /// Ends the named live tasks whose cancellation grace has elapsed, answering open tool calls.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] when the change cannot be committed.
+    pub fn expire_cancelled_agent_tasks(
+        &mut self,
+        tasks: &[AgentTaskId],
+        now_ms: u64,
+    ) -> Result<Committed<Vec<AgentTaskId>>, StoreError> {
+        let transaction = self.immediate()?;
+        let mut due = Vec::with_capacity(tasks.len());
+        for &task in tasks {
+            let Some(record) = load_task(&transaction, task)? else {
+                continue;
+            };
+            if matches!(
+                record.summary.state,
+                AgentTaskState::Running | AgentTaskState::Waiting
+            ) && let Some((reason, _)) = record.cancel
+            {
+                due.push((record, reason));
             }
-            let cancelled = (AgentTaskState::Cancelled, Some(reason));
-            set_state(&transaction, (task, now_ms), cancelled)?;
-            ended.push(task);
         }
-        let revision = if ended.is_empty() {
-            current_revision(&transaction)?
-        } else {
-            increment_revision(&transaction)?
-        };
-        transaction.commit()?;
-        Ok(Committed::new(revision, ended))
+        finish_expired_cancels(transaction, due, now_ms)
     }
 
     /// Records one artifact a live task published; names are unique within a task.
@@ -226,6 +238,30 @@ impl Repository {
 
 /// One tool call's identifier and the answer to record for it.
 pub type ToolAnswer<'a> = (&'a str, &'a [u8]);
+
+fn finish_expired_cancels(
+    transaction: Transaction<'_>,
+    due: Vec<(AgentTaskRecord, AgentTaskReason)>,
+    now_ms: u64,
+) -> Result<Committed<Vec<AgentTaskId>>, StoreError> {
+    let mut ended = Vec::with_capacity(due.len());
+    for (record, reason) in due {
+        let task = record.summary.id;
+        // The instance already has the cancellation; only the calls it still waits for
+        // need answers.
+        crate::agent_tools::answer_open_calls(&transaction, (&record, now_ms))?;
+        let cancelled = (AgentTaskState::Cancelled, Some(reason));
+        set_state(&transaction, (task, now_ms), cancelled)?;
+        ended.push(task);
+    }
+    let revision = if ended.is_empty() {
+        current_revision(&transaction)?
+    } else {
+        increment_revision(&transaction)?
+    };
+    transaction.commit()?;
+    Ok(Committed::new(revision, ended))
+}
 
 fn add_artifact(
     transaction: Transaction<'_>,

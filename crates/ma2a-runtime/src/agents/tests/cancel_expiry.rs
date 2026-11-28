@@ -225,10 +225,12 @@ async fn cancel_expiry_stays_bounded_after_wall_clock_rollback() -> TestResult {
     env.manager.expire_cancels().await;
     assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
 
+    tokio::time::advance(Duration::from_millis(9_999)).await;
     env.clock.set(Ok(rolled_back + 9_999));
     env.manager.expire_cancels().await;
     assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
 
+    tokio::time::advance(Duration::from_millis(1)).await;
     env.clock.set(Ok(rolled_back + 10_000));
     env.manager.expire_cancels().await;
     let state = env.task_state()?;
@@ -292,6 +294,138 @@ async fn cancel_requested_while_clock_errors_keeps_full_grace_then_expires() -> 
 
     assert_eq!(
         state,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_expiry_ignores_wall_clock_rollback_and_correction_inside_grace() -> TestResult {
+    let base = 1_700_000_000_000;
+    let env = CancelEnv::new("ma2a-ce-corr", base).await?;
+    env.manager
+        .request_cancel((None, None), (env.task, AgentTaskReason::Requested))
+        .await?;
+
+    // Step back 1 h at t = 1 s, then correct back to T + 2 s at t = 2 s.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env.clock.set(Ok(base - 3_600_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env.clock.set(Ok(base + 2_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    // Must remain live at 9 s monotonic elapsed and expire at 10 s.
+    tokio::time::advance(Duration::from_secs(7)).await;
+    env.clock.set(Ok(base + 9_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env.clock.set(Ok(base + 10_000));
+    env.manager.expire_cancels().await;
+    let state = env.task_state()?;
+    env.finish().await?;
+
+    assert_eq!(
+        state,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_expiry_does_not_restart_grace_on_late_wall_clock_rollback() -> TestResult {
+    let base = 1_700_000_000_000;
+    let env = CancelEnv::new("ma2a-ce-late", base).await?;
+    env.manager
+        .request_cancel((None, None), (env.task, AgentTaskReason::Requested))
+        .await?;
+
+    // Advance close to the deadline, then roll the wall clock back 1 h.
+    tokio::time::advance(Duration::from_secs(9)).await;
+    env.clock.set(Ok(base + 9_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    env.clock.set(Ok(base - 3_600_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    // One more monotonic second finishes the 10 s grace despite the rolled-back wall clock.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env.clock.set(Ok(base - 3_599_000));
+    env.manager.expire_cancels().await;
+    let state = env.task_state()?;
+    env.finish().await?;
+
+    assert_eq!(
+        state,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_expiry_restart_recovery_respects_persisted_stamp_and_monotonic_deadline()
+-> TestResult {
+    // Remaining grace from persisted wall stamp: 4 s elapsed -> 6 s remaining, immune to later rollback.
+    let base = 1_700_000_000_000;
+    let env = CancelEnv::new("ma2a-ce-rec1", base).await?;
+    Repository::open(&env.config)?
+        .request_agent_cancel(env.task, (AgentTaskReason::Requested, u64::try_from(base)?))?;
+    env.clock.set(Ok(base + 4_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    // Roll back and correct inside the remaining 6 s window.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env.clock.set(Ok(base - 3_600_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_millis(4_999)).await;
+    env.clock.set(Ok(base + 12_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    env.manager.expire_cancels().await;
+    let state1 = env.task_state()?;
+    env.finish().await?;
+    assert_eq!(
+        state1,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+
+    // Persisted stamp in the future relative to wall clock at recovery gets full 10 s, not early expiry on correction.
+    let env2 = CancelEnv::new("ma2a-ce-rec2", base).await?;
+    Repository::open(&env2.config)?.request_agent_cancel(
+        env2.task,
+        (AgentTaskReason::Requested, u64::try_from(base)?),
+    )?;
+    env2.clock.set(Ok(base - 3_600_000));
+    env2.manager.expire_cancels().await;
+    assert_eq!(env2.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    env2.clock.set(Ok(base + 2_000));
+    env2.manager.expire_cancels().await;
+    assert_eq!(env2.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_secs(7)).await;
+    env2.manager.expire_cancels().await;
+    assert_eq!(env2.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    env2.manager.expire_cancels().await;
+    let state2 = env2.task_state()?;
+    env2.finish().await?;
+    assert_eq!(
+        state2,
         (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
     );
     Ok(())
