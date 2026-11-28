@@ -1,6 +1,7 @@
 //! Bidirectional relay with half-close, idle, lifetime, cancellation, and shutdown.
 
 use std::{
+    io,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -174,7 +175,11 @@ async fn upstream<R: AsyncRead + Unpin, TW: AsyncWrite + Unpin>(
             _ => return Err(Stop::Caller(ServiceError::InvalidInput)),
         }
     }
-    target.shutdown().await.map_err(|_| Stop::Target)?;
+    match target.shutdown().await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+        Err(_) => return Err(Stop::Target),
+    }
     // The caller still holds its stream open: a later cancel, close, or reset must end the relay
     // at once rather than when a silent destination finally reaches the idle limit.
     let frame = tokio::select! {
@@ -278,3 +283,7 @@ async fn downstream<TR: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 #[path = "relay_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_shutdown_tests.rs"]
+mod shutdown_tests;

@@ -179,9 +179,14 @@ pub(super) async fn shutdown_bounded<LW: AsyncWrite + Unpin>(
     local_write: &mut LW,
     idle: Duration,
 ) -> io::Result<()> {
-    tokio::time::timeout(idle, local_write.shutdown())
+    match tokio::time::timeout(idle, local_write.shutdown())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local shutdown timed out"))?
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reads local input; `None` is EOF.

@@ -102,3 +102,7 @@ where
     .await;
     (answer, unwritten, discarding)
 }
+
+#[cfg(test)]
+#[path = "downstream_tests.rs"]
+mod tests;
