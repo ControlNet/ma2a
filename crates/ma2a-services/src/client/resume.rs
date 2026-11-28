@@ -93,6 +93,21 @@ impl Partial {
         (source, resume): (String, bool),
         check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::open_blocking_with(
+            destination,
+            (source, resume),
+            (check, std::fs::File::sync_all),
+        )
+    }
+
+    fn open_blocking_with(
+        destination: &Path,
+        (source, resume): (String, bool),
+        (check, sync_part): (
+            &dyn Fn() -> io::Result<()>,
+            impl FnOnce(&std::fs::File) -> io::Result<()>,
+        ),
+    ) -> io::Result<Self> {
         let name = place::file_name(destination)?.to_os_string();
         let parent = destination
             .parent()
@@ -116,9 +131,10 @@ impl Partial {
         let (file, offset, identity, hasher) = if let Some(continued) = continued {
             continued
         } else {
-            // Empty the partial file before forgetting its sidecar, so an interruption between
-            // the two leaves helper files a later download still recognizes as its own.
+            // Empty and sync the partial file before forgetting its sidecar, so a crash
+            // cannot persist the sidecar removal while the partial file is still non-empty.
             let file = helpers.directory.open_file(&part, Open::Truncate)?;
+            sync_part(&file)?;
             remove_if_present(&helpers.directory, &sidecar)?;
             (file, 0, None, blake3::Hasher::new())
         };
@@ -216,15 +232,33 @@ impl Partial {
     /// # Errors
     /// Returns a local file error.
     pub async fn restart(&mut self) -> io::Result<()> {
-        // The very file held since the download began is emptied, before its sidecar is
-        // forgotten, as in `open`.
+        self.restart_with(RealSync).await
+    }
+
+    async fn restart_with(&mut self, sync_part: impl SyncPart) -> io::Result<()> {
+        // The very file held since the download began is emptied and synced, before its
+        // sidecar is forgotten, as in `open`.
+        self.file.flush().await?;
         self.file.set_len(0).await?;
         self.file.seek(io::SeekFrom::Start(0)).await?;
+        sync_part.sync_part(&self.file).await?;
         remove_if_present(&self.helpers.directory, &self.sidecar)?;
         self.offset = 0;
         self.identity = None;
         self.hasher = blake3::Hasher::new();
         Ok(())
+    }
+}
+
+trait SyncPart {
+    async fn sync_part(self, file: &tokio::fs::File) -> io::Result<()>;
+}
+
+struct RealSync;
+
+impl SyncPart for RealSync {
+    async fn sync_part(self, file: &tokio::fs::File) -> io::Result<()> {
+        file.sync_all().await
     }
 }
 
@@ -289,3 +323,7 @@ fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()>
 #[cfg(all(test, unix))]
 #[path = "resume/sync_tests.rs"]
 mod sync_tests;
+
+#[cfg(test)]
+#[path = "resume/truncate_tests.rs"]
+mod truncate_tests;
