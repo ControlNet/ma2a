@@ -241,6 +241,9 @@ fn signal_group(spawned: &mut Spawned, signal: ProcessSignal) -> Result<(), Serv
     }
 }
 
+#[cfg(test)]
+#[path = "host_child_drain_tests.rs"]
+mod drain_tests;
 #[cfg(all(test, unix))]
 #[path = "host_child_log_tests.rs"]
 mod log_tests;

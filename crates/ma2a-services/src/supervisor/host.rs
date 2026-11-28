@@ -66,13 +66,16 @@ async fn pump_stream<R: AsyncRead + Unpin>(
         return;
     };
     let mut buffer = vec![0; LOG_PUMP_CHUNK];
-    while let Ok(read) = source.read(&mut buffer).await {
+    // Reserve queue capacity before reading so aborting at the drain deadline cannot drop a
+    // chunk already consumed from the pipe.
+    while let Ok(permit) = sink.reserve().await {
+        let Ok(read) = source.read(&mut buffer).await else {
+            return;
+        };
         let Some(bytes) = buffer.get(..read).filter(|bytes| !bytes.is_empty()) else {
             return;
         };
-        if sink.send((channel, bytes.to_vec())).await.is_err() {
-            return;
-        }
+        permit.send((channel, bytes.to_vec()));
     }
 }
 
