@@ -1,10 +1,14 @@
 //! How a download ends: its verified partial file is published, or everything is discarded.
 
-use std::{ffi::OsStr, io};
+use std::io;
 
 use tokio::io::AsyncWriteExt as _;
 
-use super::{Partial, anchor::Anchor, remove_if_present, take_held};
+use super::{
+    NoClobber, Partial,
+    cleanup::{PartCleanup, cleanup_after_publish, discard_helper_files},
+    remove_if_present, take_held,
+};
 
 impl Partial {
     /// Publishes the verified partial file as the destination and forgets the sidecar.
@@ -106,71 +110,6 @@ impl Partial {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PartCleanup {
-    Remove,
-    AlreadyRemoved,
-    KeepReplaced,
-    KeepAll,
-}
-
-/// Removes helper files, keeping the sidecar intact until any non-empty partial file is
-/// durably gone from the helper directory so a crash or error never orphans it.
-fn discard_helper_files(
-    directory: &Anchor,
-    (part, sidecar, staged): (&OsStr, &OsStr, &OsStr),
-    #[cfg_attr(
-        not(unix),
-        expect(
-            unused_variables,
-            reason = "directory sync between unlinks is unix-only"
-        )
-    )]
-    sync_before_sidecar: bool,
-) -> io::Result<()> {
-    remove_if_present(directory, part)?;
-    #[cfg(unix)]
-    if sync_before_sidecar {
-        directory.sync()?;
-    }
-    remove_if_present(directory, sidecar)?;
-    remove_if_present(directory, staged)
-}
-
-fn cleanup_after_publish(
-    (helpers, lease): (super::Helpers, super::Lease),
-    (part, sidecar, staged): (&OsStr, &OsStr, &OsStr),
-    (discard_on_error, part_cleanup): (bool, PartCleanup),
-) {
-    if discard_on_error {
-        match part_cleanup {
-            PartCleanup::Remove => {
-                let _cleaned =
-                    discard_helper_files(&helpers.directory, (part, sidecar, staged), true);
-            }
-            PartCleanup::AlreadyRemoved => {
-                #[cfg(unix)]
-                let synced = helpers.directory.sync().is_ok();
-                #[cfg(not(unix))]
-                let synced = true;
-                if synced {
-                    let _removed = remove_if_present(&helpers.directory, sidecar);
-                }
-                let _removed = remove_if_present(&helpers.directory, staged);
-            }
-            PartCleanup::KeepReplaced => {
-                let _removed = remove_if_present(&helpers.directory, sidecar);
-                let _removed = remove_if_present(&helpers.directory, staged);
-            }
-            PartCleanup::KeepAll => {}
-        }
-    }
-    lease.release(&helpers.locks);
-    if discard_on_error {
-        helpers.tidy();
-    }
-}
-
 fn publish_blocking(
     (file, helpers, lease): (std::fs::File, super::Helpers, super::Lease),
     (name, part, sidecar, staged): (
@@ -226,24 +165,36 @@ fn publish_blocking(
     // by its identity from here on.
     drop(file);
     let to = (&helpers.parent.0, name.as_os_str());
-    let published = if replace {
-        helpers.directory.rename(&part, to)
+    let moved = if replace {
+        helpers
+            .directory
+            .rename(&part, to)
+            .map(|()| NoClobber::Moved)
     } else {
         helpers.directory.rename_no_clobber(&part, to)
     };
-    if let Err(error) = published {
-        cleanup(helpers, lease, PartCleanup::Remove);
-        return Err(error);
-    }
+    let unlink_error = match moved {
+        Ok(NoClobber::Moved) => None,
+        Ok(NoClobber::LinkedSourceRemains(error)) => Some(error),
+        Err(error) => {
+            cleanup(helpers, lease, PartCleanup::Remove);
+            return Err(error);
+        }
+    };
+    let still_ours_cleanup = if unlink_error.is_some() {
+        PartCleanup::Remove
+    } else {
+        PartCleanup::AlreadyRemoved
+    };
     match helpers.parent.0.names(&name, hashed) {
         Ok(true) => {}
         Ok(false) => {
             // Whatever is there now may not be ours to remove; report it instead.
-            cleanup(helpers, lease, PartCleanup::AlreadyRemoved);
+            cleanup(helpers, lease, still_ours_cleanup);
             return Err(replaced());
         }
         Err(error) => {
-            cleanup(helpers, lease, PartCleanup::AlreadyRemoved);
+            cleanup(helpers, lease, still_ours_cleanup);
             return Err(error);
         }
     }
@@ -253,14 +204,28 @@ fn publish_blocking(
         lease.release(&helpers.locks);
         return Err(uncertain_durability(&error));
     }
+    if let Some(error) = unlink_error {
+        // Destination was published via linkat, but the helper link still points at it.
+        // Keep the sidecar intact alongside the non-empty partial file.
+        lease.release(&helpers.locks);
+        return Err(partial_publish_cleanup_failed(&error));
+    }
+    finish_helper_cleanup(helpers, lease, (&sidecar, &staged))
+}
+
+fn finish_helper_cleanup(
+    helpers: super::Helpers,
+    lease: super::Lease,
+    (sidecar, staged): (&std::ffi::OsStr, &std::ffi::OsStr),
+) -> io::Result<()> {
     #[cfg(unix)]
     if let Err(error) = helpers.directory.sync() {
         // Leave the sidecar intact until the partial file's departure is durable.
         lease.release(&helpers.locks);
         return Err(uncertain_durability(&error));
     }
-    if let Err(error) = remove_if_present(&helpers.directory, &sidecar)
-        .and_then(|()| remove_if_present(&helpers.directory, &staged))
+    if let Err(error) = remove_if_present(&helpers.directory, sidecar)
+        .and_then(|()| remove_if_present(&helpers.directory, staged))
     {
         lease.release(&helpers.locks);
         return Err(error);
@@ -289,5 +254,11 @@ fn replaced() -> io::Error {
 fn uncertain_durability(error: &io::Error) -> io::Error {
     io::Error::other(format!(
         "the download was published, but syncing its directory failed so its durability is uncertain: {error}"
+    ))
+}
+
+fn partial_publish_cleanup_failed(error: &io::Error) -> io::Error {
+    io::Error::other(format!(
+        "the download was published, but removing its partial file failed: {error}"
     ))
 }

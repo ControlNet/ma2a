@@ -17,6 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
+use super::NoClobber;
 use crate::windows_files::{self, FileId, pin};
 
 /// How a helper file is opened.
@@ -155,6 +156,11 @@ impl Anchor {
         Ok(identity_at(&self.path, name)? == Some(held))
     }
 
+    /// Whether the child `name` shares its identity with `other`.
+    pub(super) fn is_linked(&self, name: &OsStr, other: (&Self, &OsStr)) -> io::Result<bool> {
+        identity_at(&self.path, name)?.map_or(Ok(false), |id| other.0.names(other.1, id))
+    }
+
     /// Whether `path` still names this directory.
     pub(super) fn is_at(&self, path: &Path) -> io::Result<bool> {
         let opened = OpenOptions::new()
@@ -195,8 +201,9 @@ impl Anchor {
         &self,
         from: &OsStr,
         (to, name): (&Self, &OsStr),
-    ) -> io::Result<()> {
-        crate::files::rename_windows::no_clobber_io(&self.path.join(from), &to.path.join(name))
+    ) -> io::Result<NoClobber> {
+        crate::files::rename_windows::no_clobber_io(&self.path.join(from), &to.path.join(name))?;
+        Ok(NoClobber::Moved)
     }
 }
 

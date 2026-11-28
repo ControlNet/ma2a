@@ -11,7 +11,6 @@
 use std::{
     ffi::{OsStr, OsString},
     io,
-    path::Path,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -25,18 +24,28 @@ mod anchor;
 #[path = "resume/anchor_windows.rs"]
 mod anchor;
 mod claim;
+mod cleanup;
 mod end;
 mod helpers;
 mod lease;
+mod open;
 mod place;
 mod sidecar;
 
-use anchor::Open;
 use helpers::Helpers;
 use lease::Lease;
-use place::suffixed;
 pub use place::{PRIVATE_DIRECTORY, is_private_directory, partial_path};
 use sidecar::SIDECAR_MAGIC;
+
+/// How a no-clobber publication move ended.
+pub(super) enum NoClobber {
+    Moved,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "Windows atomic move never leaves a hard link")
+    )]
+    LinkedSourceRemains(io::Error),
+}
 
 /// The held directory anchors and destination lease of one download.
 #[derive(Debug)]
@@ -63,102 +72,6 @@ pub struct Partial {
 }
 
 impl Partial {
-    /// Opens the partial download of `source` into `destination`.
-    ///
-    /// With `resume`, a partial file whose sidecar names the same source continues from its
-    /// length; anything else starts over from an empty partial file.
-    ///
-    /// # Errors
-    /// Returns [`io::ErrorKind::WouldBlock`] while another download holds `destination`, or
-    /// another local file error.
-    pub async fn open(destination: &Path, source: &str, resume: bool) -> io::Result<Self> {
-        Self::open_checked(destination, (source, resume), || Ok(())).await
-    }
-
-    /// Opens like [`Partial::open`], running `check` once the destination's directory is held
-    /// and before any helper file is made, changed, or removed; an error from `check` ends the
-    /// open with nothing touched.
-    ///
-    /// # Errors
-    /// Returns the error from `check`, or one [`Partial::open`] returns.
-    pub async fn open_checked(
-        destination: &Path,
-        (source, resume): (&str, bool),
-        check: impl Fn() -> io::Result<()> + Send + 'static,
-    ) -> io::Result<Self> {
-        let destination = destination.to_path_buf();
-        let source = source.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Self::open_blocking(&destination, (source, resume), &check)
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    fn open_blocking(
-        destination: &Path,
-        (source, resume): (String, bool),
-        check: &dyn Fn() -> io::Result<()>,
-    ) -> io::Result<Self> {
-        Self::open_blocking_with(
-            destination,
-            (source, resume),
-            (check, std::fs::File::sync_all),
-        )
-    }
-
-    fn open_blocking_with(
-        destination: &Path,
-        (source, resume): (String, bool),
-        (check, sync_part): (
-            &dyn Fn() -> io::Result<()>,
-            impl FnOnce(&std::fs::File) -> io::Result<()>,
-        ),
-    ) -> io::Result<Self> {
-        let name = place::file_name(destination)?.to_os_string();
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let (helpers, lease) = Helpers::open(parent, &name, check)?;
-        let part = place::partial_name(&name);
-        let sidecar = suffixed(&part, ".meta");
-        let staged = suffixed(&sidecar, ".tmp");
-        if let Err(error) = claim::ensure_ours(&helpers.directory, (&part, &sidecar, &staged)) {
-            // The lock file was checked to be this download's own, so it goes too.
-            lease.release(&helpers.locks);
-            helpers.tidy();
-            return Err(error);
-        }
-        let continued = if resume {
-            sidecar::continued(&helpers.directory, (&part, &sidecar), &source)?
-        } else {
-            None
-        };
-        let (file, offset, identity, hasher) = if let Some(continued) = continued {
-            continued
-        } else {
-            // Empty and sync the partial file before forgetting its sidecar, so a crash
-            // cannot persist the sidecar removal while the partial file is still non-empty.
-            let file = helpers.directory.open_file(&part, Open::Truncate)?;
-            sync_part(&file)?;
-            remove_if_present(&helpers.directory, &sidecar)?;
-            (file, 0, None, blake3::Hasher::new())
-        };
-        Ok(Self {
-            name,
-            held: Arc::new(Mutex::new(Some(Held { helpers, lease }))),
-            part,
-            sidecar,
-            staged,
-            source,
-            file: tokio::fs::File::from_std(file),
-            offset,
-            identity,
-            hasher,
-        })
-    }
-
     /// Returns the content offset to request.
     pub const fn offset(&self) -> u64 {
         self.offset
@@ -309,6 +222,10 @@ fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()>
 #[cfg(all(test, unix))]
 #[path = "resume/discard_tests.rs"]
 mod discard_tests;
+
+#[cfg(all(test, unix))]
+#[path = "resume/hard_link_tests.rs"]
+mod hard_link_tests;
 
 #[cfg(all(test, unix))]
 #[path = "resume/publish_tests.rs"]

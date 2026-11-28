@@ -6,6 +6,8 @@ use std::{ffi::OsStr, fs::File, io, os::fd::OwnedFd, path::Path};
 
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, Stat};
 
+use super::NoClobber;
+
 /// How a helper file is opened.
 #[derive(Clone, Copy)]
 pub(super) enum Open {
@@ -29,6 +31,8 @@ pub(super) struct Anchor {
     sync_hook: Option<SyncHook>,
     #[cfg(test)]
     remove_hook: Option<RemoveHook>,
+    #[cfg(test)]
+    force_hard_link_fallback: bool,
 }
 
 #[cfg(test)]
@@ -64,6 +68,8 @@ impl Anchor {
             sync_hook: None,
             #[cfg(test)]
             remove_hook: None,
+            #[cfg(test)]
+            force_hard_link_fallback: false,
         })
     }
 
@@ -76,6 +82,8 @@ impl Anchor {
             sync_hook: None,
             #[cfg(test)]
             remove_hook: None,
+            #[cfg(test)]
+            force_hard_link_fallback: false,
         })
     }
 
@@ -93,6 +101,14 @@ impl Anchor {
 
     /// Opens the child file `name` without following a link; a new file is owner-only.
     pub(super) fn open_file(&self, name: &OsStr, open: Open) -> io::Result<File> {
+        if matches!(open, Open::Truncate)
+            && let Ok(stat) = at::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            && stat.st_nlink > 1
+        {
+            return Err(io::Error::other(
+                "refusing to truncate a helper file that shares links with another file",
+            ));
+        }
         let base = OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let flags = match open {
             Open::Read => OFlags::RDONLY | OFlags::NONBLOCK,
@@ -106,6 +122,11 @@ impl Anchor {
         let file = File::from(fd);
         if !file.metadata()?.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        if matches!(open, Open::Existing) && at::fstat(&file)?.st_nlink > 1 {
+            return Err(io::Error::other(
+                "refusing to open a helper file that shares links with another file for writing",
+            ));
         }
         let status = at::fcntl_getfl(&file)?;
         at::fcntl_setfl(&file, status.difference(OFlags::NONBLOCK))?;
@@ -158,6 +179,15 @@ impl Anchor {
         }
     }
 
+    /// Whether the child `name` has extra hard links or shares its inode with `other`.
+    pub(super) fn is_linked(&self, name: &OsStr, other: (&Self, &OsStr)) -> io::Result<bool> {
+        match at::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(stat.st_nlink > 1 || other.0.names(other.1, identity(&stat))?),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+
     pub(super) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         #[cfg(test)]
         if let Some(hook) = &self.remove_hook {
@@ -182,16 +212,32 @@ impl Anchor {
         &self,
         from: &OsStr,
         (to, name): (&Self, &OsStr),
-    ) -> io::Result<()> {
+    ) -> io::Result<NoClobber> {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        match at::renameat_with(&self.fd, from, &to.fd, name, at::RenameFlags::NOREPLACE) {
-            Err(
-                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP,
-            ) => {}
-            renamed => return Ok(renamed?),
+        {
+            #[cfg(test)]
+            let skip_noreplace = self.force_hard_link_fallback;
+            #[cfg(not(test))]
+            let skip_noreplace = false;
+            if !skip_noreplace {
+                match at::renameat_with(&self.fd, from, &to.fd, name, at::RenameFlags::NOREPLACE) {
+                    Err(
+                        rustix::io::Errno::INVAL
+                        | rustix::io::Errno::NOSYS
+                        | rustix::io::Errno::OPNOTSUPP,
+                    ) => {}
+                    renamed => {
+                        renamed?;
+                        return Ok(NoClobber::Moved);
+                    }
+                }
+            }
         }
         at::linkat(&self.fd, from, &to.fd, name, AtFlags::empty())?;
-        self.remove_file(from)
+        match self.remove_file(from) {
+            Ok(()) => Ok(NoClobber::Moved),
+            Err(error) => Ok(NoClobber::LinkedSourceRemains(error)),
+        }
     }
 
     /// Flushes changes to this directory's entries to disk.
@@ -222,6 +268,11 @@ impl Anchor {
         hook: impl Fn(&OsStr) -> io::Result<()> + Send + Sync + 'static,
     ) {
         self.remove_hook = Some(RemoveHook(std::sync::Arc::new(hook)));
+    }
+
+    #[cfg(test)]
+    pub(super) const fn set_force_hard_link_fallback(&mut self) {
+        self.force_hard_link_fallback = true;
     }
 }
 
