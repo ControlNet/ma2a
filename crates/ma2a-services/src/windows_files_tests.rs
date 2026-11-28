@@ -98,3 +98,50 @@ fn a_pinned_directory_and_its_parent_cannot_be_renamed() -> Result<(), Box<dyn s
     assert!(parent_moved.is_err(), "{parent_moved:?}");
     Ok(())
 }
+
+#[test]
+fn create_protected_dir_and_file_accept_paths_crossing_legacy_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let user = current_user_matcher()?;
+    let base = std::env::temp_dir().join(format!("ma2a-long-obj-{}", std::process::id()));
+    if let Ok(canon) = std::fs::canonicalize(&base) {
+        let _stale = std::fs::remove_dir_all(&canon);
+    }
+    let _stale = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base)?;
+    let canon_base = std::fs::canonicalize(&base)?;
+    let base_len = base.as_os_str().encode_wide().count();
+    let pad_len = 230_usize.saturating_sub(base_len).max(32);
+    let parent = base.join("p".repeat(pad_len));
+    std::fs::create_dir(&parent)?;
+
+    let long_dir = parent.join("d".repeat(30));
+    assert!(long_dir.as_os_str().encode_wide().count() > 260);
+    create_protected_dir(&long_dir)?;
+    let dir_handle = open_directory(&long_dir)?;
+    let dir_sddl = owner_and_dacl(&dir_handle)?;
+    assert!(crate::sddl::is_private(&dir_sddl, &user), "{dir_sddl}");
+
+    let long_file = long_dir.join("secret-file.bin");
+    let file_handle = super::create_protected_file(&long_file)?;
+    drop(file_handle);
+    let reopened = std::fs::OpenOptions::new().read(true).open(
+        canon_base
+            .join("p".repeat(pad_len))
+            .join("d".repeat(30))
+            .join("secret-file.bin"),
+    )?;
+    let file_sddl = owner_and_dacl(&reopened)?;
+    assert!(crate::sddl::is_private(&file_sddl, &user), "{file_sddl}");
+
+    let verbatim_dir = canon_base.join("verbatim-dir");
+    create_protected_dir(&verbatim_dir)?;
+    let verbatim_file = verbatim_dir.join("verbatim-file");
+    drop(super::create_protected_file(&verbatim_file)?);
+
+    drop((dir_handle, reopened));
+    std::fs::remove_dir_all(&canon_base)?;
+    Ok(())
+}

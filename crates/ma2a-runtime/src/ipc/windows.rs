@@ -24,28 +24,7 @@ pub(crate) fn prepare(paths: &IpcPaths) -> Result<(), IpcError> {
 /// Makes sure `path` is a private directory, creating every missing level so that each one
 /// carries its protected ACL from the moment it exists. A path the Store would refuse is refused
 /// before anything is created.
-///
-/// A level that appears meanwhile is a lost race, not an error: whatever holds the name is then
-/// checked like any existing directory. Every other creation error is returned as it is.
 fn ensure_private_dir(path: &Path, target: &'static str) -> Result<(), IpcError> {
-    if !ma2a_store::is_local_absolute(path) {
-        return Err(IpcError::InvalidPath);
-    }
-    let missing = path
-        .ancestors()
-        .take_while(|level| !level.exists())
-        .collect::<Vec<_>>();
-    let mut created_leaf = false;
-    for level in missing.iter().rev() {
-        match ma2a_services::windows_files::create_protected_dir(level) {
-            Ok(()) => created_leaf = *level == path,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => created_leaf = false,
-            Err(error) => return Err(IpcError::Io(error)),
-        }
-    }
-    if created_leaf {
-        return ma2a_store::protect_private_directory(path, target).map_err(store_dir_error);
-    }
     ma2a_store::ensure_private_directory(path, target).map_err(store_dir_error)
 }
 
@@ -54,6 +33,7 @@ fn store_dir_error(error: ma2a_store::StoreError) -> IpcError {
         ma2a_store::StoreError::InvalidStateDirectory => IpcError::InvalidPath,
         ma2a_store::StoreError::InsecurePermissions { .. }
         | ma2a_store::StoreError::WindowsAcl { .. } => IpcError::UnauthorizedPeer,
+        ma2a_store::StoreError::Io(error) => IpcError::Io(error),
         other => IpcError::Io(io::Error::other(other)),
     }
 }
@@ -129,134 +109,5 @@ pub(crate) async fn peer_disconnected(stream: &PlatformStream) {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn missing_levels_of_a_state_directory_are_created_private()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::env::temp_dir().join(format!("ma2a-cold-start-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        std::fs::create_dir(&base)?;
-        let state = base.join("one").join("two").join("state");
-        super::ensure_private_dir(&state, "state directory")?;
-        // Every level made here is private, not only the last one, and a second start accepts it.
-        for level in [
-            base.join("one"),
-            base.join("one").join("two"),
-            state.clone(),
-        ] {
-            ma2a_store::ensure_private_directory(&level, "created level")?;
-        }
-        super::ensure_private_dir(&state, "state directory")?;
-        std::fs::remove_dir_all(&base)?;
-        Ok(())
-    }
-
-    #[test]
-    fn a_state_directory_off_a_drive_letter_is_refused_before_anything_is_created() {
-        for path in [
-            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\state",
-            r"\\?\GLOBALROOT\Device\Mup\server\share\state",
-            r"\\server\share\state",
-        ] {
-            let result = super::ensure_private_dir(std::path::Path::new(path), "state directory");
-            assert!(
-                matches!(result, Err(super::IpcError::InvalidPath)),
-                "{path}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_spelling_of_one_state_directory_names_one_pipe()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::env::temp_dir().join(format!("ma2a-pipe-name-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        let state = base.join("State");
-        std::fs::create_dir_all(&state)?;
-        let spelled = state.to_string_lossy().into_owned();
-        let named = |path: String| super::name(&super::IpcPaths::new(path)?);
-
-        let name = named(spelled.clone())?;
-        assert_eq!(named(spelled.to_lowercase())?, name);
-        assert_eq!(named(format!("{spelled}\\"))?, name);
-        assert_eq!(named(spelled.replace('\\', "/"))?, name);
-        std::fs::remove_dir_all(&base)?;
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_disconnected_fires_with_unread_bytes_buffered()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use tokio::io::AsyncBufReadExt as _;
-
-        let base = std::env::temp_dir().join(format!("ma2a-ipc-pipe-hup-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        std::fs::create_dir(&base)?;
-        let state = base.join("state");
-        let paths = super::IpcPaths::new(&state)?;
-        let listener = super::bind(&paths)?;
-
-        let pipe_short = format!("ma2a-{}", super::directory_identity(&state).to_hex());
-        let script = format!(
-            "try {{ \
-                $p = [System.IO.Pipes.NamedPipeClientStream]::new('.', '{pipe_short}', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous); \
-                $p.Connect(5000); \
-                $b = [byte[]]::new(8192); \
-                $null = $p.WriteAsync($b, 0, $b.Length).Wait(2000); \
-                [Console]::Out.WriteLine('ready'); \
-                [Console]::Out.Flush(); \
-                $null = [Console]::In.ReadLine(); \
-            }} catch {{ \
-                [Console]::Error.WriteLine($_.Exception.ToString()); \
-                exit 1; \
-            }}"
-        );
-        let mut child = tokio::process::Command::new("pwsh")
-            .args(["-NoProfile", "-Command", &script])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let _stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("missing child stdout")?;
-        let stderr = child.stderr.take().ok_or("missing child stderr")?;
-        let mut lines = tokio::io::BufReader::new(stdout).lines();
-
-        let accept_and_ready = async {
-            let server = super::accept(&listener).await?;
-            let line = lines.next_line().await?;
-            Ok::<_, super::IpcError>((server, line))
-        };
-        let (server, line) = tokio::select! {
-            res = tokio::time::timeout(std::time::Duration::from_secs(15), accept_and_ready) => res??,
-            status = child.wait() => {
-                use tokio::io::AsyncReadExt as _;
-                let mut err = String::new();
-                let mut err_reader = stderr;
-                let _read = err_reader.read_to_string(&mut err).await;
-                return Err(format!("pwsh exited early ({status:?}): {err}").into());
-            }
-        };
-        assert_eq!(line.as_deref(), Some("ready"));
-
-        let closed = {
-            let mut watcher = std::pin::pin!(super::peer_disconnected(&server));
-            let still_open =
-                tokio::time::timeout(std::time::Duration::from_millis(250), &mut watcher).await;
-            assert!(
-                still_open.is_err(),
-                "live peer process falsely reported disconnected"
-            );
-
-            child.start_kill()?;
-            tokio::time::timeout(std::time::Duration::from_secs(3), &mut watcher).await
-        };
-        let _status = child.wait().await?;
-        drop(server);
-        drop(listener);
-        std::fs::remove_dir_all(&base)?;
-        assert!(closed.is_ok(), "terminated peer process was not detected");
-        Ok(())
-    }
-}
+#[path = "windows_tests.rs"]
+mod tests;

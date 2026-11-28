@@ -24,6 +24,7 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_NORMAL, FILE_ID_INFO, FILE_NAME_NORMALIZED, FileIdInfo,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        GetFullPathNameW,
     },
 };
 
@@ -174,14 +175,7 @@ fn with_private_object<T>(
     ace_flags: &str,
     work: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    if wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path contains an interior NUL character",
-        ));
-    }
-    wide.push(0);
+    let wide = verbatim_wide(path)?;
     let user = crate::windows_security::current_process_user_sid()?.to_sddl()?;
     let sddl = format!("D:P(A;{ace_flags};FA;;;{user})(A;{ace_flags};FA;;;SY)")
         .encode_utf16()
@@ -270,6 +264,75 @@ pub fn create_protected_file(path: &Path) -> io::Result<File> {
 /// Returns the operating system's error.
 pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     crate::files::rename_windows::no_clobber_io(from, to)
+}
+
+fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
+    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is empty or contains an interior NUL character",
+        ));
+    }
+    if is_verbatim_or_device(&wide) {
+        wide.push(0);
+        return Ok(wide);
+    }
+    wide.push(0);
+    let mut buffer = vec![0_u16; wide.len().max(260) + 16];
+    loop {
+        let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+        // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `buffer` has
+        // `capacity` writable UTF-16 code units.
+        let length = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                capacity,
+                buffer.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let needed = usize::try_from(length).unwrap_or(usize::MAX);
+        if needed < buffer.len() {
+            buffer.truncate(needed);
+            return Ok(wrap_verbatim(buffer));
+        }
+        if needed > 65_536 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        buffer.resize(needed, 0);
+    }
+}
+
+fn is_verbatim_or_device(wide: &[u16]) -> bool {
+    [r"\\?\", r"\\.\", r"\??\"].iter().any(|prefix| {
+        wide.len() >= prefix.len()
+            && wide
+                .iter()
+                .zip(prefix.bytes())
+                .all(|(unit, byte)| *unit == u16::from(byte))
+    })
+}
+
+fn wrap_verbatim(mut full: Vec<u16>) -> Vec<u16> {
+    if is_verbatim_or_device(&full) {
+        full.push(0);
+        return full;
+    }
+    let unc = [u16::from(b'\\'), u16::from(b'\\')];
+    let (prefix, suffix): (&[u8], &[u16]) = if full.starts_with(&unc) {
+        (br"\\?\UNC\", full.get(2..).unwrap_or_default())
+    } else {
+        (br"\\?\", &full)
+    };
+    let mut verbatim = Vec::with_capacity(prefix.len() + suffix.len() + 1);
+    verbatim.extend(prefix.iter().copied().map(u16::from));
+    verbatim.extend_from_slice(suffix);
+    verbatim.push(0);
+    verbatim
 }
 
 #[cfg(test)]

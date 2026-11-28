@@ -265,6 +265,11 @@ enum PathKind {
 }
 
 #[cfg(windows)]
+pub(crate) fn verbatim_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    windows_ops::verbatim_path(path)
+}
+
+#[cfg(windows)]
 mod windows_acl;
 #[cfg(all(test, windows))]
 mod windows_acl_tests;

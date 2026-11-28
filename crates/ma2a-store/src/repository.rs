@@ -36,6 +36,8 @@ impl Repository {
     ) -> Result<Self, StoreError> {
         let key_store = KeyStore::open(config.state_dir())?;
         let database_path = config.database_path();
+        #[cfg(windows)]
+        let database_path = permissions::verbatim_path(&database_path)?;
         // `exists` follows a dangling symlink to "missing", and SQLite would then create its
         // target; anything at this name, a link included, must pass validation first.
         match std::fs::symlink_metadata(&database_path) {
@@ -53,10 +55,12 @@ impl Repository {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut connection = Connection::open_with_flags(
-            &database_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let open_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(windows)]
+        let mut connection =
+            Connection::open_with_flags_and_vfs(&database_path, open_flags, "win32-longpath")?;
+        #[cfg(not(windows))]
+        let mut connection = Connection::open_with_flags(&database_path, open_flags)?;
         after_sqlite_open(&database_path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", true)?;

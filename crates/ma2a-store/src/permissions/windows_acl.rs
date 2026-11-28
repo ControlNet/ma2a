@@ -110,7 +110,7 @@ fn with_private_attributes<T>(
     work(wide.as_ptr(), &attributes)
 }
 
-fn full_path_wide(wide: &[u16]) -> io::Result<Vec<u16>> {
+pub(super) fn full_path_wide(wide: &[u16]) -> io::Result<Vec<u16>> {
     let mut buffer = vec![0_u16; wide.len().max(260) + 16];
     loop {
         let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);

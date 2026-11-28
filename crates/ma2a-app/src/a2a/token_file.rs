@@ -52,27 +52,10 @@ fn locate(path: &Path) -> Result<(PathBuf, &OsStr), AppError> {
     Ok((parent, name))
 }
 
-/// Resolves `directory` to its canonical path. On Windows that path carries a `\\?\` prefix,
-/// which the Store's ACL helper is not given; it is dropped for a local drive whenever the
-/// plain spelling resolves to the very same path.
+/// Resolves `directory` to its canonical path, preserving Windows `\\?\` verbatim paths so
+/// long staging, lock, and token paths stay valid past the legacy Win32 limit.
 fn resolve(directory: &Path) -> io::Result<PathBuf> {
-    let resolved = std::fs::canonicalize(directory)?;
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let mut components = resolved.components();
-        if let Some(Component::Prefix(prefix)) = components.next()
-            && let Prefix::VerbatimDisk(disk) = prefix.kind()
-        {
-            let mut plain = PathBuf::from(format!("{}:", char::from(disk)));
-            plain.extend(components);
-            // A plain spelling Win32 normalizes differently keeps the verbatim path.
-            if std::fs::canonicalize(&plain).is_ok_and(|plain| plain == resolved) {
-                return Ok(plain);
-            }
-        }
-    }
-    Ok(resolved)
+    std::fs::canonicalize(directory)
 }
 
 fn is_reserved(name: &OsStr) -> bool {
@@ -173,7 +156,7 @@ fn write_staged(
     let mut staging = None;
     for candidate in names.into_iter().take(STAGING_ATTEMPTS) {
         let directory = parent.join(candidate);
-        match create_staging(&directory) {
+        match ma2a_store::create_private_directory(&directory) {
             Ok(()) => {
                 staging = Some(directory);
                 break;
@@ -191,22 +174,6 @@ fn write_staged(
     }
     let _removed = std::fs::remove_dir(&staging);
     written
-}
-
-/// Creates the staging directory `path`, which must not exist yet, private from the start.
-///
-/// On Windows a directory created plainly carries its parent's inherited entries until its ACL
-/// is replaced, and a handle another account opens meanwhile keeps the access it was granted.
-/// So it is created with a protected ACL for its owner and SYSTEM already in place, then given
-/// the Store's exact current-user-and-SYSTEM ACL.
-fn create_staging(path: &Path) -> Result<(), ma2a_store::StoreError> {
-    #[cfg(windows)]
-    {
-        ma2a_services::windows_files::create_protected_dir(path)?;
-        ma2a_store::protect_private_directory(path, "A2A token staging directory")
-    }
-    #[cfg(not(windows))]
-    ma2a_store::create_private_directory(path)
 }
 
 fn publish(staged: &Path, destination: &Path, token: &str) -> Result<(), AppError> {

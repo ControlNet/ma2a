@@ -1,9 +1,12 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
-    os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
-    path::{Component, Path, Prefix},
+    os::windows::{
+        ffi::{OsStrExt as _, OsStringExt as _},
+        fs::OpenOptionsExt as _,
+    },
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use windows_sys::Win32::{
@@ -52,6 +55,12 @@ pub(super) fn verbatim_wide(
     wide.push(0);
     let full = resolve_full(&wide)?;
     Ok(wrap_verbatim(full))
+}
+
+pub(super) fn verbatim_path(path: &Path) -> io::Result<PathBuf> {
+    let wide = verbatim_wide(path, windows_acl::full_path_wide)?;
+    let without_nul = wide.strip_suffix(&[0]).unwrap_or(&wide);
+    Ok(OsString::from_wide(without_nul).into())
 }
 
 fn encode_wide_checked(path: &Path) -> io::Result<Vec<u16>> {

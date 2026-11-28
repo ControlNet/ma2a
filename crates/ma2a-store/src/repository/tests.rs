@@ -105,3 +105,89 @@ fn precreated_empty_database_file_opens_and_migrates() -> TestResult {
     assert_eq!(repository.revision()?, 0);
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn cold_start_opens_and_reopens_long_state_path_with_wal() -> TestResult {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let base = std::env::temp_dir().join(format!("ma2a-repo-wal-long-{}", std::process::id()));
+    if let Ok(canon) = fs::canonicalize(&base) {
+        let _stale = fs::remove_dir_all(&canon);
+    }
+    let _stale = fs::remove_dir_all(&base);
+    fs::create_dir(&base)?;
+    let canon_base = fs::canonicalize(&base)?;
+
+    // Case 1: database_path fits below MAX_PATH (257 UTF-16 units) while `-wal` / `-shm` cross it.
+    let db_suffix_len = "\\state-v1.sqlite3".encode_utf16().count();
+    let base_len = base.as_os_str().encode_wide().count();
+    let target_state_len = 257_usize.saturating_sub(db_suffix_len);
+    let pad_len = target_state_len.saturating_sub(base_len + 1).max(32);
+    let wal_crossing_state = base.join("w".repeat(pad_len));
+    let wal_crossing_db = StoreConfig::new(&wal_crossing_state).database_path();
+    let db_len = wal_crossing_db.as_os_str().encode_wide().count();
+    assert!(db_len < 260, "expected db_len < 260, got {db_len}");
+    assert!(
+        db_len + 4 >= 260,
+        "expected wal_len >= 260, got {}",
+        db_len + 4
+    );
+
+    let wal_config = StoreConfig::new(&wal_crossing_state);
+    let repository = Repository::open(&wal_config)?;
+    repository.connection.execute(
+        "UPDATE runtime_metadata SET revision = 7 WHERE singleton = 1",
+        [],
+    )?;
+    assert_eq!(
+        repository.database_settings()?.journal_mode.to_lowercase(),
+        "wal"
+    );
+    drop(repository);
+    let reopened = Repository::open(&wal_config)?;
+    assert_eq!(reopened.revision()?, 7);
+    drop(reopened);
+
+    // Case 2: non-verbatim state_dir (< 248) whose database_path itself crosses MAX_PATH (>= 260).
+    let long_db_state = base.join("d".repeat((246_usize.saturating_sub(base_len + 1)).max(32)));
+    let long_db_len = StoreConfig::new(&long_db_state)
+        .database_path()
+        .as_os_str()
+        .encode_wide()
+        .count();
+    assert!(
+        long_db_len >= 260,
+        "expected long_db_len >= 260, got {long_db_len}"
+    );
+    let long_db_config = StoreConfig::new(&long_db_state);
+    let long_db_repo = Repository::open(&long_db_config)?;
+    long_db_repo.connection.execute(
+        "UPDATE runtime_metadata SET revision = 8 WHERE singleton = 1",
+        [],
+    )?;
+    drop(long_db_repo);
+    let long_db_reopened = Repository::open(&long_db_config)?;
+    assert_eq!(long_db_reopened.revision()?, 8);
+    drop(long_db_reopened);
+
+    // Case 3: verbatim state_dir exceeding both MAX_PATH and the default win32 VFS mxPathname (1040).
+    let mut deep = canon_base.clone();
+    for _ in 0..6 {
+        deep = deep.join("d".repeat(200));
+    }
+    assert!(deep.to_string_lossy().len() > 1100);
+    let deep_config = StoreConfig::new(&deep);
+    let deep_repo = Repository::open(&deep_config)?;
+    deep_repo.connection.execute(
+        "UPDATE runtime_metadata SET revision = 9 WHERE singleton = 1",
+        [],
+    )?;
+    drop(deep_repo);
+    let deep_reopened = Repository::open(&deep_config)?;
+    assert_eq!(deep_reopened.revision()?, 9);
+    drop(deep_reopened);
+
+    fs::remove_dir_all(&canon_base)?;
+    Ok(())
+}
