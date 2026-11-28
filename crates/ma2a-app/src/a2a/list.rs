@@ -17,6 +17,8 @@ use super::{
 const DEFAULT_PAGE: usize = 50;
 /// Largest page.
 const MAX_PAGE: usize = 100;
+/// Maximum serialized response bytes per page; at least one task is always returned.
+const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 /// What a listing keeps.
 struct Filter<'a> {
@@ -71,6 +73,14 @@ async fn all(served: Served<'_>) -> Result<Vec<Value>, Refusal> {
 }
 
 pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, RpcError> {
+    list_with_budget(served, params, MAX_RESPONSE_BYTES).await
+}
+
+pub(super) async fn list_with_budget(
+    served: Served<'_>,
+    params: &Value,
+    budget: usize,
+) -> Result<Value, RpcError> {
     let refused = |refusal: Refusal| RpcError::refused("ListTasks", &refusal);
     let page_size = count(params, "pageSize")?.unwrap_or(DEFAULT_PAGE);
     if !(1..=MAX_PAGE).contains(&page_size) {
@@ -112,8 +122,15 @@ pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, Rp
             .position(|task| task_id(task).as_str() > token)
             .unwrap_or(matching.len())
     });
-    let needs_details = detail.artifacts || detail.history.is_some_and(|history| history > 0);
+    let envelope_bytes = serde_json::to_vec(&json!({
+        "tasks": [],
+        "nextPageToken": "0".repeat(32),
+        "pageSize": page_size,
+        "totalSize": matching.len(),
+    }))
+    .map_or(0, |bytes| bytes.len());
     let mut tasks = Vec::with_capacity(page_size.min(matching.len().saturating_sub(start)));
+    let mut used_bytes = 0_usize;
     let mut last_id = None;
     let mut dropped = 0_usize;
     let mut visited = start;
@@ -121,38 +138,25 @@ pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, Rp
         if tasks.len() >= page_size {
             break;
         }
-        visited += 1;
         let id = task_id(summary);
-        // History and artifacts need each task's details; recheck the filter against the
-        // fetched details so no returned entry fails the filter on its displayed fields.
-        let task = if needs_details {
-            let details = match served.backend.details(served.route, &id).await {
-                Ok(details) => details,
-                Err(refusal) if vanished(&refusal) => {
-                    dropped += 1;
-                    continue;
-                }
-                Err(refusal) => return Err(refused(refusal)),
-            };
-            if !filter.keeps(&details) {
-                dropped += 1;
-                continue;
-            }
-            match view::of(served, &details, detail).await {
-                Ok(task) => task,
-                Err(refusal) if vanished(&refusal) => {
-                    dropped += 1;
-                    continue;
-                }
-                Err(refusal) => return Err(refused(refusal)),
-            }
-        } else {
-            let bare = Detail {
-                history: Some(0),
-                artifacts: false,
-            };
-            mapping::task(summary, (&[], mapping::Prompt::Absent, served.base), bare)
+        let Some(task) = load_task(served, (&filter, detail), (summary, &id))
+            .await
+            .map_err(refused)?
+        else {
+            dropped += 1;
+            visited += 1;
+            continue;
         };
+        let task_bytes = serde_json::to_vec(&task).map_or(usize::MAX, |bytes| bytes.len());
+        let next_used = used_bytes
+            .saturating_add(task_bytes)
+            .saturating_add(usize::from(!tasks.is_empty()));
+        // Always include at least one task per page so oversized items still advance pagination.
+        if !tasks.is_empty() && envelope_bytes.saturating_add(next_used) > budget {
+            break;
+        }
+        used_bytes = next_used;
+        visited += 1;
         last_id = Some(id);
         tasks.push(task);
     }
@@ -169,6 +173,43 @@ pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, Rp
     }))
 }
 
+/// Builds one A2A task for `ListTasks`, returning `None` if it vanished or left `filter`.
+async fn load_task(
+    served: Served<'_>,
+    (filter, detail): (&Filter<'_>, Detail),
+    (summary, id): (&Value, &str),
+) -> Result<Option<Value>, Refusal> {
+    if !detail.artifacts && detail.history.is_none_or(|history| history == 0) {
+        let bare = Detail {
+            history: Some(0),
+            artifacts: false,
+        };
+        return Ok(Some(mapping::task(
+            summary,
+            (&[], mapping::Prompt::Absent, served.base),
+            bare,
+        )));
+    }
+    // History and artifacts need each task's details; recheck the filter against the
+    // fetched details so no returned entry fails the filter on its displayed fields.
+    let details = match served.backend.details(served.route, id).await {
+        Ok(details) => details,
+        Err(refusal) if vanished(&refusal) => return Ok(None),
+        Err(refusal) => return Err(refusal),
+    };
+    if !filter.keeps(&details) {
+        return Ok(None);
+    }
+    match view::of(served, &details, detail).await {
+        Ok(task) => Ok(Some(task)),
+        Err(refusal) if vanished(&refusal) => Ok(None),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "list_budget_tests.rs"]
+mod budget_tests;
 #[cfg(all(test, unix))]
 #[path = "list_local_tests.rs"]
 mod local_tests;
