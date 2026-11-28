@@ -1,6 +1,9 @@
 //! A natively terminated private relay opens no plaintext listener beyond loopback.
 use std::{fs, net::Ipv4Addr};
 
+#[path = "private_relay_test/address_tests.rs"]
+mod address_tests;
+
 use iroh_base::{RelayUrl, SecretKey};
 
 use crate::{

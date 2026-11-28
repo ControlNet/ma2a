@@ -155,7 +155,7 @@ impl PrivateRelayProviderConfig {
             return Err(RelayConfigError::InvalidServedSpaces);
         }
         if matches!(transport, PrivateRelayTransport::ExternalTlsTermination)
-            && !listen_addr.ip().is_loopback()
+            && !listen_addr.ip().to_canonical().is_loopback()
         {
             return Err(RelayConfigError::ExternalListenerMustBeLoopback);
         }
