@@ -28,18 +28,15 @@ pub(super) fn recovery_cancel_deadline(
 }
 
 impl AgentManager {
-    /// Commits a task cancellation and arms its monotonic grace deadline while live.
-    pub(in crate::agents) async fn commit_cancel(
+    /// Installs or clears the monotonic grace deadline for a committed cancellation outcome
+    /// while still inside the serialized Store job so no maintenance sweep can observe the
+    /// committed row ahead of its deadline.
+    fn publish_cancel_outcome(
         &self,
-        task: AgentTaskId,
-        reason: AgentTaskReason,
-    ) -> Result<(AgentTaskChange, u64), ServiceError> {
-        let requested_at = tokio::time::Instant::now();
-        let (at_ms, wall_ms) = self.now_with_wall();
-        let committed = self
-            .commit_at(move |repository| repository.request_agent_cancel(task, (reason, at_ms)))
-            .await?;
-        match &committed.0 {
+        (task, change): (AgentTaskId, &AgentTaskChange),
+        (requested_at, at_ms, wall_ms): (tokio::time::Instant, u64, Option<u64>),
+    ) {
+        match change {
             AgentTaskChange::Changed(record)
             | AgentTaskChange::Ended(record)
             | AgentTaskChange::Failed(record) => {
@@ -60,7 +57,30 @@ impl AgentManager {
             }
             AgentTaskChange::Refused | AgentTaskChange::Missing => {}
         }
-        Ok(committed)
+    }
+
+    /// Commits a task cancellation and arms its monotonic grace deadline while live.
+    pub(in crate::agents) async fn commit_cancel(
+        &self,
+        task: AgentTaskId,
+        reason: AgentTaskReason,
+    ) -> Result<(AgentTaskChange, u64), ServiceError> {
+        let manager = self.clone();
+        let committed = self
+            .store(move |repository| {
+                let requested_at = tokio::time::Instant::now();
+                let (at_ms, wall_ms) = manager.now_with_wall();
+                let committed = repository.request_agent_cancel(task, (reason, at_ms))?;
+                manager.publish_cancel_outcome(
+                    (task, committed.value()),
+                    (requested_at, at_ms, wall_ms),
+                );
+                manager.changed();
+                Ok(committed)
+            })
+            .await?;
+        let revision = committed.revision();
+        Ok((committed.into_value(), revision))
     }
 
     /// Ends every task whose instance did not confirm its cancellation in time.

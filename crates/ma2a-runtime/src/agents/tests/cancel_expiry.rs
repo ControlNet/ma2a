@@ -430,3 +430,134 @@ async fn cancel_expiry_restart_recovery_respects_persisted_stamp_and_monotonic_d
     );
     Ok(())
 }
+
+fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    std::pin::Pin::new(future).poll(&mut cx)
+}
+
+async fn block_store_thread(
+    store: &StoreClient,
+) -> TestResult<(
+    std::sync::mpsc::Sender<()>,
+    tokio::task::JoinHandle<Result<(), crate::error::RuntimeError>>,
+)> {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker_store = store.clone();
+    let blocker = tokio::spawn(async move {
+        blocker_store
+            .processes(move |_| {
+                let _sent = started_tx.send(());
+                let _released = release_rx.recv();
+            })
+            .await
+            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))
+    });
+    started_rx.await?;
+    Ok((release_tx, blocker))
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_expiry_ignores_wall_clock_step_while_requester_is_held_at_reply() -> TestResult {
+    let base = 1_700_000_000_000;
+    let env = CancelEnv::new("ma2a-ce-hold", base).await?;
+    let (release_tx, blocker) = block_store_thread(&env.store).await?;
+
+    let mut cancel_fut = Box::pin(
+        env.manager
+            .commit_cancel(env.task, AgentTaskReason::Requested),
+    );
+    assert!(
+        poll_once(&mut cancel_fut).is_pending(),
+        "commit_cancel should suspend waiting on the blocked Store thread"
+    );
+
+    release_tx.send(())?;
+    blocker.await??;
+    // Flush the FIFO Store channel so commit_cancel has committed and sent its reply,
+    // while cancel_fut itself remains unpolled at the commit/reply boundary.
+    let _rev = env.store.revision().await?;
+
+    env.clock.set(Ok(base + 30_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(
+        env.task_state()?,
+        (AgentTaskState::Running, None),
+        "wall-clock step before requester resumes must not prematurely expire a live cancel"
+    );
+
+    let (change, _) = cancel_fut.await?;
+    assert!(matches!(change, ma2a_store::AgentTaskChange::Changed(_)));
+
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    env.clock.set(Ok(base + 39_999));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    env.clock.set(Ok(base + 40_000));
+    env.manager.expire_cancels().await;
+    let state = env.task_state()?;
+    env.finish().await?;
+
+    assert_eq!(
+        state,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_expiry_keeps_full_monotonic_grace_when_requester_is_dropped() -> TestResult {
+    let base = 1_700_000_000_000;
+    let env = CancelEnv::new("ma2a-ce-drop", base).await?;
+    let mut changes = env.manager.subscribe();
+    changes.mark_unchanged();
+    let (release_tx, blocker) = block_store_thread(&env.store).await?;
+
+    let mut cancel_fut = Box::pin(
+        env.manager
+            .commit_cancel(env.task, AgentTaskReason::Requested),
+    );
+    assert!(
+        poll_once(&mut cancel_fut).is_pending(),
+        "commit_cancel should suspend waiting on the blocked Store thread"
+    );
+    drop(cancel_fut);
+
+    release_tx.send(())?;
+    blocker.await??;
+    let _rev = env.store.revision().await?;
+
+    assert!(
+        changes.has_changed()?,
+        "dropped commit_cancel should still wake watchers once committed"
+    );
+
+    env.clock.set(Ok(base + 30_000));
+    env.manager.expire_cancels().await;
+    assert_eq!(
+        env.task_state()?,
+        (AgentTaskState::Running, None),
+        "dropped requester must still arm the full monotonic grace window"
+    );
+
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    env.clock.set(Ok(base + 39_999));
+    env.manager.expire_cancels().await;
+    assert_eq!(env.task_state()?, (AgentTaskState::Running, None));
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    env.clock.set(Ok(base + 40_000));
+    env.manager.expire_cancels().await;
+    let state = env.task_state()?;
+    env.finish().await?;
+
+    assert_eq!(
+        state,
+        (AgentTaskState::Cancelled, Some(AgentTaskReason::Requested))
+    );
+    Ok(())
+}
