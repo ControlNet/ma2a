@@ -27,6 +27,8 @@ pub(super) struct Anchor {
     fd: OwnedFd,
     #[cfg(test)]
     sync_hook: Option<SyncHook>,
+    #[cfg(test)]
+    remove_hook: Option<RemoveHook>,
 }
 
 #[cfg(test)]
@@ -39,6 +41,19 @@ impl std::fmt::Debug for SyncHook {
     }
 }
 
+#[cfg(test)]
+type RemoveHookFn = std::sync::Arc<dyn Fn(&OsStr) -> io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+struct RemoveHook(RemoveHookFn);
+
+#[cfg(test)]
+impl std::fmt::Debug for RemoveHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RemoveHook(..)")
+    }
+}
+
 impl Anchor {
     /// Opens the directory at `path`, following links on the way, as the destination does.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
@@ -47,6 +62,8 @@ impl Anchor {
             fd: at::openat(at::CWD, path, flags, Mode::empty())?,
             #[cfg(test)]
             sync_hook: None,
+            #[cfg(test)]
+            remove_hook: None,
         })
     }
 
@@ -57,6 +74,8 @@ impl Anchor {
             fd: at::openat(&self.fd, name, flags, Mode::empty())?,
             #[cfg(test)]
             sync_hook: None,
+            #[cfg(test)]
+            remove_hook: None,
         })
     }
 
@@ -136,6 +155,10 @@ impl Anchor {
     }
 
     pub(super) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.remove_hook {
+            (hook.0)(name)?;
+        }
         Ok(at::unlinkat(&self.fd, name, AtFlags::empty())?)
     }
 
@@ -187,6 +210,14 @@ impl Anchor {
         hook: impl Fn() -> io::Result<()> + Send + Sync + 'static,
     ) {
         self.sync_hook = Some(SyncHook(std::sync::Arc::new(hook)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remove_hook(
+        &mut self,
+        hook: impl Fn(&OsStr) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.remove_hook = Some(RemoveHook(std::sync::Arc::new(hook)));
     }
 }
 
