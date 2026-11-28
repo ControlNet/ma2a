@@ -300,10 +300,15 @@ impl Repository {
     /// Returns [`StoreError`] when the change cannot be committed.
     pub fn expire_agent_tasks(&mut self, now_ms: u64) -> Result<Committed<usize>, StoreError> {
         let transaction = self.immediate()?;
-        let removed = transaction.execute(
-            "DELETE FROM agent_tasks WHERE state BETWEEN 3 AND 5 AND ended_at_ms + ?1 <= ?2",
-            params![AGENT_TASK_RETENTION_MS, now_ms],
-        )?;
+        let removed = if let Some(cutoff) = now_ms.checked_sub(AGENT_TASK_RETENTION_MS) {
+            let cutoff = cutoff.min(i64::MAX.cast_unsigned());
+            transaction.execute(
+                "DELETE FROM agent_tasks WHERE state BETWEEN 3 AND 5 AND ended_at_ms <= ?1",
+                params![cutoff],
+            )?
+        } else {
+            0
+        };
         let revision = if removed > 0 {
             increment_revision(&transaction)?
         } else {

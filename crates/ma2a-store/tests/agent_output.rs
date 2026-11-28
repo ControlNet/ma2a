@@ -1251,3 +1251,42 @@ fn schema_thirteen_prunes_orphaned_outbox_rows_on_upgrade() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn expire_agent_tasks_handles_extreme_timestamps_without_overflow_or_early_eviction() -> TestResult
+{
+    let dir = TempState::new("agent-expire-extreme")?;
+    let mut repository = Repository::open(&StoreConfig::new(dir.path()))?;
+    let _generation = ready_agent(&mut repository, 1)?;
+    let early = created(
+        &repository
+            .create_agent_task(&new_task(1, endpoint(1))?)?
+            .into_value(),
+    )?;
+    let near_max_task = created(
+        &repository
+            .create_agent_task(&new_task(2, endpoint(1))?)?
+            .into_value(),
+    )?;
+
+    // Queued task cancelled at 0 must not expire before retention elapses.
+    repository.request_agent_cancel(early, (AgentTaskReason::Requested, 0))?;
+    assert_eq!(repository.expire_agent_tasks(1_000)?.into_value(), 0);
+    assert!(repository.agent_task(early)?.is_some());
+
+    // Task ended near i64::MAX must not overflow SQLite addition and must expire past retention.
+    let near_max = u64::try_from(i64::MAX)? - 5_000;
+    let past_i64_max = near_max + AGENT_TASK_RETENTION_MS;
+    repository.request_agent_cancel(near_max_task, (AgentTaskReason::Requested, near_max))?;
+    assert_eq!(
+        repository
+            .expire_agent_tasks(u64::try_from(i64::MAX)?)?
+            .into_value(),
+        1
+    );
+    assert!(repository.agent_task(early)?.is_none());
+    assert!(repository.agent_task(near_max_task)?.is_some());
+    assert_eq!(repository.expire_agent_tasks(past_i64_max)?.into_value(), 1);
+    assert!(repository.agent_task(near_max_task)?.is_none());
+    Ok(())
+}
