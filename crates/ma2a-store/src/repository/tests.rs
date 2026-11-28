@@ -37,8 +37,8 @@ struct UmaskGuard(rustix::fs::Mode);
 
 #[cfg(unix)]
 impl UmaskGuard {
-    fn set(mode: u32) -> Self {
-        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mode));
+    fn set(mode: rustix::fs::Mode) -> Self {
+        let previous = rustix::process::umask(mode);
         Self(previous)
     }
 }
@@ -59,7 +59,7 @@ fn database_file_is_private_before_post_open_step_under_permissive_umask() -> Te
     use std::os::unix::fs::PermissionsExt as _;
 
     let _lock = UMASK_LOCK.lock().map_err(|_| "umask mutex poisoned")?;
-    let _umask = UmaskGuard::set(0o022);
+    let _umask = UmaskGuard::set(rustix::fs::Mode::WGRP | rustix::fs::Mode::WOTH);
     let state = TempDir::new("unix-umask")?;
     let config = StoreConfig::new(&state.path);
     let mut mode_on_open = None;
