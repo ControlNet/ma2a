@@ -23,26 +23,51 @@ export function holdControllers(): void {
 /** Runs each scheduled retry only when a test asks, and records every delay asked for. */
 export class ManualScheduler implements RuntimeRetryScheduler {
   readonly delays: number[] = []
-  private tasks: Array<(() => void) | undefined> = []
+  private currentMs = 0
+  private tasks: Array<{ readonly runAt: number; readonly task: () => void } | undefined> = []
+
+  now(): number {
+    return this.currentMs
+  }
 
   schedule(delayMs: number, task: () => void): () => void {
     this.delays.push(delayMs)
-    const index = this.tasks.push(task) - 1
+    const index = this.tasks.push({ runAt: this.currentMs + delayMs, task }) - 1
     return () => {
       this.tasks[index] = undefined
     }
   }
 
+  advance(ms: number): void {
+    this.currentMs += ms
+    while (true) {
+      let nextIndex = -1
+      let nextRunAt = Number.POSITIVE_INFINITY
+      for (let i = 0; i < this.tasks.length; i += 1) {
+        const entry = this.tasks[i]
+        if (entry !== undefined && entry.runAt <= this.currentMs && entry.runAt < nextRunAt) {
+          nextIndex = i
+          nextRunAt = entry.runAt
+        }
+      }
+      if (nextIndex === -1) return
+      const entry = this.tasks[nextIndex]
+      this.tasks[nextIndex] = undefined
+      entry?.task()
+    }
+  }
+
   runNext(): void {
-    const index = this.tasks.findIndex((task) => task !== undefined)
-    const task = index === -1 ? undefined : this.tasks[index]
-    if (task === undefined) return
+    const index = this.tasks.findIndex((entry) => entry !== undefined)
+    const entry = index === -1 ? undefined : this.tasks[index]
+    if (entry === undefined) return
     this.tasks[index] = undefined
-    task()
+    this.currentMs = Math.max(this.currentMs, entry.runAt)
+    entry.task()
   }
 
   pending(): number {
-    return this.tasks.filter((task) => task !== undefined).length
+    return this.tasks.filter((entry) => entry !== undefined).length
   }
 }
 

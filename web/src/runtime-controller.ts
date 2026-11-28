@@ -10,8 +10,9 @@ import {
   browserRetryScheduler,
   detailMatchesSpace,
   isSnapshotAtLeast,
+  pruneStaleDetails,
+  RetryBackoff,
   type RuntimeRetryScheduler,
-  retryDelayMs,
 } from "./runtime-controller-support"
 import { runtimeViewFromSnapshot } from "./runtime-view"
 import type { ConnectionState, RuntimeViewData } from "./view-model"
@@ -39,15 +40,15 @@ export const UNCERTAIN_GRACE_MS = 400
 
 export class RuntimeController {
   private readonly coordinator: RuntimeStateCoordinator
+  private readonly retries: RetryBackoff
   private closeEvents: (() => void) | undefined
   private subscriptionEpoch = 0
   private latest: StampedRuntimeSnapshot | undefined
-  private cancelRetry: (() => void) | undefined
-  private retryAttempt = 0
   private recoveryPending = false
   private refreshQueued = false
   private offline = false
   private stopped = false
+  private detailsPaused = false
   private readonly details = new Map<string, SpaceDetails>()
   private readonly failedDetails = new Set<string>()
   private detailEpoch = 0
@@ -60,8 +61,9 @@ export class RuntimeController {
       snapshot: "/api/v1/snapshot",
       events: "/api/v1/events",
     }),
-    private readonly scheduler: RuntimeRetryScheduler = browserRetryScheduler,
+    scheduler: RuntimeRetryScheduler = browserRetryScheduler,
   ) {
+    this.retries = new RetryBackoff(scheduler)
     this.coordinator = new RuntimeStateCoordinator({
       fetchSnapshot: () => this.client.fetchSnapshot(),
       onIncremental: () => undefined,
@@ -98,9 +100,8 @@ export class RuntimeController {
       return
     }
     this.recoveryPending = true
-    this.cancelRetry?.()
-    this.cancelRetry = undefined
-    const settled = this.scheduler.schedule(UNCERTAIN_GRACE_MS, () => {
+    this.retries.cancel()
+    const settled = this.retries.schedule(UNCERTAIN_GRACE_MS, () => {
       if (!this.stopped) this.emit("uncertain")
     })
     try {
@@ -125,12 +126,12 @@ export class RuntimeController {
   stop(): void {
     this.stopped = true
     this.clearDetails()
-    this.cancelRetry?.()
-    this.cancelRetry = undefined
+    this.retries.cancel()
     this.dropEvents()
   }
 
   private dropEvents(): void {
+    this.retries.markStreamClosed()
     this.subscriptionEpoch += 1
     this.closeEvents?.()
     this.closeEvents = undefined
@@ -148,30 +149,34 @@ export class RuntimeController {
     if (this.latest !== undefined && this.latest.bootId !== stamped.bootId) this.clearDetails()
     const { snapshot } = stamped
     this.latest = stamped
-    const hashes = new Map(snapshot.spaces.map((space) => [space.space_id, space.chain_hash]))
-    for (const [id, detail] of this.details) {
-      if (hashes.get(id) !== detail.space.chain_hash) this.details.delete(id)
-    }
+    pruneStaleDetails(this.details, snapshot.spaces)
     this.failedDetails.clear()
     this.offline = false
-    this.cancelRetry?.()
-    this.cancelRetry = undefined
+    this.detailsPaused = false
+    this.retries.cancel()
     if (stamped.csrfCookie !== undefined) this.callbacks.onCsrfCookie?.(stamped.csrfCookie)
     this.emit("online")
     this.loadDetails()
     this.dropEvents()
     // A stream the Runtime refuses at once, as when every event connection is taken, would
-    // otherwise reload the snapshot in a tight loop. Only an open stream resets the pause, and
-    // only losing one reconnects at once. A refused stream missed no event, so the details
-    // being loaded for this snapshot still stand.
+    // otherwise reload the snapshot in a tight loop. Only an open stream resets the refusal pause,
+    // and only losing one reconnects at once. Repeated streams that only emit resync-required
+    // without staying usable back off separately so baseline misses cannot drive a refetch loop.
     let opened = false
     const epoch = this.subscriptionEpoch
+    const isActive = (): boolean =>
+      epoch === this.subscriptionEpoch && !this.stopped && !this.offline
     const guard = (fn: () => void) => (): void => {
-      if (epoch === this.subscriptionEpoch && !this.stopped && !this.offline) fn()
+      if (isActive()) fn()
     }
-    const resync = (): void => {
+    const resync = (allowBackoff: boolean): void => {
+      this.dropEvents()
       this.clearDetails()
-      void this.refresh()
+      if (allowBackoff && this.retries.scheduleResync(() => void this.refresh())) {
+        this.detailsPaused = true
+      } else {
+        void this.refresh()
+      }
     }
     this.closeEvents = this.client.subscribe(
       snapshot.revision,
@@ -179,15 +184,16 @@ export class RuntimeController {
       {
         onOpen: guard(() => {
           opened = true
-          this.retryAttempt = 0
+          this.retries.markStreamOpen()
         }),
-        onEvent: guard(() => void this.refresh()),
-        onResyncRequired: guard(resync),
-        onDisconnect: guard(() => (opened ? resync() : this.scheduleRetry())),
+        onEvent: guard(() => {
+          this.retries.markStreamUsable()
+          void this.refresh()
+        }),
+        onResyncRequired: guard(() => resync(true)),
+        onDisconnect: guard(() => (opened ? resync(false) : this.scheduleRetry())),
         onPayloadError: (error) => {
-          if (epoch === this.subscriptionEpoch && !this.stopped && !this.offline) {
-            this.handleError(error)
-          }
+          if (isActive()) this.handleError(error)
         },
       },
       snapshot.view_sequence,
@@ -208,7 +214,7 @@ export class RuntimeController {
 
   private loadDetails(): void {
     const latestSnapshot = this.latest?.snapshot
-    if (this.stopped || latestSnapshot === undefined) return
+    if (this.stopped || this.detailsPaused || latestSnapshot === undefined) return
     for (const space of latestSnapshot.spaces) {
       if (this.detailWorkers >= 4) break
       const key = `${this.detailEpoch}:${space.space_id}:${space.chain_hash}`
@@ -272,13 +278,7 @@ export class RuntimeController {
   }
 
   private scheduleRetry(): void {
-    if (this.stopped || this.cancelRetry !== undefined) return
-    const delay = retryDelayMs(this.retryAttempt, this.latest !== undefined)
-    if (delay === undefined) return
-    this.retryAttempt += 1
-    this.cancelRetry = this.scheduler.schedule(delay, () => {
-      this.cancelRetry = undefined
-      void this.refresh()
-    })
+    if (this.stopped) return
+    this.retries.scheduleRetry(this.latest !== undefined, () => void this.refresh())
   }
 }
