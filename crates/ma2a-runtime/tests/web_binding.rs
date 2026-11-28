@@ -71,8 +71,6 @@ mod lifecycle_harness {
             name: &str,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
             let state = TempState::new(name)?;
-            #[cfg(windows)]
-            ma2a_store::protect_private_directory(state.path(), "test state directory")?;
             let runtime = Runtime::start(StoreConfig::new(state.path())).await?;
             let control = CurrentUserRuntime::open_at(
                 state.path(),

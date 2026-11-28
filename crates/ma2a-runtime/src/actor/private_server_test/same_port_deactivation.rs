@@ -18,8 +18,6 @@ pub(super) async fn setup_space(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     let state = TempState::new(name)?;
-    #[cfg(windows)]
-    ma2a_store::protect_private_directory(&state.0, "test state directory")?;
     let config = StoreConfig::new(&state.0);
     let runtime = Runtime::start(config.clone()).await?;
     let space = runtime.handle().create_owned_space(name.to_owned()).await?;
