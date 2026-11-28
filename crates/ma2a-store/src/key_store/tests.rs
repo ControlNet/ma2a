@@ -138,6 +138,30 @@ fn temporary_cleanup_failure_after_publication_is_non_fatal_and_retry_cannot_rep
 }
 
 #[test]
+fn temporary_key_file_is_private_on_creation_and_leftover_does_not_block_open() -> TestResult {
+    // Given
+    let state = TestState::new()?;
+    let store = KeyStore::open(&state.path)?;
+    let reference = KeyReference::parse("leftover-temp")?;
+    let destination = store.path_for(KeyKind::Endpoint, &reference);
+    let temporary = destination.with_extension(format!("tmp-{}-leftover", std::process::id()));
+
+    // When: creating the temporary file and stopping immediately (simulating a crash before write
+    // or publication).
+    let file = permissions::create_new_private_file(&temporary, "protected-key temporary file")?;
+    drop(file);
+
+    // Then: the file already satisfies private-file validation and does not block KeyStore::open.
+    permissions::validate_private_file(&temporary, "protected-key temporary file")?;
+    let reopened = KeyStore::open(&state.path)?;
+    assert_eq!(
+        reopened.path_for(KeyKind::Endpoint, &reference),
+        destination
+    );
+    Ok(())
+}
+
+#[test]
 fn formatting_a_key_write_request_never_shows_its_secret() -> TestResult {
     // Synthetic secret bytes, distinctive in both decimal and hexadecimal.
     let secret = [0xa7_u8; 32];

@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -263,15 +263,7 @@ impl KeyStore {
     }
 
     fn write_temporary(path: &Path, secret: &[u8]) -> Result<(), StoreError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        permissions::protect_new_file(path, "protected-key temporary file")?;
+        let mut file = permissions::create_new_private_file(path, "protected-key temporary file")?;
         file.write_all(secret)?;
         file.sync_all()?;
         Ok(())

@@ -197,3 +197,26 @@ fn a_junction_is_refused_as_a_link_and_never_protected() -> Result<(), Box<dyn s
     std::fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn create_private_file_passes_validation_immediately_without_post_hoc_protect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("ma2a-acl-create-file-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base)?;
+    apply_windows_acl(&base, "test", PathKind::Directory)?;
+    let path = base.join("atomic.tmp");
+
+    let file = windows_acl::create_private_file(&path)?;
+    drop(file);
+
+    // No post-hoc protect step ran; the created file must already pass validation.
+    validate_private_file(&path, "test")?;
+    let duplicate = windows_acl::create_private_file(&path);
+    assert!(
+        matches!(duplicate, Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists),
+        "{duplicate:?}"
+    );
+    std::fs::remove_dir_all(&base)?;
+    Ok(())
+}

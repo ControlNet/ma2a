@@ -81,6 +81,34 @@ pub fn protect_private_file(path: &Path, target: &'static str) -> Result<(), Sto
     protect_new_file(path, target)
 }
 
+pub(crate) fn create_new_private_file(
+    path: &Path,
+    target: &'static str,
+) -> Result<fs::File, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        protect_new_file(path, target)?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        let file = windows_acl::create_private_file(path)?;
+        check_type(&file.metadata()?, target, PathKind::File)?;
+        if !windows_acl::is_private(&file).unwrap_or(false) {
+            return Err(StoreError::WindowsAcl {
+                operation: "validation",
+            });
+        }
+        Ok(file)
+    }
+}
+
 pub(crate) fn protect_new_file(path: &Path, target: &'static str) -> Result<(), StoreError> {
     refuse_symlink(path, target)?;
     protect_file(path, target)?;
