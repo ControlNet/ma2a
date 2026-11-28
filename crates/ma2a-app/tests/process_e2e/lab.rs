@@ -103,8 +103,9 @@ impl ProcessLab {
         (id, state): (&str, &str),
         inspect: impl Fn(&str) -> TestValue<Value>,
     ) -> TestValue<Value> {
-        // Longer than the QUIC idle timeout after which a caller abandons a crashed peer.
-        let deadline = Instant::now() + Duration::from_secs(45);
+        // Longer than the 30 s QUIC idle timeout plus iroh multipath path-idle failover (15 s)
+        // and keepalive reset headroom before a caller abandons a crashed peer.
+        let deadline = Instant::now() + Duration::from_secs(75);
         loop {
             // A daemon that just restarted may fail a first request on a stale connection.
             let inspected = match inspect(id) {
