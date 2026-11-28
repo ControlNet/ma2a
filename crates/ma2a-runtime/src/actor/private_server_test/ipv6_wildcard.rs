@@ -169,8 +169,7 @@ async fn forced_prospective_override_does_not_affect_native_probe() -> TestResul
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use crate::actor::relay_server::{
-        Ipv6WildcardMode, probe_proposed_ipv6_wildcard_mode,
-        probe_proposed_ipv6_wildcard_mode_with,
+        Ipv6WildcardMode, probe_proposed_ipv6_wildcard_mode, probe_proposed_ipv6_wildcard_mode_with,
     };
 
     let probe_addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, 8443).into();
@@ -187,7 +186,10 @@ async fn forced_prospective_override_does_not_affect_native_probe() -> TestResul
     let handle_native = runtime_native.handle();
     handle_forced.set_proposed_ipv6_only_override(Some(forced_only_v6));
 
-    assert_eq!(probe_proposed_ipv6_wildcard_mode(probe_addr), Some(native_mode));
+    assert_eq!(
+        probe_proposed_ipv6_wildcard_mode(probe_addr),
+        Some(native_mode)
+    );
     assert_eq!(
         probe_proposed_ipv6_wildcard_mode_with(probe_addr, Some(forced_only_v6)),
         Some(Ipv6WildcardMode::from_only_v6(forced_only_v6))
@@ -240,5 +242,56 @@ async fn forced_prospective_override_does_not_affect_native_probe() -> TestResul
 
     runtime_forced.shutdown().await?;
     runtime_native.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn ambiguous_ipv6_wildcard_probes_keep_working_relay_when_ipv4_replacement_fails()
+-> TestResult {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let (state, _config, runtime, space) =
+        super::same_port_deactivation::setup_space("ambiguous-wildcard-probes").await?;
+    let transport = super::tls_retry::write_tls_fixture(&state)?;
+    let handle = runtime.handle();
+    let ipv6_wildcard: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+    handle.set_relay_ipv6_only_probes(Some(crate::actor::maintenance::RelayIpv6Probes {
+        before: Some(true),
+        after: Some(false),
+    }));
+    handle
+        .set_relay_configuration(native_tls_config(space, ipv6_wildcard, transport.clone()))
+        .await?;
+    let bound = handle
+        .relay_status()
+        .await?
+        .private_listen_addr
+        .ok_or("missing bound private listener")?;
+    let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
+    #[cfg(windows)]
+    let occupied_v4 = Some(std::net::TcpListener::bind(ipv4_loopback)?);
+
+    assert!(
+        handle
+            .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport.clone()))
+            .await
+            .is_err()
+    );
+    assert_relay_state(&handle, (bound, ipv6_wildcard), true).await?;
+    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, bound.port())).await?);
+
+    #[cfg(windows)]
+    {
+        drop(occupied_v4);
+        handle
+            .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
+            .await?;
+        assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), false).await?;
+    }
+    #[cfg(not(windows))]
+    drop(transport);
+
+    runtime.shutdown().await?;
     Ok(())
 }

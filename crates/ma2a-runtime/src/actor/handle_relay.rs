@@ -39,6 +39,25 @@ impl RuntimeHandle {
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))?
     }
 
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn set_proposed_ipv6_only_override(&self, value: Option<bool>) {
+        *self
+            .proposed_ipv6_only_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+    }
+
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn set_relay_ipv6_only_probes(
+        &self,
+        probes: Option<super::maintenance::RelayIpv6Probes>,
+    ) {
+        *self
+            .relay_ipv6_only_probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probes;
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_relay_configuration(
         &self,

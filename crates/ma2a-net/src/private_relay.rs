@@ -49,6 +49,40 @@ impl PrivateRelayServer {
         access: PrivateRelayAccess,
         preloaded_tls: Option<LoadedRelayTls>,
     ) -> Result<Self, PrivateRelayServerError> {
+        Self::spawn_with_tls_and_probes(
+            config,
+            access,
+            (
+                preloaded_tls,
+                (probe_ipv6_wildcard_only_v6, probe_ipv6_wildcard_only_v6),
+            ),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    /// Test-only entrypoint with explicit before/after IPv6-only probes.
+    ///
+    /// # Errors
+    /// Returns [`PrivateRelayServerError`] when TLS loading or relay startup fails closed.
+    pub async fn spawn_with_probes_for_test(
+        config: &PrivateRelayProviderConfig,
+        access: PrivateRelayAccess,
+        (preloaded_tls, (before, after)): (Option<LoadedRelayTls>, (Option<bool>, Option<bool>)),
+    ) -> Result<Self, PrivateRelayServerError> {
+        Self::spawn_with_tls_and_probes(config, access, (preloaded_tls, (|| before, || after)))
+            .await
+    }
+
+    async fn spawn_with_tls_and_probes<B, A>(
+        config: &PrivateRelayProviderConfig,
+        access: PrivateRelayAccess,
+        (preloaded_tls, (probe_before, probe_after)): (Option<LoadedRelayTls>, (B, A)),
+    ) -> Result<Self, PrivateRelayServerError>
+    where
+        B: FnOnce() -> Option<bool>,
+        A: FnOnce() -> Option<bool>,
+    {
         let bind_addr = canonical_socket_addr(config.listen_addr());
         let (relay, native_tls) = match config.transport() {
             PrivateRelayTransport::NativeTls(tls) => {
@@ -81,11 +115,7 @@ impl PrivateRelayServer {
         let mut server_config = ServerConfig::default();
         server_config.relay = Some(relay);
         let wildcard_v6 = matches!(bind_addr.ip(), IpAddr::V6(v6) if v6.is_unspecified());
-        let before_only_v6 = if wildcard_v6 {
-            probe_ipv6_wildcard_only_v6()
-        } else {
-            None
-        };
+        let before_only_v6 = if wildcard_v6 { probe_before() } else { None };
         let server = Server::spawn(server_config)
             .await
             .map_err(PrivateRelayServerError::Spawn)?;
@@ -100,18 +130,9 @@ impl PrivateRelayServer {
             server.http_addr()
         }
         .ok_or(PrivateRelayServerError::MissingListener)?;
-        let ipv6_only = if wildcard_v6 {
-            let after_only_v6 = probe_ipv6_wildcard_only_v6();
-            match (before_only_v6, after_only_v6) {
-                (Some(before), Some(after)) if before == after => Some(before),
-                _ => Some(
-                    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, listen_addr.port()))
-                        .is_ok(),
-                ),
-            }
-        } else {
-            None
-        };
+        let ipv6_only = wildcard_v6
+            .then(|| resolve_ipv6_wildcard_only_v6(before_only_v6, probe_after()))
+            .flatten();
         let pending_disconnects = PendingDisconnects::spawn(access.clone(), clients.clone());
         Ok(Self {
             configuration: config.clone(),
@@ -174,6 +195,13 @@ pub const fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
             None => SocketAddr::V6(v6),
         },
         SocketAddr::V4(_) => addr,
+    }
+}
+
+const fn resolve_ipv6_wildcard_only_v6(before: Option<bool>, after: Option<bool>) -> Option<bool> {
+    match (before, after) {
+        (Some(before), Some(after)) if before == after => Some(before),
+        _ => None,
     }
 }
 

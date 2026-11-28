@@ -30,8 +30,17 @@ pub(crate) struct Maintenance {
     pub(crate) relay_map_apply_attempts: usize,
     #[cfg(test)]
     pub(crate) control_round_gate: std::sync::Arc<std::sync::Mutex<Option<ControlRoundGate>>>,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) relay_ipv6_only_probes: std::sync::Arc<std::sync::Mutex<Option<RelayIpv6Probes>>>,
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RelayIpv6Probes {
+    pub(crate) before: Option<bool>,
+    pub(crate) after: Option<bool>,
 }
 
 #[cfg(test)]

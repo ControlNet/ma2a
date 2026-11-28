@@ -65,3 +65,40 @@ fn canonical_socket_addr_preserves_native_ipv6_scope_and_flow_info() -> TestResu
     assert_eq!(super::super::canonical_socket_addr(ipv4), ipv4);
     Ok(())
 }
+
+#[tokio::test]
+async fn mismatched_ipv6_wildcard_probes_do_not_infer_dual_stack_from_ipv4_occupant() -> TestResult
+{
+    let directory = std::env::temp_dir().join(format!(
+        "ma2a-private-relay-mismatched-probes-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory)?;
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let (cert_path, key_path) = (directory.join("cert.pem"), directory.join("key.pem"));
+    std::fs::write(&cert_path, generated.cert.pem())?;
+    std::fs::write(&key_path, generated.signing_key.serialize_pem())?;
+    ma2a_store::protect_private_file(&key_path, "test relay key")?;
+    let space = ma2a_core::SpaceId::derive(b"private-relay-mismatched-probes");
+    let config = PrivateRelayProviderConfig::new(
+        PrivateRelayProviderLocation::new(
+            (Ipv6Addr::UNSPECIFIED, 0).into(),
+            "https://localhost".parse::<RelayUrl>()?,
+        ),
+        vec![space],
+        PrivateRelayTransport::NativeTls(crate::NativeRelayTlsConfig::new(cert_path, key_path)),
+    )?;
+    let access =
+        PrivateRelayAccess::new(SecretKey::from_bytes(&[0x79; 32]).public().into(), &[space]);
+
+    let server = PrivateRelayServer::spawn_with_probes_for_test(
+        &config,
+        access,
+        (None, (Some(true), Some(false))),
+    )
+    .await?;
+    assert_eq!(server.listener_ipv6_only(), None);
+    server.shutdown().await?;
+    let _cleanup = std::fs::remove_dir_all(&directory);
+    Ok(())
+}

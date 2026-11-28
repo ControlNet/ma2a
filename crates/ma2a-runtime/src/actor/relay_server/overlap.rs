@@ -32,8 +32,8 @@ impl ListenerEndpoint {
         }
     }
 
-    const fn is_dual_stack(self) -> bool {
-        !matches!(self.ipv6_wildcard, Some(Ipv6WildcardMode::Ipv6Only))
+    const fn is_known_dual_stack(self) -> bool {
+        matches!(self.ipv6_wildcard, Some(Ipv6WildcardMode::DualStack))
     }
 }
 
@@ -59,16 +59,16 @@ pub(crate) fn probe_proposed_ipv6_wildcard_mode(addr: SocketAddr) -> Option<Ipv6
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 pub(crate) fn probe_proposed_ipv6_wildcard_mode_with(
     addr: SocketAddr,
     override_only_v6: Option<bool>,
 ) -> Option<Ipv6WildcardMode> {
     match addr.ip().to_canonical() {
-        IpAddr::V6(v6) if v6.is_unspecified() => match override_only_v6 {
-            Some(only_v6) => Some(Ipv6WildcardMode::from_only_v6(only_v6)),
-            None => probe_proposed_ipv6_wildcard_mode(addr),
-        },
+        IpAddr::V6(v6) if v6.is_unspecified() => override_only_v6.map_or_else(
+            || probe_proposed_ipv6_wildcard_mode(addr),
+            |only_v6| Some(Ipv6WildcardMode::from_only_v6(only_v6)),
+        ),
         _ => None,
     }
 }
@@ -84,8 +84,8 @@ pub(crate) fn listeners_conflict(bound: ListenerEndpoint, desired: ListenerEndpo
     ) {
         (a, b) if a == b => true,
         (V6(a), V6(b)) => a.is_unspecified() || b.is_unspecified(),
-        (V6(v6), V4(_)) => v6.is_unspecified() && bound.is_dual_stack(),
-        (V4(_), V6(v6)) => v6.is_unspecified() && desired.is_dual_stack(),
+        (V6(v6), V4(_)) => v6.is_unspecified() && bound.is_known_dual_stack(),
+        (V4(_), V6(v6)) => v6.is_unspecified() && desired.is_known_dual_stack(),
         (V4(a), V4(b)) => a.is_unspecified() || b.is_unspecified(),
     }
 }
@@ -187,5 +187,9 @@ mod tests {
             probe_proposed_ipv6_wildcard_mode(addr("127.0.0.1:8443")),
             None
         );
+        assert!(!listeners_conflict(
+            ListenerEndpoint::new(addr("[::]:8443"), None),
+            ListenerEndpoint::new(addr("127.0.0.1:8443"), None),
+        ));
     }
 }

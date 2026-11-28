@@ -11,7 +11,7 @@ use crate::{
 };
 use ma2a_store::{Repository, StoreConfig, StoreError};
 
-async fn setup_space(
+pub(super) async fn setup_space(
     name: &str,
 ) -> Result<
     (TempState, StoreConfig, Runtime, ma2a_core::SpaceId),

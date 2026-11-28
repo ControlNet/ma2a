@@ -6,7 +6,7 @@ use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
 };
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 pub(crate) use overlap::probe_proposed_ipv6_wildcard_mode_with;
 pub(crate) use overlap::{
     Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
@@ -102,7 +102,7 @@ impl Actor {
                         old.listen_addr(),
                         old.listener_ipv6_only().map(Ipv6WildcardMode::from_only_v6),
                     );
-                    #[cfg(test)]
+                    #[cfg(all(test, any(target_os = "linux", windows)))]
                     let proposed_mode = probe_proposed_ipv6_wildcard_mode_with(
                         new.listen_addr(),
                         *self
@@ -111,7 +111,7 @@ impl Actor {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
                     );
-                    #[cfg(not(test))]
+                    #[cfg(not(all(test, any(target_os = "linux", windows))))]
                     let proposed_mode = probe_proposed_ipv6_wildcard_mode(new.listen_addr());
                     let proposed = ListenerEndpoint::new(new.listen_addr(), proposed_mode);
                     listeners_conflict(bound, proposed)
@@ -148,9 +148,28 @@ impl Actor {
                 .relay_authorizations(self.state.endpoint_id)
                 .await?,
         );
-        PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls)
-            .await
-            .map_err(|error| RuntimeError::new(RuntimeErrorKind::PrivateRelay(error)))
+        #[cfg(all(test, any(target_os = "linux", windows)))]
+        let spawned = {
+            let probes = *self
+                .maintenance
+                .relay_ipv6_only_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match probes {
+                Some(probes) => {
+                    PrivateRelayServer::spawn_with_probes_for_test(
+                        provider,
+                        access,
+                        (preloaded_tls, (probes.before, probes.after)),
+                    )
+                    .await
+                }
+                None => PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls).await,
+            }
+        };
+        #[cfg(not(all(test, any(target_os = "linux", windows))))]
+        let spawned = PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls).await;
+        spawned.map_err(|error| RuntimeError::new(RuntimeErrorKind::PrivateRelay(error)))
     }
 
     async fn stop_private_relay(&mut self) -> Result<(), RuntimeError> {
