@@ -138,6 +138,10 @@ impl Helpers {
     /// it is empty, but only what a download made: an operator's own directory, its own lock
     /// directory, and its own file named like the marker are kept as they are.
     pub(super) fn tidy(self) {
+        self.tidy_with(|| {});
+    }
+
+    fn tidy_with(self, before_remove_dir: impl FnOnce()) {
         let Self {
             parent: (parent, _),
             directory,
@@ -168,11 +172,29 @@ impl Helpers {
         if directory.remove_file(created).is_err() {
             return;
         }
+        #[cfg(not(unix))]
+        let expected_id = directory.id().ok();
         // The held directory cannot be removed on Windows while it is pinned.
+        #[cfg(not(unix))]
         drop(directory);
+        before_remove_dir();
         if parent.remove_dir(OsStr::new(PRIVATE_DIRECTORY)).is_err() {
-            // Another download still keeps files there; its end tidies instead.
-            if let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY)) {
+            // Another download still keeps files there; its end tidies instead, provided
+            // the path still names the same private directory we held.
+            #[cfg(unix)]
+            if parent
+                .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
+                .unwrap_or(false)
+                && directory.is_private().unwrap_or(false)
+            {
+                let _marked = mark(&directory);
+            }
+            #[cfg(not(unix))]
+            if let Some(expected_id) = expected_id
+                && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
+                && directory.id().ok() == Some(expected_id)
+                && directory.is_private().unwrap_or(false)
+            {
                 let _marked = mark(&directory);
             }
         }
@@ -200,3 +222,7 @@ fn is_marked(directory: &Anchor) -> bool {
         })
         .is_ok_and(|_| content == CREATED_CONTENT)
 }
+
+#[cfg(all(test, unix))]
+#[path = "helpers_tests.rs"]
+mod tests;

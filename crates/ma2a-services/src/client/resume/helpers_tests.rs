@@ -1,0 +1,115 @@
+use std::{
+    ffi::OsStr,
+    fs::Permissions,
+    io,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use super::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> io::Result<Self> {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ma2a-tidy-{label}-{}-{id}", std::process::id()));
+        let _removed = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn replaced_non_private_directory_is_not_marked_by_tidy() -> TestResult {
+    let dir = TempDir::new("replaced-non-private")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+
+    helpers.tidy_with(|| {
+        let _removed = std::fs::remove_dir(&private);
+        let _created = std::fs::create_dir(&private);
+        let _perms = std::fs::set_permissions(&private, Permissions::from_mode(0o755));
+        let _written = std::fs::write(private.join("sentinel"), b"keep");
+    });
+
+    assert!(
+        !private.join(CREATED).exists(),
+        "tidy must not write created marker into a replaced non-private directory"
+    );
+    assert_eq!(std::fs::read(private.join("sentinel"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn replaced_private_directory_is_not_marked_by_tidy() -> TestResult {
+    let dir = TempDir::new("replaced-private")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+
+    helpers.tidy_with(|| {
+        let _removed = std::fs::remove_dir(&private);
+        let _created = std::fs::create_dir(&private);
+        let _perms = std::fs::set_permissions(&private, Permissions::from_mode(0o700));
+        let _written = std::fs::write(private.join("sentinel"), b"keep");
+    });
+
+    assert!(
+        !private.join(CREATED).exists(),
+        "tidy must not write created marker into a different directory"
+    );
+    assert_eq!(std::fs::read(private.join("sentinel"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn directory_made_non_private_before_remove_is_not_marked_by_tidy() -> TestResult {
+    let dir = TempDir::new("made-non-private")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+
+    helpers.tidy_with(|| {
+        let _perms = std::fs::set_permissions(&private, Permissions::from_mode(0o755));
+        let _written = std::fs::write(private.join("sentinel"), b"keep");
+    });
+
+    assert!(
+        !private.join(CREATED).exists(),
+        "tidy must not write created marker into a directory that is no longer private"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
+    let dir = TempDir::new("same-private")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+
+    helpers.tidy_with(|| {
+        let _written = std::fs::write(private.join("sentinel"), b"keep");
+    });
+
+    assert_eq!(std::fs::read(private.join(CREATED))?, CREATED_CONTENT);
+    Ok(())
+}
