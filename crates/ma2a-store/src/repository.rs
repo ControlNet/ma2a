@@ -8,6 +8,9 @@ use crate::{
 };
 use ma2a_core::{SignedSpaceGenesisV1, SpaceChain};
 
+#[cfg(test)]
+mod tests;
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Synchronous `SQLite` repository intended for a dedicated blocking owner.
@@ -24,27 +27,37 @@ impl Repository {
     /// Returns [`StoreError`] when filesystem protections, database setup,
     /// migration, schema validation, or protected-key references are invalid.
     pub fn open(config: &StoreConfig) -> Result<Self, StoreError> {
+        Self::open_with_after_open(config, |_| Ok(()))
+    }
+
+    fn open_with_after_open(
+        config: &StoreConfig,
+        after_sqlite_open: impl FnOnce(&std::path::Path) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
         let key_store = KeyStore::open(config.state_dir())?;
         let database_path = config.database_path();
         // `exists` follows a dangling symlink to "missing", and SQLite would then create its
         // target; anything at this name, a link included, must pass validation first.
         match std::fs::symlink_metadata(&database_path) {
             Ok(_) => permissions::validate_private_file(&database_path, "SQLite database")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match permissions::create_new_private_file(&database_path, "SQLite database") {
+                    Ok(file) => drop(file),
+                    Err(StoreError::Io(error))
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        permissions::validate_private_file(&database_path, "SQLite database")?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Err(error) => return Err(error.into()),
         }
         let mut connection = Connection::open_with_flags(
             &database_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        if !database_path.exists() {
-            return Err(StoreError::SchemaMismatch {
-                detail: "SQLite did not create the database file",
-            });
-        }
-        permissions::protect_new_file(&database_path, "SQLite database")?;
+        after_sqlite_open(&database_path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let version = migrations::current_version(&connection)?;
