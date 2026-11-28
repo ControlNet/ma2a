@@ -82,13 +82,29 @@ impl ControlRoundRunner {
         DialFuture: Future<Output = Result<Vec<u8>, DialError>> + Send + 'static,
         DialError: Send + 'static,
     {
-        let mut progress = RoundProgress::default();
-        let deadline = tokio::time::sleep(CONTROL_ROUND_DEADLINE);
-        tokio::pin!(deadline);
-        match self
-            .run_within_deadline((request, dial), (&mut progress, deadline))
+        self.run_with_dialer_deadline((request, CONTROL_ROUND_DEADLINE), dial)
             .await
-        {
+    }
+
+    async fn run_with_dialer_deadline<Dial, DialFuture, DialError>(
+        self,
+        (request, timeout): (ControlRoundRequest, std::time::Duration),
+        dial: Dial,
+    ) -> Result<Option<ControlRoundOutcome>, ControlFailure>
+    where
+        Dial: Fn(ma2a_core::EndpointId, Vec<u8>) -> DialFuture + Clone + Send + 'static,
+        DialFuture: Future<Output = Result<Vec<u8>, DialError>> + Send + 'static,
+        DialError: Send + 'static,
+    {
+        let mut progress = RoundProgress::default();
+        let mut dials = JoinSet::new();
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        let result = self
+            .run_within_deadline((request, dial), (&mut progress, &mut dials, deadline))
+            .await;
+        dials.shutdown().await;
+        match result {
             Ok(outcome) => Ok(outcome),
             Err(failure) => progress.finish_error(failure),
         }
@@ -97,7 +113,11 @@ impl ControlRoundRunner {
     async fn run_within_deadline<Dial, DialFuture, DialError>(
         mut self,
         (request, dial): (ControlRoundRequest, Dial),
-        (progress, mut deadline): (&mut RoundProgress, std::pin::Pin<&mut tokio::time::Sleep>),
+        (progress, dials, mut deadline): (
+            &mut RoundProgress,
+            &mut JoinSet<dials::DialOutcome<DialError>>,
+            std::pin::Pin<&mut tokio::time::Sleep>,
+        ),
     ) -> Result<Option<ControlRoundOutcome>, ControlFailure>
     where
         Dial: Fn(ma2a_core::EndpointId, Vec<u8>) -> DialFuture + Clone + Send + 'static,
@@ -125,15 +145,10 @@ impl ControlRoundRunner {
         }
         let mut pending = DialQueue::new(prepared.peers);
         let had_peers = !pending.is_empty();
-        let mut dials = JoinSet::new();
         let mut synchronized_peers = BTreeSet::new();
         while !pending.is_empty() || !dials.is_empty() {
             ensure_before_deadline(&mut deadline).await?;
-            spawn_control_dials(
-                (&mut pending, &progress.dialed_peers),
-                &mut dials,
-                dial.clone(),
-            );
+            spawn_control_dials((&mut pending, &progress.dialed_peers), dials, dial.clone());
             let Some(joined) = run_before_deadline(&mut deadline, dials.join_next()).await? else {
                 break;
             };
@@ -164,7 +179,7 @@ impl ControlRoundRunner {
             .await??;
             // Cancel a still-queued apply at the deadline, or await its receipt if the Store
             // already started applying it so any committed transaction reaches Runtime state.
-            let applied = await_store_apply_receipt(&mut deadline, &mut dials, admitted).await?;
+            let applied = await_store_apply_receipt(&mut deadline, dials, admitted).await?;
             // A response this peer got wrong, such as one answering another request's Spaces,
             // fails that request only; a local failure still ends the round.
             match applied {
