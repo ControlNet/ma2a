@@ -82,6 +82,15 @@ jobs:
       - name: Check native relay TLS natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-net --test relay_tls
+      - name: Check Web UI listener replacement natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-runtime --test web_binding
+      - name: Check Web UI and private relay listener overlap natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-runtime --lib -- actor::relay_server::overlap actor::private_server_test::ipv6_wildcard web::lifecycle::tests
+      - name: Check private relay listener binding natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-net --lib private_relay::tests
 
   quality:
     runs-on: ubuntu-latest
