@@ -60,6 +60,7 @@ fn channel_bytes(frames: &[Frame], wanted: Channel) -> TestResult<Vec<u8>> {
 }
 
 /// Returns whether a process is gone or only a zombie awaiting its new parent.
+#[cfg(target_os = "linux")]
 fn is_dead(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
         stat.rsplit(')')
@@ -157,6 +158,7 @@ async fn a_timeout_kills_the_child() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancellation_kills_the_whole_process_group() -> TestResult {
     let request = ExecRequest::new(script("sleep 30 & echo $!; wait")?, false, 60_000)?;
@@ -223,6 +225,7 @@ async fn a_caller_that_closes_its_stream_before_its_end_of_input_cancels_the_run
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_background_child_does_not_outlive_its_exec() -> TestResult {
     let request = ExecRequest::new(script("sleep 30 >/dev/null 2>&1 & echo $!")?, false, 60_000)?;

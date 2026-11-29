@@ -552,6 +552,7 @@ async fn a_peer_lost_or_speaking_no_frames_during_the_proof_is_never_a_cancel() 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pipes_a_grandchild_keeps_open_are_drained_once_and_never_logged_after_the_end()
 -> TestResult {
@@ -709,6 +710,7 @@ async fn a_writing_attachment_detaches_during_a_write_and_frees_the_lease() -> T
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stdin_write_waiting_on_a_pipe_a_grandchild_keeps_ends_with_the_child() -> TestResult {
     // Given: a child that leaves a grandchild in its own session holding its stdin without
