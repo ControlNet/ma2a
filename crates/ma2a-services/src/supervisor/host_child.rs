@@ -1,6 +1,6 @@
 //! The lifecycle of one supervised child: two-phase start, output, signals, and its end.
 
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use ma2a_core::service::{ProcessSignal, ServiceError, Termination};
 use tokio::sync::{mpsc, oneshot};
@@ -88,48 +88,25 @@ async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, LogPumps)> {
         .program()
         .ok_or(ServiceError::SpawnFailed)
         .and_then(|program| process::command(program, spec));
-    let Ok(mut command) = command else {
+    let Ok(command) = command else {
         shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
         return None;
     };
-    command.stdin(if shared.start.stdin() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    #[cfg(windows)]
-    let (stdout, stderr) = {
-        let Ok((out_read, out_write)) = process::pipe_windows::output_pipe().await else {
-            shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
-            return None;
-        };
-        let Ok((err_read, err_write)) = process::pipe_windows::output_pipe().await else {
-            shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
-            return None;
-        };
-        command.stdout(out_write).stderr(err_write);
-        (Some(out_read), Some(err_read))
-    };
-    #[cfg(not(windows))]
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let Ok(mut child) = command.spawn() else {
+    let Ok((spawned, pipes)) = process::spawn(command, shared.start.stdin()).await else {
         shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
         return None;
     };
-    drop(command);
-    #[cfg(not(windows))]
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    if let Some(stdin) = child.stdin.take()
+    if let Some(stdin) = pipes.stdin
         && let Ok(mut slot) = shared.stdin.try_lock()
     {
         *slot = Some(stdin);
     }
-    let pid = child.id().unwrap_or(0);
+    let pid = spawned.child.id().unwrap_or(0);
     shared
         .record(SupervisorStatus::Running(pid, now_ms()))
         .await;
-    let pumps = shared.log_pumps(stdout, stderr);
-    Some((Spawned::new(child), pumps))
+    let pumps = shared.log_pumps(pipes.stdout, pipes.stderr);
+    Some((spawned, pumps))
 }
 
 /// Serves requests while the child runs, then records how it ended.

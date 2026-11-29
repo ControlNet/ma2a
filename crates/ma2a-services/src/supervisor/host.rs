@@ -13,7 +13,6 @@ use std::{
 use ma2a_core::service::{Channel, LogWindow, ProcessSignal, ProcessStart, ServiceError};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
-    process::ChildStdin,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -25,6 +24,7 @@ use super::{
     proof::Credentials,
     status::{self, SupervisorStatus},
 };
+use crate::process::StdinWriter;
 
 /// How long connected daemons may keep reading after the child ended.
 const LINGER: Duration = Duration::from_secs(5);
@@ -97,7 +97,7 @@ pub(super) struct Shared {
     pub(super) status: watch::Sender<SupervisorStatus>,
     pub(super) log: Arc<Mutex<LogWriter>>,
     pub(super) output: watch::Sender<LogWindow>,
-    pub(super) stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    pub(super) stdin: tokio::sync::Mutex<Option<StdinWriter>>,
     pub(super) writer: AtomicBool,
     pub(super) requests: mpsc::Sender<Lifecycle>,
     pub(super) connections: AtomicUsize,

@@ -9,7 +9,6 @@ use ma2a_core::service::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
-    process::ChildStdin,
     sync::oneshot,
     time::Instant,
 };
@@ -41,39 +40,13 @@ where
     let Some(program) = request.spec().program() else {
         return reply::reject(writer, ServiceError::InvalidInput).await;
     };
-    let mut command = match process::command(program, request.spec()) {
+    let command = match process::command(program, request.spec()) {
         Ok(command) => command,
         Err(error) => return reply::reject(writer, error).await,
     };
-    command.stdin(if request.stdin() {
-        std::process::Stdio::piped()
-    } else {
-        std::process::Stdio::null()
-    });
-    #[cfg(windows)]
-    let (stdout, stderr) = {
-        let Ok((out_read, out_write)) = process::pipe_windows::output_pipe().await else {
-            return reply::reject(writer, ServiceError::SpawnFailed).await;
-        };
-        let Ok((err_read, err_write)) = process::pipe_windows::output_pipe().await else {
-            return reply::reject(writer, ServiceError::SpawnFailed).await;
-        };
-        command.stdout(out_write).stderr(err_write);
-        (Some(out_read), Some(err_read))
-    };
-    #[cfg(not(windows))]
-    command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let spawned = command.spawn();
-    drop(command);
-    let Ok(mut child) = spawned else {
+    let Ok((mut child, pipes)) = process::spawn(command, request.stdin()).await else {
         return reply::reject(writer, ServiceError::SpawnFailed).await;
     };
-    #[cfg(not(windows))]
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let stdin = child.stdin.take();
-    let mut child = process::Spawned::new(child);
     if let Err(error) = reply::accept(writer, &EMPTY_ACCEPT, shutdown).await {
         child.kill_all();
         let _reaped = child.child.wait().await;
@@ -85,9 +58,12 @@ where
     };
     let (cancel, cancelled) = oneshot::channel();
     let (done, finished) = oneshot::channel();
-    let output = run::Output { stdout, stderr };
+    let output = run::Output {
+        stdout: pipes.stdout,
+        stderr: pipes.stderr,
+    };
     let (input_bytes, run) = tokio::join!(
-        inbound(reader, stdin, (cancel, finished)),
+        inbound(reader, pipes.stdin, (cancel, finished)),
         run::outbound(((&mut child, output), writer), (limits, cancelled), done),
     );
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -117,7 +93,7 @@ pub(crate) const fn reason_error(reason: EndReason) -> Option<ServiceError> {
 /// `cancel`, also while a write waits for a child that does not read its stdin.
 async fn inbound<R: AsyncRead + Unpin>(
     reader: &mut FrameReader<R>,
-    mut stdin: Option<ChildStdin>,
+    mut stdin: Option<process::StdinWriter>,
     (cancel, mut finished): (oneshot::Sender<ServiceError>, oneshot::Receiver<()>),
 ) -> u64 {
     let mut reader = Input::new(reader);

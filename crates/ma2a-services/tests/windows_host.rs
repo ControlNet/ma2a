@@ -11,8 +11,8 @@ use std::{
 };
 
 use ma2a_core::service::{
-    Channel as DataChannel, EndReason, ExecRequest, FrameKind, LogFrom, ProcessId, ProcessResult,
-    ProcessSpec, ProcessStart, ServiceError, Termination,
+    Channel as DataChannel, EndReason, ExecRequest, FrameKind, LogFrom, MAX_DATA_CHUNK_LEN,
+    ProcessId, ProcessResult, ProcessSpec, ProcessStart, ServiceError, Termination,
 };
 use ma2a_services::{
     OperationEnd, serve_exec,
@@ -375,5 +375,216 @@ fn exec_exits_and_frees_blocking_pool_while_descendant_holds_output_pipes() -> T
     );
     drop(guard);
     exec_thread.join().map_err(|_| "exec thread panicked")?;
+    Ok(())
+}
+
+async fn drive_pending_stdin_then_exit(
+    launch: &Launch,
+    marker: &std::path::Path,
+    guard: &mut KillPidOnDrop,
+) -> TestResult<SupervisorStatus> {
+    let (mut go, go_writer) = open(launch, SupervisorRequest::Go).await?;
+    assert_eq!(go.expect().await?.kind(), FrameKind::Outcome);
+    drop((go, go_writer));
+
+    let (mut attach, attach_writer) =
+        open(launch, SupervisorRequest::Attach(LogFrom::Start, false)).await?;
+    assert_eq!(attach.expect().await?.kind(), FrameKind::Accept);
+    let mut stdout = Vec::new();
+    let descendant_pid = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = attach.expect().await?;
+            if frame.kind() == FrameKind::Data
+                && let (DataChannel::Output, bytes) = frame.data()?
+            {
+                stdout.extend_from_slice(bytes);
+                if let Some(pid) = parse_descendant_pid(&stdout) {
+                    return TestResult::Ok(pid);
+                }
+            }
+        }
+    })
+    .await??;
+    guard.0 = Some(descendant_pid);
+
+    let (mut stdin_reader, mut stdin_writer) =
+        open(launch, SupervisorRequest::Stdin(false)).await?;
+    assert_eq!(stdin_reader.expect().await?.kind(), FrameKind::Accept);
+    let chunk = vec![b'x'; MAX_DATA_CHUNK_LEN];
+    for _ in 0..4 {
+        stdin_writer.data(DataChannel::Input, &chunk).await?;
+    }
+    stdin_writer.flush().await?;
+
+    let mut saw_busy = false;
+    for _ in 0..50 {
+        let (mut probe_reader, _probe_writer) =
+            open(launch, SupervisorRequest::Stdin(false)).await?;
+        let frame = probe_reader.expect().await?;
+        if frame.kind() == FrameKind::Reject
+            && frame.rejection().ok() == Some(ServiceError::WriterBusy)
+        {
+            saw_busy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_busy, "expected pending stdin write to hold the lease");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    std::fs::write(marker, b"exit")?;
+    let final_status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = attach.expect().await?;
+            if frame.kind() == FrameKind::Outcome {
+                return TestResult::Ok(SupervisorStatus::from_bytes(frame.payload())?);
+            }
+        }
+    })
+    .await??;
+    drop((attach, attach_writer, stdin_reader, stdin_writer));
+    Ok(final_status)
+}
+
+#[test]
+fn supervisor_exits_while_descendant_holds_stdin_and_write_is_pending() -> TestResult {
+    // Given: a child with stdin enabled that launches an idle background descendant inheriting
+    // stdin, waits for a marker file without reading stdin, and exits 0.
+    let root = TempRoot::new("win-descendant-stdin")?;
+    let marker = root.path().join("exit.marker");
+    let script = "$psi = New-Object System.Diagnostics.ProcessStartInfo; \
+        $psi.FileName = 'powershell.exe'; \
+        $psi.Arguments = '-NoProfile -Command Start-Sleep 60'; \
+        $psi.UseShellExecute = $false; \
+        $p = [System.Diagnostics.Process]::Start($psi); \
+        [Console]::Out.WriteLine(\"DESC=$($p.Id)\"); [Console]::Out.Flush(); \
+        while (-not (Test-Path -LiteralPath $env:MA2A_EXIT_MARKER)) { \
+            Start-Sleep -Milliseconds 20 \
+        }";
+    let spec = ProcessSpec::new(
+        Some("powershell".to_owned()),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ],
+        None,
+    )?
+    .with_env(
+        "MA2A_EXIT_MARKER".to_owned(),
+        marker.to_str().ok_or("marker path")?.to_owned(),
+    )?;
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret)?;
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)?;
+    let launch = Launch {
+        credentials: Credentials::new(ProcessId::random()?, secret),
+        directory: root.path().join("process"),
+        address: SupervisorAddress::new(format!("ma2a-test-{:016x}", u64::from_le_bytes(nonce))),
+        start: ProcessStart::new(spec, true, 1_048_576)?,
+    };
+
+    let supervisor_launch = launch.clone();
+    let (done_tx, done_rx) = std_mpsc::channel::<std::io::Result<()>>();
+    let supervisor_thread = std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                let outcome = runtime.block_on(supervise(supervisor_launch));
+                drop(runtime);
+                outcome
+            });
+        let _sent = done_tx.send(result);
+    });
+
+    let mut guard = KillPidOnDrop(None);
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let recorded_after_attach =
+        client_rt.block_on(drive_pending_stdin_then_exit(&launch, &marker, &mut guard))?;
+    drop(client_rt);
+
+    // Then: Ended is recorded and the supervisor runtime exits within linger while the descendant
+    // still holds stdin.
+    assert!(
+        matches!(
+            recorded_after_attach,
+            SupervisorStatus::Ended(Termination::Exited(0), EndCause::Exited, _)
+        ),
+        "unexpected final status: {recorded_after_attach:?}"
+    );
+    assert_eq!(
+        status::read(&launch.directory)?,
+        Some(recorded_after_attach)
+    );
+    let shutdown_start = Instant::now();
+    let shutdown_result = done_rx.recv_timeout(Duration::from_secs(15)).map_err(|_| {
+        format!(
+            "supervisor runtime hung for {:?} while descendant {:?} held stdin pipe",
+            shutdown_start.elapsed(),
+            guard.0
+        )
+    })?;
+    shutdown_result?;
+    let descendant_pid = guard.0.ok_or("missing descendant pid")?;
+    assert!(
+        process_alive(descendant_pid)?,
+        "descendant {descendant_pid} should still be alive when supervisor exits"
+    );
+    drop(guard);
+    supervisor_thread
+        .join()
+        .map_err(|_| "supervisor thread panicked")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapped_stdin_delivers_input_until_close_on_windows() -> TestResult {
+    let script = "$line = [Console]::In.ReadToEnd(); [Console]::Out.Write(\"GOT:$line\"); [Console]::Out.Flush()";
+    let root = TempRoot::new("win-stdin-echo")?;
+    let (launch, task) = supervised(&root, ("powershell", &["-NoProfile", "-Command", script]))?;
+    let (mut go, _go) = open(&launch, SupervisorRequest::Go).await?;
+    assert_eq!(go.expect().await?.kind(), FrameKind::Outcome);
+
+    let (mut attach, attach_writer) =
+        open(&launch, SupervisorRequest::Attach(LogFrom::Start, false)).await?;
+    assert_eq!(attach.expect().await?.kind(), FrameKind::Accept);
+
+    let (mut reader, mut writer) = open(&launch, SupervisorRequest::Stdin(true)).await?;
+    assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
+    writer.data(DataChannel::Input, b"hello-win").await?;
+    writer.end(DataChannel::Input).await?;
+    writer.flush().await?;
+    assert_eq!(reader.expect().await?.kind(), FrameKind::Outcome);
+
+    let mut stdout = Vec::new();
+    let final_status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = attach.expect().await?;
+            match frame.kind() {
+                FrameKind::Data => {
+                    if let (DataChannel::Output, bytes) = frame.data()? {
+                        stdout.extend_from_slice(bytes);
+                    }
+                }
+                FrameKind::Outcome => {
+                    return TestResult::Ok(SupervisorStatus::from_bytes(frame.payload())?);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    assert!(matches!(
+        final_status,
+        SupervisorStatus::Ended(Termination::Exited(0), EndCause::Exited, _)
+    ));
+    assert_eq!(String::from_utf8_lossy(&stdout), "GOT:hello-win");
+    drop((attach, attach_writer, reader, writer));
+    tokio::time::timeout(GO_DEADLINE + Duration::from_secs(20), task).await???;
     Ok(())
 }
