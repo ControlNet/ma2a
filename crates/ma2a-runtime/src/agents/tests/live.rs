@@ -54,6 +54,7 @@ impl Live {
         }
         #[cfg(windows)]
         ma2a_store::protect_private_directory(&dir, "test state directory")?;
+        let dir = std::fs::canonicalize(&dir)?;
         let config = StoreConfig::new(&dir);
         let backend = StoreBackend::open(&config)?;
         let (sender, receiver) = mpsc::channel(STORE_CAPACITY);
@@ -1796,5 +1797,182 @@ async fn complete_result_in_tail_before_unreadable_segment_is_persisted_and_conc
     assert!(!instance.is_live());
     assert_eq!(next.generation, generation + 1);
     assert!(next.is_live());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_artifact_frames(
+    manager: &AgentManager,
+    task: AgentTaskId,
+    name: &str,
+) -> TestResult<Vec<ma2a_services::Frame>> {
+    let (caller, host) = tokio::io::duplex(1 << 16);
+    let (caller_read, _caller_write) = tokio::io::split(caller);
+    let mut caller_reader = FrameReader::new(caller_read);
+    let (host_read, host_write) = tokio::io::split(host);
+    let (mut host_reader, mut host_writer) =
+        (FrameReader::new(host_read), FrameWriter::new(host_write));
+    let stop = CancellationToken::new();
+    let operation = ((None, None), (task, name.to_owned()), (0, None));
+    let served = async move {
+        let report = manager
+            .serve_artifact((operation, &stop), (&mut host_reader, &mut host_writer))
+            .await;
+        drop((host_reader, host_writer));
+        report
+    };
+    let reading = async {
+        let mut frames = Vec::new();
+        while let Some(frame) = caller_reader.next().await? {
+            frames.push(frame);
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(frames)
+    };
+    let (_report, frames) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(served, reading)
+    })
+    .await?;
+    frames
+}
+
+#[cfg(unix)]
+fn record_queued_artifact(
+    config: &StoreConfig,
+    creator: ma2a_core::EndpointId,
+    artifact: &ma2a_core::service::ArtifactRef,
+) -> TestResult<AgentTaskId> {
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let agent = AgentId::new("helper")?;
+    let mut repository = Repository::open(config)?;
+    let spec = ProcessSpec::new(Some("/bin/true".to_owned()), Vec::new(), None)?;
+    let definition = AgentDefinition {
+        id: agent.clone(),
+        description: String::new(),
+        start: ProcessStart::new(spec, true, MAX_LOG_LIMIT)?.to_bytes()?,
+        tools: AGENT_TOOLS,
+        max_tasks: 1,
+    };
+    repository.define_agent(&definition, now_ms)?;
+    repository.set_agent_enabled(&agent, (true, now_ms))?;
+    let new_task = NewAgentTask {
+        id: AgentTaskId::random()?,
+        agent: agent.clone(),
+        binding: (creator, RequestId::random()?),
+        fingerprint: [6; 32],
+        from_agent: None,
+        input: AgentMessage::text(MessageRole::User, "work")?,
+        created_ms: now_ms,
+    };
+    let AgentTaskCreation::Created(record) = repository.create_agent_task(&new_task)?.into_value()
+    else {
+        return Err("the task was not created".into());
+    };
+    repository.add_agent_artifact(record.summary.id, (artifact, now_ms))?;
+    repository.set_agent_enabled(&agent, (false, now_ms))?;
+    Ok(record.summary.id)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_artifact_succeeds_under_symlinked_state_dir_and_refuses_swapped_blobs_link()
+-> TestResult {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use ma2a_core::service::{Channel, TransferResult};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _removed = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Given: a Runtime started with a state directory beneath a symlinked parent (as macOS
+    // `/tmp` and `/var/folders` are), plus one published artifact.
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)?;
+    let base = std::env::temp_dir().join(format!("ma2a-f01-{}", u64::from_le_bytes(nonce)));
+    let real_parent = base.join("real");
+    let link_parent = base.join("link");
+    std::fs::create_dir_all(&real_parent)?;
+    let _cleanup = Cleanup(base.clone());
+    symlink(&real_parent, &link_parent)?;
+    let state_dir = link_parent.join("state");
+    std::fs::create_dir(&state_dir)?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    // Relative state directories are already refused at the Store boundary.
+    assert!(
+        crate::Runtime::start(StoreConfig::new(std::path::Path::new("relative-state")))
+            .await
+            .is_err()
+    );
+
+    let config = StoreConfig::new(&state_dir);
+    let creator = iroh::SecretKey::generate().public().into();
+    let payload = b"artifact served across symlinked state dir";
+    let hash = *blake3::hash(payload).as_bytes();
+    let artifact = ma2a_core::service::ArtifactRef::new(
+        ("report.txt", "text/plain"),
+        (u64::try_from(payload.len())?, hash),
+    )?;
+    let task = record_queued_artifact(&config, creator, &artifact)?;
+    let agents_dir = real_parent.join("state").join("agents-v1");
+    let blobs = agents_dir.join("blobs");
+    std::fs::create_dir_all(&blobs)?;
+    std::fs::write(blobs.join(crate::agents::convert::hex(&hash)), payload)?;
+
+    let runtime = crate::Runtime::start(config).await?;
+    let manager = runtime
+        .handle()
+        .agents()
+        .ok_or("runtime has no AgentManager")?
+        .clone();
+
+    // When: serving the artifact remotely under the symlinked state directory, and then again
+    // after swapping a symlink in at `agents-v1/blobs`.
+    let frames = serve_artifact_frames(&manager, task, "report.txt").await?;
+    let moved_blobs = agents_dir.join("blobs-moved");
+    std::fs::rename(&blobs, &moved_blobs)?;
+    symlink(&moved_blobs, &blobs)?;
+    let refused_frames = serve_artifact_frames(&manager, task, "report.txt").await?;
+    runtime.shutdown().await?;
+
+    // Then: the symlinked parent state directory served the artifact byte for byte...
+    assert_eq!(
+        frames.first().map(ma2a_services::Frame::kind),
+        Some(FrameKind::Accept),
+        "expected Accept frame, got {frames:?}"
+    );
+    let mut received = Vec::new();
+    for frame in frames
+        .iter()
+        .filter(|frame| frame.kind() == FrameKind::Data)
+    {
+        let (channel, bytes) = frame.data()?;
+        assert_eq!(channel, Channel::Output);
+        received.extend_from_slice(bytes);
+    }
+    assert_eq!(received, payload);
+    let outcome = frames.last().ok_or("no outcome frame")?;
+    assert_eq!(outcome.kind(), FrameKind::Outcome);
+    assert_eq!(
+        TransferResult::decode_outcome(outcome.payload())?.map(|result| result.size),
+        Ok(u64::try_from(payload.len())?)
+    );
+
+    // ...while a symlink swapped in at `agents-v1/blobs` after startup is still refused.
+    assert_eq!(
+        refused_frames.first().map(ma2a_services::Frame::kind),
+        Some(FrameKind::Reject)
+    );
+    assert_eq!(
+        refused_frames.first().ok_or("no reject")?.rejection()?,
+        ServiceError::SymlinkRefused
+    );
     Ok(())
 }

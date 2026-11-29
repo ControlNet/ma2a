@@ -109,7 +109,7 @@ struct Inner {
 pub(crate) struct AgentManager(Arc<Inner>);
 
 impl AgentManager {
-    /// Creates the manager for one state directory.
+    /// Creates the manager for one canonical state directory.
     pub(crate) fn new(
         (local, store, clock): (EndpointId, StoreClient, Arc<dyn RuntimeClock>),
         (state_dir, processes): (&Path, ProcessManager),

@@ -79,7 +79,8 @@ impl Runtime {
         hosting: Option<crate::ProcessHosting>,
     ) -> Result<Self, RuntimeError> {
         let state_dir = config.state_dir().to_path_buf();
-        let backend = tokio::task::spawn_blocking(move || StoreBackend::open(&config)).await??;
+        let (backend, canonical_state_dir) =
+            tokio::task::spawn_blocking(move || open_store(&config)).await??;
         let (store_sender, store_receiver) = mpsc::channel(STORE_CAPACITY);
         let store = StoreClient::new(store_sender);
         let mut tasks = JoinSet::new();
@@ -163,7 +164,7 @@ impl Runtime {
         tasks.spawn(async move { actor.run().await.map(TaskExit::Actor) });
         let host = service_host(
             (identity.endpoint_id, store, process_clock),
-            (&state_dir, hosting),
+            ((&state_dir, &canonical_state_dir), hosting),
             (&cancellation, &handle),
         );
         spawn_service_host(&mut tasks, service_calls, host);
@@ -223,6 +224,16 @@ impl Runtime {
     }
 }
 
+/// Opens the Store and canonicalizes its state directory once on a blocking worker so downstream
+/// roots (such as Agent artifact blobs) resolve symlinks above the state directory while keeping
+/// strict link refusal below it.
+fn open_store(config: &StoreConfig) -> Result<(StoreBackend, std::path::PathBuf), RuntimeError> {
+    let backend = StoreBackend::open(config)?;
+    let canonical =
+        std::fs::canonicalize(config.state_dir()).map_err(ma2a_store::StoreError::from)?;
+    Ok((backend, canonical))
+}
+
 /// Everything the inbound service host and the Process manager share.
 fn service_host(
     (local, store, clock): (
@@ -230,7 +241,10 @@ fn service_host(
         StoreClient,
         Arc<dyn crate::RuntimeClock>,
     ),
-    (state_dir, hosting): (&std::path::Path, Option<crate::ProcessHosting>),
+    ((state_dir, canonical_state_dir), hosting): (
+        (&std::path::Path, &std::path::Path),
+        Option<crate::ProcessHosting>,
+    ),
     (cancellation, handle): (&CancellationToken, &crate::RuntimeHandle),
 ) -> crate::stream_host::HostContext {
     let processes = crate::processes::ProcessManager::new(
@@ -244,7 +258,7 @@ fn service_host(
     handle.install_hosted(hosted.clone());
     let agents = crate::agents::AgentManager::new(
         (local, store.clone(), clock),
-        (state_dir, processes.clone()),
+        (canonical_state_dir, processes.clone()),
         cancellation.child_token(),
     );
     handle.install_agents(agents.clone());
