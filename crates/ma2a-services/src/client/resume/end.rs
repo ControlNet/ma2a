@@ -175,17 +175,6 @@ fn publish_blocking(
     // An open file without delete sharing cannot be renamed on Windows; it is known
     // by its identity from here on.
     drop(file);
-    let current_key = match helpers.parent.0.lease_key(&name) {
-        Ok(key) => key,
-        Err(error) => {
-            cleanup(helpers, lease, PartCleanup::Remove);
-            return Err(error);
-        }
-    };
-    if !super::same_lease_key(&current_key, lease.key()) {
-        cleanup(helpers, lease, PartCleanup::Remove);
-        return Err(super::lease::in_progress());
-    }
     before_publish();
     #[cfg(windows)]
     let moved = windows::publish((&helpers, &lease), (&part, &name), replace);

@@ -536,5 +536,28 @@ async fn windows_late_short_alias_created_before_finish_is_refused_without_overw
         "late file taking short alias {short_name} must be refused on finish(true)"
     );
     assert_eq!(std::fs::read(&long_path)?, b"unleased-keep");
+
+    // Same late alias collision with replace = false also routes through end_windows::publish.
+    let local_no_replace = TempRoot::new("download-late-8dot3-noreplace")?;
+    let long_no_replace = local_no_replace.path().join("report-long-name.txt");
+    std::fs::write(&long_no_replace, b"probe")?;
+    let short_no_replace = windows_short_name(&long_no_replace)?
+        .ok_or("volume did not assign an 8.3 short name to report-long-name.txt")?;
+    std::fs::remove_file(&long_no_replace)?;
+    let mut partial = Partial::open(
+        &local_no_replace.path().join(&short_no_replace),
+        "peer docs:/report",
+        false,
+    )
+    .await?;
+    partial.sink().0.write_all(b"download-payload").await?;
+    std::fs::write(&long_no_replace, b"unleased-keep")?;
+    let published = partial.finish(false).await;
+    assert_eq!(
+        published.err().map(|error| error.kind()),
+        Some(ErrorKind::WouldBlock),
+        "late file taking short alias {short_no_replace} must be refused on finish(false)"
+    );
+    assert_eq!(std::fs::read(&long_no_replace)?, b"unleased-keep");
     Ok(())
 }
