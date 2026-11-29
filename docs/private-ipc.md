@@ -75,8 +75,8 @@ removing the winner's endpoint.
 `stop` does not treat an accepted shutdown as a completed one. The daemon keeps its lock file open
 for the whole life of its process and never closes it deliberately, so the operating system releases
 the lock as part of that process ending. Acquiring the lock is therefore the exit itself, reported by
-the kernel, rather than an inference from a quiet socket. Only then are the endpoint and the daemon
-record removed and `stop` reports success.
+the kernel, rather than an inference from a quiet socket. Only then is any stale endpoint removed
+and `stop` reports success; the daemon removes its own record during teardown.
 
 Inside the daemon, a graceful Runtime shutdown that does not finish within a bound is abandoned and
 the process exits regardless, because a Runtime that will not close would otherwise hold the lock —
