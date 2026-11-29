@@ -80,6 +80,19 @@ impl DaemonState {
 /// never read as proof that the lock owner has gone: while the lock is held,
 /// every way of failing to get an answer means `Unresponsive`.
 pub(crate) async fn classify(paths: &IpcPaths) -> Result<DaemonState, AppError> {
+    #[cfg(windows)]
+    let _runtime_pin =
+        match ma2a_services::windows_files::pin_private_directory(paths.runtime_dir()) {
+            Ok(pin) => pin,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DaemonState::Absent);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(IpcError::UnauthorizedPeer.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+    #[cfg(not(windows))]
     match std::fs::symlink_metadata(paths.runtime_dir()) {
         Ok(metadata) => {
             #[cfg(unix)]

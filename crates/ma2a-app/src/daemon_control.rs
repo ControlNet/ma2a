@@ -172,6 +172,23 @@ pub(crate) async fn acquire_startup_lock(lock: &File) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn open_runtime_file(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
 pub(crate) fn open_lock(path: &Path) -> Result<File, AppError> {
     #[cfg(unix)]
     {
@@ -186,12 +203,9 @@ pub(crate) fn open_lock(path: &Path) -> Result<File, AppError> {
     }
     #[cfg(windows)]
     {
-        Ok(std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        Ok(open_runtime_file(path, &mut options)?)
     }
 }
 
@@ -209,11 +223,11 @@ pub(crate) fn open_runtime_write(path: &Path) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let file = open_runtime_file(path, &mut options)?;
+        file.set_len(0)?;
+        Ok(file)
     }
 }
 
@@ -231,7 +245,9 @@ pub(crate) fn open_runtime_read(path: &Path) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        File::open(path)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        open_runtime_file(path, &mut options)
     }
 }
 
@@ -246,48 +262,5 @@ const fn retry_delay(attempt: u32) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{MAX_RETRY_MILLIS, retry_delay};
-    use std::time::Duration;
-
-    #[test]
-    fn retry_delay_grows_and_stays_bounded() {
-        // Given
-        let expected = [5, 10, 20, 40, 80, 80, 80];
-
-        // When
-        let observed = (0..7).map(retry_delay).collect::<Vec<_>>();
-
-        // Then
-        assert_eq!(observed, expected.map(Duration::from_millis));
-        assert!(
-            observed
-                .into_iter()
-                .all(|delay| delay <= Duration::from_millis(MAX_RETRY_MILLIS))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_lock_refuses_symlinks_without_touching_target() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let base = std::env::temp_dir().join(format!("ma2a-lock-nofollow-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        std::fs::create_dir(&base)?;
-        let target = base.join("victim");
-        let link = base.join("daemon.lock");
-        std::os::unix::fs::symlink(&target, &link)?;
-
-        let opened = super::open_lock(&link);
-        let written = super::open_runtime_write(&link);
-        let read = super::open_runtime_read(&link);
-        let created_target = target.exists();
-        std::fs::remove_dir_all(&base)?;
-
-        assert!(opened.is_err(), "open_lock followed symlink");
-        assert!(written.is_err(), "open_runtime_write followed symlink");
-        assert!(read.is_err(), "open_runtime_read followed symlink");
-        assert!(!created_target, "open_lock created symlink target");
-        Ok(())
-    }
-}
+#[path = "daemon_control_tests.rs"]
+mod tests;
