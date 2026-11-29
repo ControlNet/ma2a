@@ -269,8 +269,11 @@ async fn ambiguous_ipv6_wildcard_probes_keep_working_relay_when_ipv4_replacement
         .private_listen_addr
         .ok_or("missing bound private listener")?;
     let ipv4_loopback: SocketAddr = (Ipv4Addr::LOCALHOST, bound.port()).into();
-    #[cfg(windows)]
-    let occupied_v4 = Some(std::net::TcpListener::bind(ipv4_loopback)?);
+    let occupied_v4 = match std::net::TcpListener::bind(ipv4_loopback) {
+        Ok(listener) => Some(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => return Err(error.into()),
+    };
 
     assert!(
         handle
@@ -281,16 +284,13 @@ async fn ambiguous_ipv6_wildcard_probes_keep_working_relay_when_ipv4_replacement
     assert_relay_state(&handle, (bound, ipv6_wildcard), true).await?;
     drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, bound.port())).await?);
 
-    #[cfg(windows)]
-    {
+    if let Some(occupied_v4) = occupied_v4 {
         drop(occupied_v4);
         handle
             .set_relay_configuration(native_tls_config(space, ipv4_loopback, transport))
             .await?;
         assert_relay_state(&handle, (ipv4_loopback, ipv4_loopback), false).await?;
     }
-    #[cfg(not(windows))]
-    drop(transport);
 
     runtime.shutdown().await?;
     Ok(())
