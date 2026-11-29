@@ -119,7 +119,11 @@ impl AgentManager {
             {
                 Ok(Some(read)) => read,
                 Ok(None) => return Linked::Ended,
-                Err(error @ (ServiceError::NotADirectory | ServiceError::IsADirectory)) => {
+                Err(
+                    error @ (ServiceError::NotADirectory
+                    | ServiceError::IsADirectory
+                    | ServiceError::IntegrityMismatch),
+                ) => {
                     eprintln!(
                         "agent {agent} instance {} log is unusable ({error}); concluding",
                         instance.generation
@@ -131,7 +135,11 @@ impl AgentManager {
                         "agent {agent} instance {} log read failed ({error}); retrying",
                         instance.generation
                     );
-                    return Linked::Broken;
+                    return if cursor > instance.cursor {
+                        Linked::Broken
+                    } else {
+                        Linked::TerminalDrainIo
+                    };
                 }
             };
             if read.start > cursor {

@@ -82,6 +82,9 @@ impl ProcessManager {
             Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
                 Err(ServiceError::IsADirectory)
             }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(ServiceError::IntegrityMismatch)
+            }
             Err(_) => Err(ServiceError::Io),
         }
     }

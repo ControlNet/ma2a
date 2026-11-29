@@ -287,6 +287,14 @@ async fn failed_final_sync_without_gap_fails_attach_and_disk_reads_while_keeping
 
     assert_eq!(status::read(&directory.0)?, Some(ended));
     assert!(log::window(&log_dir).is_err());
-    assert!(log::read(&log_dir, 0, usize::MAX).is_err());
+    let prefix = log::read(&log_dir, 0, usize::MAX)?;
+    assert_eq!(prefix.records, vec![(Channel::Output, b"head".to_vec())]);
+    assert_eq!(prefix.next, 4);
+    assert_eq!(
+        log::read(&log_dir, prefix.next, usize::MAX)
+            .err()
+            .map(|error| error.kind()),
+        Some(std::io::ErrorKind::InvalidData)
+    );
     Ok(())
 }

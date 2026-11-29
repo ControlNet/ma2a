@@ -28,6 +28,9 @@ mod drain;
 pub(super) const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Longest pause between attempts to reach an instance's supervisor.
 pub(super) const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// Most consecutive zero-progress log-I/O drain failures on an already-terminal Process before
+/// concluding its Agent instance.
+const MAX_TERMINAL_DRAIN_IO_RETRIES: u32 = 5;
 
 /// How one connection to an instance ended.
 pub(super) enum Linked {
@@ -35,6 +38,8 @@ pub(super) enum Linked {
     Ended,
     /// The connection broke; reach the supervisor again.
     Broken,
+    /// Draining an already-ended Process's log failed with a potentially transient I/O error.
+    TerminalDrainIo,
 }
 
 impl AgentManager {
@@ -75,6 +80,7 @@ impl AgentManager {
         terminated: &mut tokio::sync::watch::Receiver<bool>,
     ) {
         let mut backoff = INITIAL_BACKOFF;
+        let mut terminal_drain_io = 0_u32;
         loop {
             let Some(instance) = self.live_instance(agent, generation).await else {
                 return;
@@ -89,19 +95,28 @@ impl AgentManager {
                     self.conclude_instance(agent, &instance).await;
                     return;
                 }
-                Linked::Broken => {
-                    tokio::select! {
-                        () = tokio::time::sleep(backoff) => {
-                            backoff = (backoff * 2).min(MAX_BACKOFF);
-                        }
-                        res = terminated.changed() => {
-                            backoff = if res.is_ok() {
-                                INITIAL_BACKOFF
-                            } else {
-                                (backoff * 2).min(MAX_BACKOFF)
-                            };
-                        }
+                Linked::TerminalDrainIo => {
+                    terminal_drain_io += 1;
+                    if terminal_drain_io >= MAX_TERMINAL_DRAIN_IO_RETRIES {
+                        eprintln!(
+                            "agent {agent} instance {generation} log stayed unreadable after {terminal_drain_io} attempts; concluding"
+                        );
+                        self.conclude_instance(agent, &instance).await;
+                        return;
                     }
+                }
+                Linked::Broken => terminal_drain_io = 0,
+            }
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                res = terminated.changed() => {
+                    backoff = if res.is_ok() {
+                        INITIAL_BACKOFF
+                    } else {
+                        (backoff * 2).min(MAX_BACKOFF)
+                    };
                 }
             }
         }

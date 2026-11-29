@@ -1433,3 +1433,166 @@ async fn failed_log_write_resets_agent_parser_so_cut_line_is_discarded() -> Test
     );
     Ok(())
 }
+
+fn ended_sync_failed_status_bytes(exit_code: u32, ended_ms: u64) -> Vec<u8> {
+    let mut bytes = b"MA2AST1".to_vec();
+    bytes.push(5);
+    bytes.push(0);
+    bytes.extend_from_slice(&exit_code.to_be_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&ended_ms.to_be_bytes());
+    bytes.push(0);
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_sync_failure_drains_readable_result_concludes_and_allows_next_generation()
+-> TestResult {
+    // Given: an ended instance whose durable log holds a readable completion line, and whose
+    // status file records IncompleteLog::SyncFailed.
+    let live = Live::new().await?;
+    let completed = serde_json::json!({
+        "t": "state",
+        "task": live.task.to_string(),
+        "state": "completed",
+        "message": {
+            "role": "agent",
+            "parts": [{"kind": "text", "text": "sync-failed readable result"}],
+        },
+    });
+    let mut payload = serde_json::to_vec(&completed)?;
+    payload.push(b'\n');
+    write_ended_instance_log(
+        &live,
+        &[
+            (ma2a_core::service::Channel::Output, b"\n"),
+            (ma2a_core::service::Channel::Output, &payload),
+        ],
+    )?;
+    let process_dir = live
+        .dir
+        .join("processes-v1")
+        .join(ProcessId::from_bytes([4; 16]).to_string());
+    std::fs::write(
+        process_dir.join("status"),
+        ended_sync_failed_status_bytes(0, 9),
+    )?;
+
+    // When: the link follows the ended instance.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        live.manager.follow_instance(&live.agent, live.generation),
+    )
+    .await?;
+
+    // Then: the readable result was applied, the instance concluded, and a new generation starts.
+    let mut repository = Repository::open(&live.config)?;
+    let record = repository.agent_task(live.task)?.ok_or("missing task")?;
+    let instance = repository
+        .agent(&live.agent)?
+        .and_then(|agent| agent.instance)
+        .ok_or("missing instance")?;
+    let next = repository
+        .begin_agent_instance(&live.agent, 100)?
+        .into_value()
+        .and_then(|agent| agent.instance)
+        .ok_or("missing next generation")?;
+    let generation = live.generation;
+    live.finish().await?;
+    assert_eq!(record.summary.state, AgentTaskState::Completed);
+    assert_eq!(
+        record.result,
+        Some(AgentMessage::text(
+            MessageRole::Agent,
+            "sync-failed readable result"
+        )?)
+    );
+    assert!(!instance.is_live());
+    assert_eq!(next.generation, generation + 1);
+    assert!(next.is_live());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_status_concludes_ended_instance_and_fails_unresolved_task() -> TestResult {
+    // Given: an ended instance whose Process status file is malformed.
+    let live = Live::new().await?;
+    write_ended_instance_log(&live, &[(ma2a_core::service::Channel::Output, b"\n")])?;
+    let process_dir = live
+        .dir
+        .join("processes-v1")
+        .join(ProcessId::from_bytes([4; 16]).to_string());
+    std::fs::write(process_dir.join("status"), b"corrupt-status")?;
+
+    // When: the link follows the ended instance.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        live.manager.follow_instance(&live.agent, live.generation),
+    )
+    .await?;
+
+    // Then: the instance concludes promptly and fails the unresolved task as agent_lost.
+    let repository = Repository::open(&live.config)?;
+    let record = repository.agent_task(live.task)?.ok_or("missing task")?;
+    let instance = repository
+        .agent(&live.agent)?
+        .and_then(|agent| agent.instance)
+        .ok_or("missing instance")?;
+    live.finish().await?;
+    assert_eq!(record.summary.state, AgentTaskState::Failed);
+    assert_eq!(record.summary.reason, Some(AgentTaskReason::AgentLost));
+    assert!(!instance.is_live());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permanent_segment_permission_error_bounds_terminal_drain_retries() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _restored =
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    if rustix::process::getuid().is_root() {
+        return Ok(());
+    }
+
+    // Given: an ended instance whose segment file stays permanently unreadable.
+    let live = Live::new().await?;
+    write_ended_instance_log(&live, &[(ma2a_core::service::Channel::Output, b"\n")])?;
+    let segment = ma2a_services::supervisor::log_directory(
+        &live
+            .dir
+            .join("processes-v1")
+            .join(ProcessId::from_bytes([4; 16]).to_string()),
+    )
+    .join(format!("{:020}.seg", 0));
+    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o000))?;
+    let restore = RestorePermissions(segment);
+
+    // When: the link follows the ended instance.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        live.manager.follow_instance(&live.agent, live.generation),
+    )
+    .await?;
+    drop(restore);
+
+    // Then: bounded retries conclude the dead instance instead of wedging forever.
+    let repository = Repository::open(&live.config)?;
+    let record = repository.agent_task(live.task)?.ok_or("missing task")?;
+    let instance = repository
+        .agent(&live.agent)?
+        .and_then(|agent| agent.instance)
+        .ok_or("missing instance")?;
+    live.finish().await?;
+    assert_eq!(record.summary.state, AgentTaskState::Failed);
+    assert_eq!(record.summary.reason, Some(AgentTaskReason::AgentLost));
+    assert!(!instance.is_live());
+    Ok(())
+}

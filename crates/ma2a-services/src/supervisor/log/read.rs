@@ -23,7 +23,10 @@ fn sibling_incomplete_log(directory: &Path) -> io::Result<Option<IncompleteLog>>
 }
 
 fn sync_failed() -> io::Error {
-    io::Error::other("process log finalization failed")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "process log finalization failed",
+    )
 }
 
 /// Output read from a log.
@@ -98,9 +101,6 @@ pub fn read(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
 fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
     let firsts = segments(directory)?;
     let incomplete = sibling_incomplete_log(directory)?;
-    if matches!(incomplete, Some(IncompleteLog::SyncFailed)) {
-        return Err(sync_failed());
-    }
     let window_start = firsts.first().copied().unwrap_or(0);
     let start = from.max(window_start);
     let mut output = LogRead {
@@ -150,14 +150,16 @@ fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
             output.records.push((channel, taken.to_vec()));
         }
     }
-    if max > 0
-        && let Some(IncompleteLog::TrailingGap(gap_end)) = incomplete
-        && gap_end > output.next
-        && output.records.is_empty()
-    {
-        output.start = gap_end;
-        output.next = gap_end;
-        output.truncated = true;
+    if max > 0 && output.records.is_empty() {
+        match incomplete {
+            Some(IncompleteLog::SyncFailed) => return Err(sync_failed()),
+            Some(IncompleteLog::TrailingGap(gap_end)) if gap_end > output.next => {
+                output.start = gap_end;
+                output.next = gap_end;
+                output.truncated = true;
+            }
+            _ => {}
+        }
     }
     Ok(output)
 }
