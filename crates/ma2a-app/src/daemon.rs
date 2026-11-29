@@ -148,17 +148,20 @@ struct Launch {
     web: ma2a_runtime::web::WebLifecycle,
 }
 
+async fn prepare_endpoint(paths: &IpcPaths, identity: &DaemonIdentity) -> Result<(), AppError> {
+    reclaim_endpoint(paths).await?;
+    // The record is made current after confirming nothing answers and before
+    // binding, so a refused launch leaves any prior record intact.
+    write_record(paths, identity)
+}
+
 /// Serves until asked to stop, recording in `bound` whether the endpoint is ours.
 async fn begin_serving(
     launch: Launch,
     bound: &mut bool,
     startup_lock: Option<File>,
 ) -> Result<(), AppError> {
-    // The record is made current before anything can answer, because a caller
-    // that reaches this daemon's endpoint and reads a dead daemon's record
-    // beside it would conclude that ownership is ambiguous and refuse to act.
-    write_record(&launch.paths, &launch.identity)?;
-    reclaim_endpoint(&launch.paths).await?;
+    prepare_endpoint(&launch.paths, &launch.identity).await?;
     let server = LocalApiServer::bind(
         launch.paths.clone(),
         launch.handle,
@@ -310,3 +313,7 @@ fn clean_up(paths: &IpcPaths, identity: &DaemonIdentity, bound: bool) -> Result<
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "daemon_tests.rs"]
+mod tests;
