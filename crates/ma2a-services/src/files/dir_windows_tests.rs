@@ -155,9 +155,9 @@ fn remove_tree_terminates_at_depth_limit_after_skips() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn remove_tree_stops_when_directory_is_replaced_after_pin_release()
+fn remove_tree_keeps_delete_pin_across_passes_and_until_deletion()
 -> Result<(), Box<dyn std::error::Error>> {
-    let base = temp_root("win-swap-retry")?;
+    let base = temp_root("win-delete-pin")?;
     let tree = base.join("tree");
     let moved = base.join("moved");
     let replacement = base.join("replacement");
@@ -168,27 +168,32 @@ fn remove_tree_stops_when_directory_is_replaced_after_pin_release()
     fs::write(replacement.join("sentinel"), b"keep")?;
 
     let dir = Directory::open_root(&base)?;
+    let key = dir.path().join("tree");
     let passes = RefCell::new(HashMap::new());
-    let mut swapped = false;
-    let result = dir.remove_tree_with_on_release(
+    let mut attempts = 0_usize;
+    let result = dir.remove_tree_with_before_delete(
         ("tree", &mut || {
-            if !swapped {
-                swapped = true;
-                fs::rename(&tree, &moved).expect("move original tree aside");
-                fs::rename(&replacement, &tree).expect("swap replacement in");
-            }
+            attempts += 1;
+            assert!(
+                fs::rename(&tree, &moved).is_err(),
+                "tree must stay pinned without delete sharing on pass {attempts}"
+            );
+            assert!(
+                fs::remove_dir(&tree).is_err(),
+                "tree must not be removable by another handle on pass {attempts}"
+            );
         }),
         ((&Stop::default(), 8), &|d, visit| {
             skip_odd_on_first_pass(&passes, d, visit)
         }),
     );
 
-    assert!(
-        result.is_err(),
-        "expected swap to stop removal, got {result:?}"
-    );
-    assert_eq!(fs::read(tree.join("sentinel"))?, b"keep");
-    assert_eq!(fs::read(moved.join("f1"))?, b"1");
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 2);
+    assert_eq!(passes.borrow().get(&key), Some(&2));
+    assert!(!tree.exists());
+    assert!(!moved.exists());
+    assert_eq!(fs::read(replacement.join("sentinel"))?, b"keep");
 
     drop(dir);
     fs::remove_dir_all(&base)?;

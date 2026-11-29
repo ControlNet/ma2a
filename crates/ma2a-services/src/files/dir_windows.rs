@@ -24,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{entry::Entry, resolve::is_reserved_os_name};
-use crate::{fs_error, windows_files::FileId};
+use crate::fs_error;
 
 type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
 pub(super) type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
@@ -55,7 +55,7 @@ fn pin(path: &Path) -> Result<File, ServiceError> {
     Ok(handle)
 }
 
-fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceError> {
+pub(super) fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceError> {
     let resolved = fs_error::map(crate::windows_files::final_path(handle))?;
     if resolved.file_name().is_some_and(is_reserved_os_name) {
         return Err(ServiceError::InvalidPath);
@@ -88,11 +88,6 @@ impl Directory {
         let mut held = self.held.clone();
         held.push(Arc::new(handle));
         Ok(Self { path, held })
-    }
-
-    fn id(&self) -> Result<FileId, ServiceError> {
-        let handle = self.held.last().ok_or(ServiceError::Internal)?;
-        fs_error::map(crate::windows_files::file_id(handle))
     }
 
     /// Returns the logical path of this directory.

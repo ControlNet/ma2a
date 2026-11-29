@@ -1,9 +1,10 @@
-//! Recursive directory removal on Windows, preserving directory identity across passes.
+//! Recursive directory removal on Windows, holding a single delete-capable pin across passes.
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     ops::ControlFlow,
     os::windows::fs::{MetadataExt as _, OpenOptionsExt as _},
+    sync::Arc,
 };
 
 use ma2a_core::service::{FileKind, ServiceError};
@@ -12,10 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-use super::{Directory, ListNames};
-use crate::{
-    client::resume::is_private_directory, files::stop::Stop, fs_error, windows_files::FileId,
-};
+use super::{Directory, ListNames, reject_reserved_handle};
+use crate::{client::resume::is_private_directory, files::stop::Stop, fs_error};
 
 impl Directory {
     /// Removes a directory tree one entry at a time; a reparse point inside it, such as a
@@ -47,15 +46,15 @@ impl Directory {
     }
 
     #[cfg(test)]
-    pub(super) fn remove_tree_with_on_release(
+    pub(super) fn remove_tree_with_before_delete(
         &self,
-        (name, on_release): (&str, &mut dyn FnMut()),
+        (name, on_before_delete): (&str, &mut dyn FnMut()),
         ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
     ) -> Result<(), ServiceError> {
-        self.remove_tree_inner((name, Some(on_release)), ((stop, depth), list))
+        self.remove_tree_inner((name, Some(on_before_delete)), ((stop, depth), list))
     }
 
-    fn remove_verified_dir(&self, name: &str, expected_id: FileId) -> Result<(), ServiceError> {
+    fn open_delete_child(&self, name: &str) -> Result<(Self, Arc<File>), ServiceError> {
         let file = fs_error::map(
             OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE)
@@ -70,33 +69,29 @@ impl Directory {
         if !metadata.is_dir() {
             return Err(ServiceError::NotADirectory);
         }
-        if fs_error::map(crate::windows_files::file_id(&file))? != expected_id {
-            return Err(ServiceError::NotFound);
-        }
-        fs_error::map(crate::windows_files::mark_delete_on_close(&file))?;
-        drop(file);
-        Ok(())
+        let path = reject_reserved_handle(&file)?;
+        let delete_handle = Arc::new(file);
+        let mut held = self.held.clone();
+        held.push(Arc::clone(&delete_handle));
+        Ok((Self { path, held }, delete_handle))
     }
 
     fn remove_tree_inner(
         &self,
-        (name, mut on_release): (&str, Option<&mut dyn FnMut()>),
+        (name, mut on_before_delete): (&str, Option<&mut dyn FnMut()>),
         ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
     ) -> Result<(), ServiceError> {
-        let mut expected_id = None;
+        if stop.is_set() {
+            return Err(ServiceError::Cancelled);
+        }
+        // Hold one verified, delete-capable pin without delete sharing across all passes and
+        // through final deletion so the directory cannot be replaced on any volume.
+        let (directory, delete_handle) = self.open_delete_child(name)?;
         // Repeat passes while a pass removes at least one entry: non-NTFS volumes whose
         // enumeration cookies shift on unlink can skip entries in a single pass.
         loop {
             if stop.is_set() {
                 return Err(ServiceError::Cancelled);
-            }
-            // Refuses a reparse point, and pins the directory while its entries are removed.
-            let directory = self.child(name)?;
-            let id = directory.id()?;
-            match expected_id {
-                None => expected_id = Some(id),
-                Some(expected) if id != expected => return Err(ServiceError::NotFound),
-                Some(_) => {}
             }
             let mut removed_any = false;
             let mut outcome = Ok(());
@@ -149,17 +144,19 @@ impl Directory {
                 ControlFlow::Continue(())
             }))?;
             outcome?;
-            // The pin denies deletion, so it is released before opening the verified delete handle.
-            drop(directory);
-            if let Some(hook) = on_release.as_deref_mut() {
+            if let Some(hook) = on_before_delete.as_deref_mut() {
                 hook();
             }
             if stop.is_set() {
                 return Err(ServiceError::Cancelled);
             }
-            match self.remove_verified_dir(name, id) {
+            match fs_error::map(crate::windows_files::mark_delete_on_close(&delete_handle)) {
                 Err(ServiceError::NotEmpty) if removed_any => {}
-                result => return result,
+                result => {
+                    drop(directory);
+                    drop(delete_handle);
+                    return result;
+                }
             }
         }
     }
