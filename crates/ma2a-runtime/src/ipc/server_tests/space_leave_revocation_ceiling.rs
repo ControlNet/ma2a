@@ -8,7 +8,7 @@ use tokio::time::timeout;
 
 use super::{
     PROMPT, enroll_member, now_ms,
-    space_redeem_support::{ServedRuntime, call_json, serve_runtime},
+    space_redeem_support::{ServedRuntime, serve_runtime},
     *,
 };
 use crate::SpaceDepartureErrorCode;
@@ -140,20 +140,28 @@ async fn removal_with_64_revocations_refuses_cleanly_and_keeps_authority_alive()
     .ok_or("departure past 64 revocations must be rejected")?;
     assert_eq!(direct.code(), SpaceDepartureErrorCode::REJECTED, "{direct}");
 
-    let ipc = call_json(
-        &member.client,
-        serde_json::json!({
-            "version": 1,
-            "operation": "space_leave",
-            "request_id": "e8".repeat(16),
-            "space_id": api::encode_hex(space.as_bytes()),
-        }),
-    )
-    .await?;
+    let ipc_cmd = api::decode_command(&serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "operation": "space_leave",
+        "request_id": "e8".repeat(16),
+        "space_id": api::encode_hex(space.as_bytes()),
+    }))?)?;
+    let ipc_req_id = ipc_cmd.request_id().ok_or("request id missing")?;
+    let ipc: serde_json::Value =
+        serde_json::from_slice(&timeout(PROMPT, member.client.call(&ipc_cmd)).await??)?;
     assert_eq!(
         ipc.get("error").and_then(serde_json::Value::as_str),
         Some(ProtocolError::CONFLICT.name()),
         "{ipc}"
+    );
+    assert_eq!(
+        ipc.get("remediation"),
+        Some(&serde_json::Value::Null),
+        "{ipc}"
+    );
+    assert_eq!(
+        member.runtime.handle().mutation_replay(ipc_req_id).await?,
+        None
     );
 
     // Then: the authority Runtime is still alive, answers status, and the generation is unchanged.

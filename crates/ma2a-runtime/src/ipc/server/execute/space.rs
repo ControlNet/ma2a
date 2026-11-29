@@ -97,7 +97,7 @@ pub(super) async fn leave(
         .leave_space(space_id, request_id)
         .await
         .map_err(|error| {
-            let result = departure_api_error(error.code());
+            let result = departure_api_error(&error);
             error
                 .committed_revision()
                 .map_or(result, |revision| result.after_commit(revision))
@@ -105,7 +105,8 @@ pub(super) async fn leave(
     Ok(CommandResult::space_left(identity).at_revision(revision))
 }
 
-fn departure_api_error(code: SpaceDepartureErrorCode) -> ApiError {
+fn departure_api_error(error: &crate::SpaceDepartureError) -> ApiError {
+    let code = error.code();
     if code == SpaceDepartureErrorCode::OWNER_CANNOT_LEAVE {
         ApiError::with_remediation(
             ProtocolError::UNAUTHORIZED,
@@ -124,7 +125,12 @@ fn departure_api_error(code: SpaceDepartureErrorCode) -> ApiError {
     } else if code == SpaceDepartureErrorCode::BUSY {
         ApiError::new(ProtocolError::UNAVAILABLE).without_effects()
     } else if code == SpaceDepartureErrorCode::REJECTED {
-        ApiError::new(ProtocolError::CONFLICT)
+        let api = ApiError::new(ProtocolError::CONFLICT);
+        if error.is_no_effect() {
+            api.without_effects()
+        } else {
+            api
+        }
     } else {
         ApiError::new(ProtocolError::INTERNAL)
     }

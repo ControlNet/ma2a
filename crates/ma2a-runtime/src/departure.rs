@@ -56,19 +56,41 @@ impl SpaceDepartureErrorCode {
     pub const INTERNAL: Self = Self(DepartureErrorKind::Internal);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MutationEffect {
+    Unknown,
+    None,
+    Committed(u64),
+}
+
 /// A typed failure returned by the Space departure API.
 #[derive(Debug)]
-pub struct SpaceDepartureError(DepartureErrorKind, Option<u64>);
+pub struct SpaceDepartureError(DepartureErrorKind, MutationEffect);
 
 impl SpaceDepartureError {
     pub(crate) const fn after_commit(mut self, revision: u64) -> Self {
-        self.1 = Some(revision);
+        self.1 = MutationEffect::Committed(revision);
+        self
+    }
+
+    pub(crate) const fn without_effects(mut self) -> Self {
+        if matches!(self.1, MutationEffect::Unknown) {
+            self.1 = MutationEffect::None;
+        }
         self
     }
 
     /// Returns the local durable revision when departure committed before completion failed.
     pub const fn committed_revision(&self) -> Option<u64> {
-        self.1
+        match self.1 {
+            MutationEffect::Committed(revision) => Some(revision),
+            MutationEffect::Unknown | MutationEffect::None => None,
+        }
+    }
+
+    /// Returns whether this failure is known to have taken no remote or local effect.
+    pub(crate) const fn is_no_effect(&self) -> bool {
+        matches!(self.1, MutationEffect::None)
     }
 
     /// Returns the stable classification for this failure.
@@ -76,31 +98,34 @@ impl SpaceDepartureError {
         SpaceDepartureErrorCode(self.0)
     }
     pub(crate) const fn not_a_member() -> Self {
-        Self(DepartureErrorKind::NotAMember, None)
+        Self(DepartureErrorKind::NotAMember, MutationEffect::Unknown)
     }
     pub(crate) const fn owner_cannot_leave() -> Self {
-        Self(DepartureErrorKind::OwnerCannotLeave, None)
+        Self(
+            DepartureErrorKind::OwnerCannotLeave,
+            MutationEffect::Unknown,
+        )
     }
     pub(crate) const fn unreachable() -> Self {
-        Self(DepartureErrorKind::Unreachable, None)
+        Self(DepartureErrorKind::Unreachable, MutationEffect::Unknown)
     }
     pub(crate) const fn rejected() -> Self {
-        Self(DepartureErrorKind::Rejected, None)
+        Self(DepartureErrorKind::Rejected, MutationEffect::Unknown)
     }
     pub(crate) const fn in_flight() -> Self {
-        Self(DepartureErrorKind::InFlight, None)
+        Self(DepartureErrorKind::InFlight, MutationEffect::Unknown)
     }
     pub(crate) const fn busy() -> Self {
-        Self(DepartureErrorKind::Busy, None)
+        Self(DepartureErrorKind::Busy, MutationEffect::Unknown)
     }
     pub(crate) const fn internal() -> Self {
-        Self(DepartureErrorKind::Internal, None)
+        Self(DepartureErrorKind::Internal, MutationEffect::Unknown)
     }
 }
 
 impl fmt::Display for SpaceDepartureError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(revision) = self.1 {
+        if let Some(revision) = self.committed_revision() {
             return write!(
                 formatter,
                 "Space departure committed at revision {revision}; completion remains pending"

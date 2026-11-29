@@ -109,21 +109,45 @@ async fn departure_receipts_full_is_rejected_as_conflict() -> TestResult {
     .ok_or("9th distinct departure request must be rejected")?;
     assert_eq!(direct.code(), SpaceDepartureErrorCode::REJECTED, "{direct}");
 
-    let ipc = call_json(
-        &member.client,
-        serde_json::json!({
-            "version": 1,
-            "operation": "space_leave",
-            "request_id": "e2".repeat(16),
-            "space_id": api::encode_hex(space.as_bytes()),
-        }),
-    )
-    .await?;
+    let ipc_req_id = "e2".repeat(16);
+    let ipc_cmd = api::decode_command(&serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "operation": "space_leave",
+        "request_id": ipc_req_id,
+        "space_id": api::encode_hex(space.as_bytes()),
+    }))?)?;
+    let ipc_request_id = ipc_cmd.request_id().ok_or("request id missing")?;
+    let ipc: serde_json::Value =
+        serde_json::from_slice(&timeout(PROMPT, member.client.call(&ipc_cmd)).await??)?;
     assert_eq!(
         ipc.get("error").and_then(serde_json::Value::as_str),
         Some(ProtocolError::CONFLICT.name()),
         "{ipc}"
     );
+    assert_eq!(
+        ipc.get("remediation"),
+        Some(&serde_json::Value::Null),
+        "{ipc}"
+    );
+    assert_eq!(
+        member
+            .runtime
+            .handle()
+            .mutation_replay(ipc_request_id)
+            .await?,
+        None
+    );
+    let reused = call_json(
+        &member.client,
+        serde_json::json!({
+            "version": 1,
+            "operation": "space_create",
+            "request_id": ipc_req_id,
+            "name": "after-departure-refusal",
+        }),
+    )
+    .await?;
+    assert_eq!(reused.get("error"), None, "{reused}");
 
     timeout(PROMPT, owner.shutdown()).await??;
     member.shutdown().await
@@ -188,20 +212,32 @@ async fn departure_at_generation_255_is_rejected_as_conflict() -> TestResult {
     .ok_or("departure at generation 255 must be rejected")?;
     assert_eq!(direct.code(), SpaceDepartureErrorCode::REJECTED, "{direct}");
 
-    let ipc = call_json(
-        &member.client,
-        serde_json::json!({
-            "version": 1,
-            "operation": "space_leave",
-            "request_id": "e4".repeat(16),
-            "space_id": api::encode_hex(space.as_bytes()),
-        }),
-    )
-    .await?;
+    let ipc_cmd = api::decode_command(&serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "operation": "space_leave",
+        "request_id": "e4".repeat(16),
+        "space_id": api::encode_hex(space.as_bytes()),
+    }))?)?;
+    let ipc_request_id = ipc_cmd.request_id().ok_or("request id missing")?;
+    let ipc: serde_json::Value =
+        serde_json::from_slice(&timeout(PROMPT, member.client.call(&ipc_cmd)).await??)?;
     assert_eq!(
         ipc.get("error").and_then(serde_json::Value::as_str),
         Some(ProtocolError::CONFLICT.name()),
         "{ipc}"
+    );
+    assert_eq!(
+        ipc.get("remediation"),
+        Some(&serde_json::Value::Null),
+        "{ipc}"
+    );
+    assert_eq!(
+        member
+            .runtime
+            .handle()
+            .mutation_replay(ipc_request_id)
+            .await?,
+        None
     );
 
     timeout(PROMPT, owner.shutdown()).await??;

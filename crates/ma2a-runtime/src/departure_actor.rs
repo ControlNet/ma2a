@@ -14,7 +14,8 @@ use crate::{
     SpaceDepartureError,
     actor::{Actor, Command, RuntimeHandle},
     departure::{
-        DEPARTURE_STATUS_INTERNAL, DEPARTURE_STATUS_OK, accepts_departure, encode_departure,
+        DEPARTURE_STATUS_INTERNAL, DEPARTURE_STATUS_OK, DEPARTURE_STATUS_REJECTED,
+        accepts_departure, encode_departure,
     },
     state::RuntimeEvent,
 };
@@ -162,6 +163,9 @@ impl Actor {
         })?;
         match status {
             DEPARTURE_STATUS_OK => {}
+            DEPARTURE_STATUS_REJECTED => {
+                return Err(SpaceDepartureError::rejected().without_effects());
+            }
             DEPARTURE_STATUS_INTERNAL => return Err(SpaceDepartureError::unreachable()),
             _ => return Err(SpaceDepartureError::rejected()),
         }
