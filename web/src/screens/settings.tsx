@@ -1,5 +1,6 @@
 import { type ReactNode, useRef, useState } from "react"
 
+import { mutationFailureText } from "../api/mutations"
 import { Inspector } from "../components/inspector"
 import { ThemeToggle } from "../components/theme-toggle"
 import { Button, Card, Pill, Section } from "../components/ui"
@@ -138,10 +139,16 @@ export function SettingsInspector({
         setMessage("All browser sessions were revoked. Sign in again.")
         onSessionsRevoked?.()
       },
-      () => {
+      (error: unknown) => {
         pendingRef.current = false
         setPendingAction(null)
-        setMessage("Sessions could not be revoked.")
+        setMessage(
+          mutationFailureText(
+            error,
+            "No answer came back, so sessions may already be revoked.",
+            "Sessions could not be revoked.",
+          ),
+        )
       },
     )
   }
