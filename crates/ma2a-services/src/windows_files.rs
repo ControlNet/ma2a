@@ -154,11 +154,13 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
 
 mod lookup;
 mod pin;
+mod replace;
 mod verbatim;
 
 pub use lookup::{actual_entry_name, eq_ignore_case};
 pub(crate) use pin::pin;
 pub use pin::{pin_directory, pin_private_directory};
+pub use replace::{ReplaceError, replace_verified, unique_backup_path};
 use verbatim::{is_verbatim_or_device, wrap_verbatim};
 
 pub(super) fn find_first_entry(wide: &[u16]) -> io::Result<Option<WIN32_FIND_DATAW>> {
