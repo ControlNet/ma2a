@@ -514,7 +514,7 @@ Other codes used by Process:
 | `concurrency_exceeded` | stream limits, `start` limits, and the ninth reader |
 | `conflict` | a RequestId reused with a different `start` body |
 | `unavailable` | a Runtime without hosting, the Store, a supervisor that is slow to answer or whose connection is lost, and a running `attach` or `stdin` stopped by shutdown or withdrawn authorization |
-| `io` | a log read or finalization failure, in `inspect`, `logs`, and `attach`; a Process with no log has an empty window instead |
+| `io` | a log read failure in `inspect`, `logs`, and `attach`, or a log finalization failure in `logs` and `attach`; a Process with no log has an empty window instead |
 | `cancelled` | a detached `stdin` operation |
 | `outcome_unknown` | caller side only |
 
