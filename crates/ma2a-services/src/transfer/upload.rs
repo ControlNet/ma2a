@@ -11,7 +11,7 @@ use ma2a_core::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::StagingJournal;
+use super::{StagingJournal, blocking, timed_blocking};
 use crate::{
     FrameReader, FrameWriter,
     files::{self, TempFile},
@@ -41,14 +41,6 @@ pub(crate) fn staging_name(request_id: &RequestId) -> Result<String, ServiceErro
     ))
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
-) -> Result<T, ServiceError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or(Err(ServiceError::Internal))
-}
-
 pub(super) async fn serve<R, W, J>(
     target: Target,
     journal: &J,
@@ -66,7 +58,9 @@ where
         mode,
         request_id,
     } = target;
-    let resolved = blocking(move || {
+    #[cfg(test)]
+    let hook_root = root.clone();
+    let resolved = timed_blocking(move || {
         files::destination(&root, &path)
             .map(|(parent, name, existing)| (parent, name.to_owned(), existing))
     })
@@ -88,7 +82,7 @@ where
     if let Err(error) = journal.record(&staging).await {
         return reply::reject(writer, error).await;
     }
-    let created = blocking(move || TempFile::create(parent, &name)).await;
+    let created = timed_blocking(move || TempFile::create(parent, &name)).await;
     let temporary = match created {
         Ok(temporary) => temporary,
         Err(error) => {
@@ -97,7 +91,13 @@ where
             return reply::reject(writer, error).await;
         }
     };
-    let report = receive((temporary, destination, mode, size), (reader, writer)).await;
+    let report = receive(
+        (temporary, destination, mode, size),
+        #[cfg(test)]
+        hook_root,
+        (reader, writer),
+    )
+    .await;
     journal.forget(&staging).await;
     report
 }
@@ -108,10 +108,13 @@ struct Upload {
     size: u64,
     received: u64,
     hasher: blake3::Hasher,
+    #[cfg(test)]
+    root: PathBuf,
 }
 
 async fn receive<R, W>(
     (temporary, destination, mode, size): (TempFile, String, WriteMode, u64),
+    #[cfg(test)] hook_root: PathBuf,
     (reader, writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) -> OperationReport
 where
@@ -127,6 +130,8 @@ where
         size,
         received: 0,
         hasher: blake3::Hasher::new(),
+        #[cfg(test)]
+        root: hook_root.clone(),
     };
     if let Err(error) = accepted {
         discard(upload.temporary.take()).await;
@@ -134,9 +139,13 @@ where
     }
     let result = match content(&mut upload, reader).await {
         Ok(hash) => match upload.temporary.take() {
-            Some(temporary) => blocking(move || temporary.finalize(&destination, mode))
-                .await
-                .map(|()| TransferResult::new(size, size, hash)),
+            Some(temporary) => blocking(move || {
+                #[cfg(test)]
+                super::hooks::run(super::hooks::Stage::Finalize, &hook_root);
+                temporary.finalize(&destination, mode)
+            })
+            .await
+            .map(|()| TransferResult::new(size, size, hash)),
             None => Err(ServiceError::Internal),
         },
         Err(error) => Err(error),
@@ -176,8 +185,12 @@ async fn content<R: AsyncRead + Unpin>(
                 upload.received += len64(bytes.len());
                 let bytes = frame.into_payload();
                 let mut temporary = upload.temporary.take().ok_or(ServiceError::Internal)?;
+                #[cfg(test)]
+                let hook_root = upload.root.clone();
                 upload.temporary = Some(
-                    blocking(move || {
+                    timed_blocking(move || {
+                        #[cfg(test)]
+                        super::hooks::run(super::hooks::Stage::Write, &hook_root);
                         temporary
                             .write(bytes.get(1..).unwrap_or_default())
                             .map(|()| temporary)
@@ -208,9 +221,22 @@ async fn content<R: AsyncRead + Unpin>(
     }
 }
 
-/// Removes an unpublished staging file on a blocking thread.
+/// Removes an unpublished staging file on a blocking thread while keeping a job slot if free.
 async fn discard(temporary: Option<TempFile>) {
-    if let Some(temporary) = temporary {
-        let _removed = tokio::task::spawn_blocking(move || drop(temporary)).await;
-    }
+    let Some(temporary) = temporary else {
+        return;
+    };
+    let Ok(Ok(permit)) = tokio::time::timeout(STALL_DEADLINE, super::BLOCKING_JOBS.acquire()).await
+    else {
+        let _removed = tokio::task::spawn_blocking(move || drop(temporary));
+        return;
+    };
+    let _removed = tokio::time::timeout(
+        STALL_DEADLINE,
+        tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            drop(temporary);
+        }),
+    )
+    .await;
 }

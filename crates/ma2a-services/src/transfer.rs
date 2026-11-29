@@ -11,7 +11,36 @@ use ma2a_core::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{FrameReader, FrameWriter, report::OperationReport};
+use crate::{FrameReader, FrameWriter, reply, report::OperationReport};
+
+/// Most blocking Transfer jobs at once across the Runtime.
+///
+/// A job keeps its permit even when its stream is cancelled, reset, or timed out, so stalled
+/// filesystem work cannot pile up beyond the Transfer stream limit.
+const MAX_BLOCKING_JOBS: usize = 16;
+static BLOCKING_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BLOCKING_JOBS);
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+) -> Result<T, ServiceError> {
+    let Ok(permit) = BLOCKING_JOBS.acquire().await else {
+        return Err(ServiceError::Internal);
+    };
+    tokio::task::spawn_blocking(move || {
+        let _held = permit;
+        work()
+    })
+    .await
+    .unwrap_or(Err(ServiceError::Internal))
+}
+
+async fn timed_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+) -> Result<T, ServiceError> {
+    tokio::time::timeout(reply::STALL_DEADLINE, blocking(work))
+        .await
+        .map_err(|_| ServiceError::TimedOut)?
+}
 
 /// Durable record of upload staging files, written before a staging file exists.
 ///
@@ -40,11 +69,11 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    download::serve(
+    Box::pin(download::serve(
         root,
         (path, offset, expected, Some(content)),
         (reader, writer),
-    )
+    ))
     .await
 }
 
@@ -61,7 +90,12 @@ where
 {
     match request {
         TransferRequest::Get(TransferResource::File(path), offset, expected) => {
-            download::serve(root, (path, offset, expected, None), (reader, writer)).await
+            Box::pin(download::serve(
+                root,
+                (path, offset, expected, None),
+                (reader, writer),
+            ))
+            .await
         }
         TransferRequest::Put(TransferResource::File(path), size, mode) => {
             let target = upload::Target {
@@ -71,7 +105,55 @@ where
                 mode,
                 request_id,
             };
-            upload::serve(target, journal, (reader, writer)).await
+            Box::pin(upload::serve(target, journal, (reader, writer))).await
         }
     }
 }
+
+#[cfg(test)]
+mod hooks {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+    };
+
+    #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+    pub(super) enum Stage {
+        Open,
+        Read,
+        Write,
+        Finalize,
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: OnceLock<Mutex<HashMap<(Stage, PathBuf), Hook>>> = OnceLock::new();
+
+    fn map() -> &'static Mutex<HashMap<(Stage, PathBuf), Hook>> {
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn install(stage: Stage, root: PathBuf, hook: Hook) {
+        map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((stage, root), hook);
+    }
+
+    pub(super) fn run(stage: Stage, root: &Path) {
+        let hook = map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(stage, root.to_path_buf()));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod upload_tests;

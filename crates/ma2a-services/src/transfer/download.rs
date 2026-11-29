@@ -38,11 +38,15 @@ struct Source {
     offset: u64,
     size: u64,
     sent: u64,
+    #[cfg(test)]
+    root: PathBuf,
 }
 
 impl Source {
     /// Reads the next chunk into the buffer, returning its length (0 at end of file).
     fn fill(mut self, limit: u64) -> Result<(Self, usize), ServiceError> {
+        #[cfg(test)]
+        super::hooks::run(super::hooks::Stage::Read, &self.root);
         let wanted =
             usize::try_from(limit.min(len64(MAX_DATA_CHUNK_LEN))).unwrap_or(MAX_DATA_CHUNK_LEN);
         self.buffer.resize(wanted, 0);
@@ -53,10 +57,13 @@ impl Source {
     }
 }
 
-async fn fill(source: Source, limit: u64) -> Result<(Source, usize), ServiceError> {
-    tokio::task::spawn_blocking(move || source.fill(limit))
-        .await
-        .unwrap_or(Err(ServiceError::Internal))
+async fn fill(source: Box<Source>, limit: u64) -> Result<(Box<Source>, usize), ServiceError> {
+    super::timed_blocking(move || {
+        source
+            .fill(limit)
+            .map(|(next, read)| (Box::new(next), read))
+    })
+    .await
 }
 
 /// The size and BLAKE3 hash a content-addressed file must have.
@@ -73,9 +80,16 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let opened = tokio::task::spawn_blocking(move || files::open_regular(&root, &path))
-        .await
-        .unwrap_or(Err(ServiceError::Internal));
+    #[cfg(test)]
+    let hook_root = root.clone();
+    let opened = tokio::select! {
+        opened = super::timed_blocking(move || {
+            #[cfg(test)]
+            super::hooks::run(super::hooks::Stage::Open, &root);
+            files::open_regular(&root, &path)
+        }) => opened,
+        error = reply::client_cancelled(reader) => Err(error),
+    };
     let (file, metadata) = match opened {
         Ok(opened) => opened,
         Err(error) => return reply::reject(writer, error).await,
@@ -96,14 +110,16 @@ where
     if let Err(error) = reply::accept_within_grace(writer, &accept).await {
         return reply::lost(error, (0, 0));
     }
-    let source = Source {
+    let source = Box::new(Source {
         file,
         hasher: blake3::Hasher::new(),
         buffer: Vec::with_capacity(MAX_DATA_CHUNK_LEN),
         offset,
         size: current.size(),
         sent: 0,
-    };
+        #[cfg(test)]
+        root: hook_root,
+    });
     let sent = std::sync::atomic::AtomicU64::new(0);
     let streamed = tokio::select! {
         result = stream(source, writer, &sent) => result,
@@ -114,7 +130,13 @@ where
         Ok((_, hash)) if content.is_some_and(|(_, recorded)| recorded != hash) => {
             Err(ServiceError::IntegrityMismatch)
         }
-        Ok((source, hash)) => verify_unchanged(source, current).map(|()| hash),
+        Ok((source, hash)) => {
+            let verified = tokio::select! {
+                verified = super::timed_blocking(move || verify_unchanged(*source, current)) => verified,
+                error = reply::client_cancelled(reader) => Err(error),
+            };
+            verified.map(|()| hash)
+        }
         Err(error) => Err(error),
     };
     let summary = result.map(|hash| TransferResult::new(sent, current.size(), hash));
@@ -134,10 +156,10 @@ where
 ///
 /// `sent` is shared with the caller so a cancelled stream still reports its progress.
 async fn stream<W: AsyncWrite + Unpin>(
-    mut source: Source,
+    mut source: Box<Source>,
     writer: &mut FrameWriter<W>,
     sent: &std::sync::atomic::AtomicU64,
-) -> Result<(Source, [u8; 32]), ServiceError> {
+) -> Result<(Box<Source>, [u8; 32]), ServiceError> {
     let (offset, size) = (source.offset, source.size);
     let mut position = 0_u64;
     while position < size {

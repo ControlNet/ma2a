@@ -293,6 +293,10 @@ A host waits at most 5 seconds to write the frame that opens or ends an operatio
 host, its permits, or a started child past that, whether or not the grant is revoked meanwhile.
 At most 16 blocking Files jobs run at once Runtime-wide; a job reset at its deadline keeps its slot
 until it actually finishes, so abandoned work (a huge recursive removal or listing) cannot pile up.
+Transfer keeps the same 16-slot bound across its blocking filesystem work: opening, reading, and
+staging writes fail after 30 seconds without progress, while each blocking job keeps its slot until
+it returns, even if its stream is cancelled or times out; once an upload is committed, its final
+publication waits without that deadline.
 A recursive removal whose stream ends first, because it was cancelled, its grant revoked, or its
 deadline passed, removes nothing more: it checks before each entry and stops, so part of the tree
 may already be gone, but no later entry is touched. A `stat`, `list`, `mkdir`, `rename`, or
