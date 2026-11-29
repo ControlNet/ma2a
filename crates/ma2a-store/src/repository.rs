@@ -55,12 +55,7 @@ impl Repository {
             }
             Err(error) => return Err(error.into()),
         }
-        let open_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        #[cfg(windows)]
-        let mut connection =
-            Connection::open_with_flags_and_vfs(&database_path, open_flags, "win32-longpath")?;
-        #[cfg(not(windows))]
-        let mut connection = Connection::open_with_flags(&database_path, open_flags)?;
+        let mut connection = open_sqlite_connection(&database_path)?;
         after_sqlite_open(&database_path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -232,6 +227,19 @@ impl std::fmt::Debug for Repository {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Repository { synchronous: true }")
     }
+}
+
+pub(crate) fn open_sqlite_connection(path: &std::path::Path) -> Result<Connection, StoreError> {
+    #[cfg(windows)]
+    let path = permissions::verbatim_path(path)?;
+    #[cfg(windows)]
+    let path = path.as_path();
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(windows)]
+    let connection = Connection::open_with_flags_and_vfs(path, flags, "win32-longpath")?;
+    #[cfg(not(windows))]
+    let connection = Connection::open_with_flags(path, flags)?;
+    Ok(connection)
 }
 
 pub(crate) fn increment_revision(transaction: &Transaction<'_>) -> Result<u64, StoreError> {

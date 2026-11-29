@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, backup::Backup};
+use rusqlite::backup::Backup;
 
 use crate::{Repository, StoreError, permissions};
 
@@ -28,6 +28,8 @@ impl Repository {
         // link on the caller's path could be pointed elsewhere once the check has passed.
         #[cfg(unix)]
         let destination = &trusted_destination(destination)?;
+        #[cfg(windows)]
+        let destination = &permissions::verbatim_path(destination)?;
         if destination.exists() {
             return Err(already_exists());
         }
@@ -41,7 +43,7 @@ impl Repository {
 
     fn write_backup(&self, staged: &Path) -> Result<(), StoreError> {
         permissions::protect_new_file(staged, "SQLite backup")?;
-        let mut destination_connection = Connection::open(staged)?;
+        let mut destination_connection = crate::repository::open_sqlite_connection(staged)?;
         let backup = Backup::new(&self.connection, &mut destination_connection)?;
         backup.run_to_completion(128, Duration::from_millis(1), None)?;
         drop(backup);

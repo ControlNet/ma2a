@@ -191,3 +191,101 @@ fn cold_start_opens_and_reopens_long_state_path_with_wal() -> TestResult {
     fs::remove_dir_all(&canon_base)?;
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn online_backup_succeeds_in_long_private_directory() -> TestResult {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use rusqlite::{Connection, OpenFlags};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _cleanup = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("ma2a-repo-backup-long-{}", std::process::id()));
+    if let Ok(canon) = fs::canonicalize(&base) {
+        let _stale = fs::remove_dir_all(&canon);
+    }
+    let _stale = fs::remove_dir_all(&base);
+    fs::create_dir(&base)?;
+    let canon_base = fs::canonicalize(&base)?;
+    let _cleanup = Cleanup(canon_base.clone());
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    // Case 1: verbatim directory exceeding both MAX_PATH and the default win32 VFS mxPathname (1040).
+    let mut deep = canon_base;
+    for _ in 0..6 {
+        deep = deep.join("d".repeat(200));
+    }
+    assert!(deep.to_string_lossy().len() > 1100);
+    let deep_config = StoreConfig::new(&deep);
+    let deep_repo = Repository::open(&deep_config)?;
+    deep_repo.connection.execute(
+        "UPDATE runtime_metadata SET revision = 11 WHERE singleton = 1",
+        [],
+    )?;
+    let deep_backup = deep.join("backup.sqlite3");
+    deep_repo.backup_to(&deep_backup)?;
+    permissions::validate_private_file(&deep_backup, "SQLite backup")?;
+
+    let reopened = Connection::open_with_flags_and_vfs(&deep_backup, flags, "win32-longpath")?;
+    assert_eq!(
+        reopened.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
+        "ok"
+    );
+    assert_eq!(
+        reopened.query_row(
+            "SELECT revision FROM runtime_metadata WHERE singleton = 1",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?,
+        11
+    );
+    drop((reopened, deep_repo));
+
+    // Case 2: non-verbatim destination whose staging path crosses MAX_PATH.
+    let base_len = base.as_os_str().encode_wide().count();
+    let pad_len = 220_usize.saturating_sub(base_len + 1).max(32);
+    let long_state = base.join("b".repeat(pad_len));
+    let long_config = StoreConfig::new(&long_state);
+    let long_repo = Repository::open(&long_config)?;
+    long_repo.connection.execute(
+        "UPDATE runtime_metadata SET revision = 12 WHERE singleton = 1",
+        [],
+    )?;
+    let long_backup = long_state.join("backup.sqlite3");
+    assert!(
+        long_state
+            .join(".ma2a-backup-0123456789abcdef0123456789abcdef")
+            .join("backup.sqlite-journal")
+            .as_os_str()
+            .encode_wide()
+            .count()
+            >= 260
+    );
+    long_repo.backup_to(&long_backup)?;
+    let long_verbatim = permissions::verbatim_path(&long_backup)?;
+    permissions::validate_private_file(&long_verbatim, "SQLite backup")?;
+    let long_reopened =
+        Connection::open_with_flags_and_vfs(&long_verbatim, flags, "win32-longpath")?;
+    assert_eq!(
+        long_reopened.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
+        "ok"
+    );
+    assert_eq!(
+        long_reopened.query_row(
+            "SELECT revision FROM runtime_metadata WHERE singleton = 1",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?,
+        12
+    );
+    drop((long_reopened, long_repo));
+
+    Ok(())
+}
