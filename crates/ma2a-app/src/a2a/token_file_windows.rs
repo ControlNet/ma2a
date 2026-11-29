@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write as _},
-    os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+    os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -212,7 +212,7 @@ fn publish_file(staged: &Path, parent: &Path, name: &OsStr) -> Result<(), AppErr
                 if super::is_reserved(&resolved) {
                     return Err(super::reserved_name_error());
                 }
-                if !same_windows_name(&resolved, name) {
+                if !windows_files::eq_ignore_case(&resolved, name) {
                     return Err(AppError::Usage(
                         "another entry now uses this token file's short name; give this adapter its full --token-file name",
                     ));
@@ -256,27 +256,6 @@ fn acquire_init_lock(locks: &Path) -> io::Result<(File, bool)> {
         return Err(error);
     }
     Ok((file, created))
-}
-
-fn utf16_folded(
-    units: &[u16],
-) -> impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>> + '_ {
-    char::decode_utf16(units.iter().copied()).flat_map(|res| {
-        let (first, rest) = match res {
-            Ok(ch) => {
-                let mut upper = ch.to_uppercase();
-                (upper.next().map(Ok), Some(upper))
-            }
-            Err(surrogate) => (Some(Err(surrogate)), None),
-        };
-        first.into_iter().chain(rest.into_iter().flatten().map(Ok))
-    })
-}
-
-fn same_windows_name(left: &OsStr, right: &OsStr) -> bool {
-    let left_units = left.encode_wide().collect::<Vec<_>>();
-    let right_units = right.encode_wide().collect::<Vec<_>>();
-    utf16_folded(&left_units).eq(utf16_folded(&right_units))
 }
 
 pub(super) fn lease_name(parent: &Path, name: &OsStr) -> io::Result<OsString> {
