@@ -5,9 +5,12 @@ use std::{fs, path::Path, process::Command};
 use ma2a_core::service::{FilesResult, ServiceError};
 
 use super::{probe_alias, rp, temp_root};
-use crate::files::ops::{
-    Failure, mkdir,
-    windows_hooks::{Stage, install},
+use crate::files::{
+    ops::{
+        Failure, mkdir, remove,
+        windows_hooks::{Stage, install},
+    },
+    stop::Stop,
 };
 
 fn deny_everyone(path: &Path, rights: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -60,5 +63,83 @@ fn mkdir_parents_rechecks_collisions_and_late_reserved_aliases()
         })
     );
     assert!(downloads.is_dir());
+    Ok(())
+}
+
+fn set_non_surrogate_reparse_point(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let text = dir.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let escaped = stripped.replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class Ma2aOpsReparseHelper {{
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_SHARE_READ = 1;
+    const uint FILE_SHARE_WRITE = 2;
+    const uint FILE_SHARE_DELETE = 4;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr handle, uint code, byte[] inBuf, int inSize, IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    public static void SetNonSurrogate(string path) {{
+        IntPtr h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {{
+            byte[] buf = new byte[24];
+            buf[0] = 0x42;
+            byte[] guid = new Guid("7c2c4c6e-9e6a-4f7c-8a5c-112233445566").ToByteArray();
+            Array.Copy(guid, 0, buf, 8, 16);
+            int returned;
+            if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, buf.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero)) {{
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }}
+        }} finally {{
+            CloseHandle(h);
+        }}
+    }}
+}}
+"@
+[Ma2aOpsReparseHelper]::SetNonSurrogate('{escaped}')
+"#
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "set_non_surrogate_reparse_point failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_recursive_deletes_top_level_non_surrogate_reparse_dir_as_leaf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = temp_root("top-reparse-remove")?;
+    let reparse = root.0.join("reparse_dir");
+    fs::create_dir(&reparse)?;
+    set_non_surrogate_reparse_point(&reparse)?;
+
+    let result = remove(&root.0, &rp("reparse_dir")?, (true, &Stop::default()));
+    assert_eq!(result, Ok(FilesResult::Done));
+    assert!(!reparse.exists());
     Ok(())
 }

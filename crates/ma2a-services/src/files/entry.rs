@@ -17,7 +17,17 @@ impl Entry {
     /// Reads the metadata of an entry opened or listed without following it.
     pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         let file_type = metadata.file_type();
-        let kind = if file_type.is_symlink() {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt as _;
+
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        let kind = if file_type.is_symlink() || is_reparse {
             FileKind::Symlink
         } else if file_type.is_dir() {
             FileKind::Directory
