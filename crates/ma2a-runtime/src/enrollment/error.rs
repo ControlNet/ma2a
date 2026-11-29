@@ -29,6 +29,7 @@ enum EnrollmentErrorKind {
     Cancelled,
     Conflict,
     SpaceFull,
+    SpaceHistoryFull,
     AddressUnavailable,
     BootstrapUnavailable,
     Busy,
@@ -51,6 +52,9 @@ impl EnrollmentErrorCode {
     /// The Space already has as many members as its policy allows; the invitation stayed unused
     /// and the same redemption can be retried once a member leaves.
     pub const SPACE_FULL: Self = Self(EnrollmentErrorKind::SpaceFull);
+    /// The Space's manifest history or revocation reserve is full; the invitation stayed unused
+    /// and the candidate's request ID is released.
+    pub const SPACE_HISTORY_FULL: Self = Self(EnrollmentErrorKind::SpaceHistoryFull);
     /// The Space owner has no usable published address yet; the invitation stayed unused and
     /// the same redemption can be retried once publication recovers.
     pub const ADDRESS_UNAVAILABLE: Self = Self(EnrollmentErrorKind::AddressUnavailable);
@@ -88,6 +92,7 @@ impl EnrollmentError {
                 5 => EnrollmentErrorKind::SpaceFull,
                 6 => EnrollmentErrorKind::AddressUnavailable,
                 7 => EnrollmentErrorKind::BootstrapUnavailable,
+                8 => EnrollmentErrorKind::SpaceHistoryFull,
                 _ => EnrollmentErrorKind::Internal,
             },
             None,
@@ -136,6 +141,7 @@ impl EnrollmentError {
                         | EnrollmentErrorKind::Cancelled
                         | EnrollmentErrorKind::Conflict
                         | EnrollmentErrorKind::SpaceFull
+                        | EnrollmentErrorKind::SpaceHistoryFull
                         | EnrollmentErrorKind::AddressUnavailable,
                     Some(EnrollmentStage::OwnerRedemption),
                 )
@@ -162,6 +168,9 @@ impl fmt::Display for EnrollmentError {
             EnrollmentErrorKind::SpaceFull => {
                 "Space already has as many members as its policy allows"
             }
+            EnrollmentErrorKind::SpaceHistoryFull => {
+                "Space manifest history is full and cannot admit another member"
+            }
             EnrollmentErrorKind::AddressUnavailable => {
                 "Space owner address is not published yet; retry once available"
             }
@@ -177,3 +186,17 @@ impl fmt::Display for EnrollmentError {
 }
 
 impl Error for EnrollmentError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnrollmentError, EnrollmentErrorCode, EnrollmentStage};
+
+    #[test]
+    fn space_history_full_status_is_distinct_and_no_effect() {
+        let error = EnrollmentError::from_status(8).at_stage(EnrollmentStage::OwnerRedemption);
+        assert_eq!(error.code(), EnrollmentErrorCode::SPACE_HISTORY_FULL);
+        assert_ne!(error.code(), EnrollmentErrorCode::SPACE_FULL);
+        assert_ne!(error.code(), EnrollmentErrorCode::CONFLICT);
+        assert!(error.is_no_effect());
+    }
+}

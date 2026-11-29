@@ -209,6 +209,7 @@ fn enrollment_protocol_error(error: &crate::EnrollmentError) -> ProtocolError {
         ProtocolError::NOT_FOUND
     } else if error.code() == crate::EnrollmentErrorCode::CONFLICT
         || error.code() == crate::EnrollmentErrorCode::SPACE_FULL
+        || error.code() == crate::EnrollmentErrorCode::SPACE_HISTORY_FULL
     {
         ProtocolError::CONFLICT
     } else if error.code() == crate::EnrollmentErrorCode::BUSY

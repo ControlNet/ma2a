@@ -68,6 +68,8 @@ mod space_leave_refusals;
 mod space_redeem_crash;
 #[path = "server_tests/space_redeem_full.rs"]
 mod space_redeem_full;
+#[path = "server_tests/space_redeem_history_full.rs"]
+mod space_redeem_history_full;
 #[path = "server_tests/space_redeem_lost_expire.rs"]
 mod space_redeem_lost_expire;
 #[path = "server_tests/space_redeem_owner_address.rs"]

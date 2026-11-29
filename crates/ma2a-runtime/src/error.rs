@@ -149,6 +149,14 @@ impl RuntimeError {
         )
     }
 
+    /// The named Space's manifest history or revocation reserve has no room for a change.
+    pub(crate) const fn is_space_history_full(&self) -> bool {
+        matches!(
+            self.0,
+            RuntimeErrorKind::Store(StoreError::SpaceHistoryFull)
+        )
+    }
+
     /// A targeted control sync did not dial the requested peer at all.
     pub(crate) const fn is_control_not_dialed(&self) -> bool {
         matches!(self.0, RuntimeErrorKind::ControlNotDialed)
