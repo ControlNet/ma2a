@@ -158,5 +158,37 @@ describe("runtime controller open-stream liveness", () => {
     expect(replaceReads).toBe(2)
     expect(replaceGiven.closed()).toBe(1)
     replaceController.stop()
+
+    // Disconnect and resync-required each cancel the open stream's liveness deadline immediately,
+    // both on immediate replacement and when repeated resyncs enter backoff.
+    for (const trigger of ["onDisconnect", "onResyncRequired"] as const) {
+      const scheduler = new ManualScheduler()
+      let reads = 0
+      const given = fakeClient(() => {
+        reads += 1
+        return Promise.resolve(runtimeSnapshot(30 + reads))
+      })
+      const controller = new RuntimeController(
+        { onRuntime: () => undefined, onSessionExpired: () => undefined, onError: () => undefined },
+        given.client,
+        scheduler,
+      )
+      await controller.start()
+      given.callbacks[0]?.onOpen()
+      scheduler.advance(STREAM_LIVENESS_DEADLINE_MS - 100)
+      given.callbacks[0]?.[trigger]()
+      await flushRecovery()
+      given.callbacks[1]?.onOpen()
+      scheduler.advance(100)
+      await flushRecovery()
+      expect(reads).toBe(2)
+      expect(given.closed()).toBe(1)
+
+      given.callbacks[1]?.[trigger]()
+      await flushRecovery()
+      expect(given.closed()).toBe(2)
+      expect(scheduler.pending()).toBe(2)
+      controller.stop()
+    }
   })
 })
