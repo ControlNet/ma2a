@@ -103,7 +103,7 @@ pub(crate) async fn events(
 
 impl EventProducer {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
+        let mut interval = poll_interval();
         loop {
             if !wait_for_poll(&self.sender, &mut interval).await {
                 return;
@@ -171,6 +171,10 @@ impl EventCursor {
         self.view_sequence = current.view_sequence;
         true
     }
+}
+
+pub(super) fn poll_interval() -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + POLL_INTERVAL, POLL_INTERVAL)
 }
 
 pub(super) async fn wait_for_poll(

@@ -43,6 +43,28 @@ async fn revocation_during_snapshot_read_prevents_notification()
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn first_poll_interval_waits_for_poll_interval_instead_of_firing_immediately() {
+    let (sender, _receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    let mut interval = poll_interval();
+    let immediate = tokio::time::timeout(
+        Duration::from_millis(500),
+        wait_for_poll(&sender, &mut interval),
+    )
+    .await;
+    assert!(
+        immediate.is_err(),
+        "first poll tick must wait POLL_INTERVAL after baseline read"
+    );
+    tokio::time::advance(POLL_INTERVAL).await;
+    let ready = tokio::time::timeout(
+        Duration::from_millis(50),
+        wait_for_poll(&sender, &mut interval),
+    )
+    .await;
+    assert!(matches!(ready, Ok(true)));
+}
+
 pub(super) struct TestState(pub(super) std::path::PathBuf);
 
 impl Drop for TestState {
