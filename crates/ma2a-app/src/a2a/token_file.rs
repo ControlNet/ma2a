@@ -48,9 +48,7 @@ fn locate(path: &Path) -> Result<(ParentPin, PathBuf, &OsStr), AppError> {
         }
     })?;
     if is_reserved(name) {
-        return Err(AppError::Usage(
-            "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
-        ));
+        return Err(reserved_name_error());
     }
     let parent = path
         .parent()
@@ -74,6 +72,12 @@ fn is_reserved(name: &OsStr) -> bool {
     name.as_encoded_bytes()
         .get(..RESERVED_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX.as_bytes()))
+}
+
+const fn reserved_name_error() -> AppError {
+    AppError::Usage(
+        "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
+    )
 }
 
 fn store_error(error: ma2a_store::StoreError) -> AppError {
@@ -114,20 +118,12 @@ fn claim_with(
 ) -> Result<Claim, AppError> {
     let (parent_pin, parent, name) = locate(path)?;
     let locks = parent.join(LOCK_DIRECTORY);
+    #[cfg(not(windows))]
     ma2a_store::ensure_private_directory(&locks, "A2A lock directory").map_err(store_error)?;
     #[cfg(windows)]
-    let locks_pin = ma2a_services::windows_files::pin_private_directory(&locks)?;
-    #[cfg(windows)]
-    let _init_lock = windows::acquire_init_lock(&locks)?;
-    #[cfg(windows)]
-    let lease_name = windows::lease_name(&parent, name)?;
+    let (mut locks_guard, lease_name) = windows::prepare_locks(&parent, &locks, name)?;
     #[cfg(not(windows))]
     let lease_name = name.to_os_string();
-    if is_reserved(&lease_name) {
-        return Err(AppError::Usage(
-            "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
-        ));
-    }
     let path = parent.join(&lease_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
@@ -137,6 +133,8 @@ fn claim_with(
         options.mode(0o600);
     }
     let lock = options.open(locks.join(&lease_name))?;
+    #[cfg(windows)]
+    locks_guard.keep_locks();
     match lock.try_lock() {
         Ok(()) => {
             before_publish();
@@ -153,7 +151,7 @@ fn claim_with(
             Ok(Claim {
                 _lock: lock,
                 #[cfg(windows)]
-                _locks_pin: locks_pin,
+                _locks_pin: locks_guard.into_pin()?,
                 _parent_pin: parent_pin,
                 path,
             })
@@ -230,9 +228,7 @@ fn write_staged(
     {
         let lease_name = windows::lease_name(&parent, name)?;
         if is_reserved(&lease_name) {
-            return Err(AppError::Usage(
-                "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
-            ));
+            return Err(reserved_name_error());
         }
         windows::write_staged((parent_pin, &parent), (&lease_name, token), names)
     }
