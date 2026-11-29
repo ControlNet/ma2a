@@ -156,7 +156,7 @@ mod lookup;
 mod pin;
 mod verbatim;
 
-pub use lookup::actual_entry_name;
+pub use lookup::{actual_entry_name, eq_ignore_case};
 pub(crate) use pin::pin;
 pub use pin::{pin_directory, pin_private_directory};
 use verbatim::{is_verbatim_or_device, wrap_verbatim};

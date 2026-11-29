@@ -15,10 +15,10 @@ const fn is_windows_invalid_byte(byte: u8) -> bool {
         )
 }
 
-fn utf16_folded(
-    units: &[u16],
-) -> impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>> + '_ {
-    char::decode_utf16(units.iter().copied()).flat_map(|res| {
+fn utf16_folded<I: IntoIterator<Item = u16>>(
+    units: I,
+) -> impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>> {
+    char::decode_utf16(units).flat_map(|res| {
         let (first, rest) = match res {
             Ok(ch) => {
                 let mut upper = ch.to_uppercase();
@@ -31,7 +31,12 @@ fn utf16_folded(
 }
 
 fn eq_ignore_windows_case(left: &[u16], right: &[u16]) -> bool {
-    utf16_folded(left).eq(utf16_folded(right))
+    utf16_folded(left.iter().copied()).eq(utf16_folded(right.iter().copied()))
+}
+
+/// Returns whether two Windows file names match under Unicode case folding.
+pub fn eq_ignore_case(left: &OsStr, right: &OsStr) -> bool {
+    utf16_folded(left.encode_wide()).eq(utf16_folded(right.encode_wide()))
 }
 
 fn utf16_cstr(units: &[u16]) -> &[u16] {

@@ -66,11 +66,7 @@ impl Partial {
         let (helpers, lease) = Helpers::open(parent, &name, check)?;
         // When an 8.3 alias resolved to a differently named existing entry, bind the helper
         // files and final publication to that actual entry name while preserving case variants.
-        let name = if lease
-            .key()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(name.as_encoded_bytes())
-        {
+        let name = if super::same_lease_key(lease.key(), &name) {
             name
         } else {
             lease.key().to_os_string()

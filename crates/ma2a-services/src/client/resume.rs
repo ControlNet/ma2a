@@ -215,6 +215,18 @@ impl SyncPart for RealSync {
     }
 }
 
+/// Whether two lease keys name the same destination spelling on this platform.
+pub(super) fn same_lease_key(left: &OsStr, right: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows_files::eq_ignore_case(left, right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()> {
     match directory.remove_file(name) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -233,6 +245,10 @@ mod hard_link_tests;
 #[cfg(all(test, unix))]
 #[path = "resume/publish_tests.rs"]
 mod publish_tests;
+
+#[cfg(all(test, windows))]
+#[path = "resume/publish_windows_tests.rs"]
+mod publish_windows_tests;
 
 #[cfg(all(test, unix))]
 #[path = "resume/sync_tests.rs"]

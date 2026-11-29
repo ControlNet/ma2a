@@ -474,3 +474,67 @@ async fn windows_short_alias_of_private_directory_is_refused_without_touching_pr
     assert!(!fresh_private.exists());
     Ok(())
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_unicode_case_variant_destination_replaces_and_resumes() -> TestResult {
+    let local = TempRoot::new("download-unicode-case")?;
+    let lower = local.path().join("caf\u{00e9}.txt");
+    let upper = local.path().join("CAF\u{00c9}.txt");
+
+    // Absent at open, then Unicode uppercase variant appears before replace publish.
+    let mut partial = Partial::open(&lower, "peer docs:/cafe", false).await?;
+    partial.sink().0.write_all(b"new-cafe").await?;
+    std::fs::write(&upper, b"old-cafe")?;
+    partial.finish(true).await?;
+    assert_eq!(std::fs::read(&lower)?, b"new-cafe");
+
+    // Progress started while absent must resume when the Unicode case variant exists later.
+    let resume_dir = TempRoot::new("download-unicode-resume")?;
+    let resume_lower = resume_dir.path().join("caf\u{00e9}.txt");
+    let resume_upper = resume_dir.path().join("CAF\u{00c9}.txt");
+
+    let mut first = Partial::open(&resume_lower, "peer docs:/cafe", true).await?;
+    first.begin(ContentIdentity::new(10, 1)).await?;
+    first.sink().0.write_all(b"prefix").await?;
+    first.sink().0.flush().await?;
+    drop(first);
+
+    std::fs::write(&resume_upper, b"existing")?;
+    let mut resumed = Partial::open(&resume_lower, "peer docs:/cafe", true).await?;
+    assert_eq!(
+        resumed.offset(),
+        6,
+        "resuming caf\u{00e9}.txt must keep its partial name when CAF\u{00c9}.txt exists"
+    );
+    resumed.sink().0.write_all(b"tail").await?;
+    resumed.finish(true).await?;
+    assert_eq!(std::fs::read(&resume_lower)?, b"prefixtail");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_late_short_alias_created_before_finish_is_refused_without_overwriting()
+-> TestResult {
+    let local = TempRoot::new("download-late-8dot3")?;
+    let long_path = local.path().join("report-long-name.txt");
+    std::fs::write(&long_path, b"probe")?;
+    let short_name = windows_short_name(&long_path)?
+        .ok_or("volume did not assign an 8.3 short name to report-long-name.txt")?;
+    std::fs::remove_file(&long_path)?;
+
+    let short_path = local.path().join(&short_name);
+    let mut partial = Partial::open(&short_path, "peer docs:/report", false).await?;
+    partial.sink().0.write_all(b"download-payload").await?;
+
+    std::fs::write(&long_path, b"unleased-keep")?;
+    let published = partial.finish(true).await;
+    assert_eq!(
+        published.err().map(|error| error.kind()),
+        Some(ErrorKind::WouldBlock),
+        "late file taking short alias {short_name} must be refused on finish(true)"
+    );
+    assert_eq!(std::fs::read(&long_path)?, b"unleased-keep");
+    Ok(())
+}

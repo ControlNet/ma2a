@@ -10,6 +10,10 @@ use super::{
     remove_if_present, take_held,
 };
 
+#[cfg(windows)]
+#[path = "end_windows.rs"]
+mod windows;
+
 impl Partial {
     /// Publishes the verified partial file as the destination and forgets the sidecar.
     ///
@@ -25,7 +29,7 @@ impl Partial {
     /// Returns [`io::ErrorKind::AlreadyExists`] when the destination exists and `replace` is
     /// false (the partial file is kept), or another local file error.
     pub async fn finish(self, replace: bool) -> io::Result<()> {
-        self.finish_inner(replace, false).await
+        self.finish_with_hook((replace, false), || {}).await
     }
 
     /// Publishes the verified partial file as the destination, discarding all helper files if
@@ -35,17 +39,19 @@ impl Partial {
     /// Returns [`io::ErrorKind::AlreadyExists`] when the destination exists and `replace` is
     /// false, or another local file error.
     pub async fn finish_or_discard(self, replace: bool) -> io::Result<()> {
-        self.finish_inner(replace, true).await
+        self.finish_with_hook((replace, true), || {}).await
     }
 
-    async fn finish_inner(mut self, replace: bool, discard_on_error: bool) -> io::Result<()> {
-        if let Err(error) = self.file.flush().await {
-            if discard_on_error {
-                let _discarded = self.discard().await;
-            }
-            return Err(error);
-        }
-        if let Err(error) = self.file.sync_all().await {
+    pub(super) async fn finish_with_hook(
+        mut self,
+        (replace, discard_on_error): (bool, bool),
+        before_publish: impl FnOnce() + Send + 'static,
+    ) -> io::Result<()> {
+        let synced = match self.file.flush().await {
+            Ok(()) => self.file.sync_all().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = synced {
             if discard_on_error {
                 let _discarded = self.discard().await;
             }
@@ -66,7 +72,7 @@ impl Partial {
             publish_blocking(
                 (file, helpers, lease),
                 (name, part, sidecar, staged),
-                (replace, discard_on_error),
+                (replace, discard_on_error, before_publish),
             )
         })
         .await
@@ -118,7 +124,7 @@ fn publish_blocking(
         std::ffi::OsString,
         std::ffi::OsString,
     ),
-    (replace, discard_on_error): (bool, bool),
+    (replace, discard_on_error, before_publish): (bool, bool, impl FnOnce()),
 ) -> io::Result<()> {
     let cleanup = |helpers, lease, part_cleanup| {
         cleanup_after_publish(
@@ -171,25 +177,20 @@ fn publish_blocking(
             return Err(error);
         }
     };
-    if !current_key
-        .as_encoded_bytes()
-        .eq_ignore_ascii_case(lease.key().as_encoded_bytes())
-    {
+    if !super::same_lease_key(&current_key, lease.key()) {
         cleanup(helpers, lease, PartCleanup::Remove);
         return Err(super::lease::in_progress());
     }
-    let to = (&helpers.parent.0, name.as_os_str());
-    let moved = if replace {
-        helpers
-            .directory
-            .rename(&part, to)
-            .map(|()| NoClobber::Moved)
-    } else {
-        helpers.directory.rename_no_clobber(&part, to)
-    };
-    let unlink_error = match moved {
-        Ok(NoClobber::Moved) => None,
-        Ok(NoClobber::LinkedSourceRemains(error)) => Some(error),
+    before_publish();
+    #[cfg(windows)]
+    let moved = windows::publish((&helpers, &lease), (&part, &name), replace);
+    #[cfg(not(windows))]
+    let moved = publish_non_windows(&helpers, (&part, name), replace);
+    let (unlink_error, published_name) = match moved {
+        Ok((NoClobber::Moved, published_name)) => (None, published_name),
+        Ok((NoClobber::LinkedSourceRemains(error), published_name)) => {
+            (Some(error), published_name)
+        }
         Err(error) => {
             cleanup(helpers, lease, PartCleanup::Remove);
             return Err(error);
@@ -200,7 +201,7 @@ fn publish_blocking(
     } else {
         PartCleanup::AlreadyRemoved
     };
-    match helpers.parent.0.names(&name, hashed) {
+    match helpers.parent.0.names(&published_name, hashed) {
         Ok(true) => {}
         Ok(false) => {
             // Whatever is there now may not be ours to remove; report it instead.
@@ -225,6 +226,24 @@ fn publish_blocking(
         return Err(partial_publish_cleanup_failed(&error));
     }
     finish_helper_cleanup(helpers, lease, (&sidecar, &staged))
+}
+
+#[cfg(not(windows))]
+fn publish_non_windows(
+    helpers: &super::Helpers,
+    (part, name): (&std::ffi::OsStr, std::ffi::OsString),
+    replace: bool,
+) -> io::Result<(NoClobber, std::ffi::OsString)> {
+    let to = (&helpers.parent.0, name.as_os_str());
+    let outcome = if replace {
+        helpers
+            .directory
+            .rename(part, to)
+            .map(|()| NoClobber::Moved)
+    } else {
+        helpers.directory.rename_no_clobber(part, to)
+    };
+    outcome.map(|outcome| (outcome, name))
 }
 
 fn finish_helper_cleanup(

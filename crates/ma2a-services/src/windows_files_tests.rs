@@ -185,3 +185,21 @@ fn actual_entry_name_rejects_dos_wildcards_and_enforces_literal_match()
     std::fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn eq_ignore_case_matches_unicode_case_variants() {
+    use std::ffi::OsStr;
+
+    assert!(super::eq_ignore_case(
+        OsStr::new("caf\u{00e9}.txt"),
+        OsStr::new("CAF\u{00c9}.TXT")
+    ));
+    assert!(super::eq_ignore_case(
+        OsStr::new("report.txt"),
+        OsStr::new("REPORT.TXT")
+    ));
+    assert!(!super::eq_ignore_case(
+        OsStr::new("REPORT~1.TXT"),
+        OsStr::new("report-long-name.txt")
+    ));
+}
