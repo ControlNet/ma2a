@@ -35,6 +35,7 @@ export type { RuntimeRetryScheduler }
  * long enough to act on; a slow or failing resync still surfaces.
  */
 export const UNCERTAIN_GRACE_MS = 400
+export const STREAM_OPEN_DEADLINE_MS = 10_000
 
 export class RuntimeController {
   private readonly coordinator: RuntimeStateCoordinator
@@ -201,6 +202,11 @@ export class RuntimeController {
       },
       snapshot.view_sequence,
     )
+    if (!opened && isActive()) {
+      this.retries.armOpen(STREAM_OPEN_DEADLINE_MS, () => {
+        if (!opened && isActive()) refuse()
+      })
+    }
   }
 
   private clearDetails(): void {

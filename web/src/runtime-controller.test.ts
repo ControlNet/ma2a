@@ -2,7 +2,11 @@ import { HTTPError } from "ky"
 import { describe, expect, test } from "vitest"
 
 import { DEFAULT_BOOT_ID, stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
-import { RuntimeController, UNCERTAIN_GRACE_MS } from "./runtime-controller"
+import {
+  RuntimeController,
+  STREAM_OPEN_DEADLINE_MS,
+  UNCERTAIN_GRACE_MS,
+} from "./runtime-controller"
 import { fakeClient, flushRecovery, ManualScheduler } from "./test/runtime-controller-fakes"
 
 describe("runtime controller recovery", () => {
@@ -100,6 +104,7 @@ describe("runtime controller recovery", () => {
     expect(given.bootIds).toEqual([DEFAULT_BOOT_ID, DEFAULT_BOOT_ID])
     expect(given.callbacks).toHaveLength(2)
     expect(given.closed()).toBe(1)
+    given.callbacks[1]?.onOpen()
     expect(scheduler.pending()).toBe(0)
   })
 
@@ -157,9 +162,11 @@ test("an event stream refused at once is reopened only after a growing pause", a
 
   // Then: every reconnect waited, and the pause grew to its bound.
   expect(reads).toBe(5)
-  expect(scheduler.delays.filter((delay) => delay !== UNCERTAIN_GRACE_MS)).toEqual([
-    250, 1_000, 4_000, 4_000,
-  ])
+  expect(
+    scheduler.delays.filter(
+      (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+    ),
+  ).toEqual([250, 1_000, 4_000, 4_000])
 
   // Once a stream opened, losing it reconnects at once and from the first pause again.
   given.callbacks.at(-1)?.onOpen()
@@ -168,7 +175,11 @@ test("an event stream refused at once is reopened only after a growing pause", a
   expect(reads).toBe(6)
   given.callbacks.at(-1)?.onDisconnect()
   await flushRecovery()
-  expect(scheduler.delays.filter((delay) => delay !== UNCERTAIN_GRACE_MS).at(-1)).toBe(250)
+  expect(
+    scheduler.delays
+      .filter((delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS)
+      .at(-1),
+  ).toBe(250)
   controller.stop()
 })
 
@@ -231,6 +242,7 @@ test("an ordinary revision change never paints the snapshot as uncertain", async
 
   expect(connections).not.toContain("uncertain")
   expect(connections.at(-1)).toBe("online")
+  given.callbacks[1]?.onOpen()
   expect(scheduler.pending()).toBe(0)
 })
 

@@ -11,7 +11,11 @@ import {
   runtimeSnapshot as rawSnapshot,
   stampedRuntimeSnapshot as runtimeSnapshot,
 } from "./api/test-fixtures"
-import { RuntimeController, UNCERTAIN_GRACE_MS } from "./runtime-controller"
+import {
+  RuntimeController,
+  STREAM_OPEN_DEADLINE_MS,
+  UNCERTAIN_GRACE_MS,
+} from "./runtime-controller"
 import { fakeClient, flushRecovery, ManualScheduler } from "./test/runtime-controller-fakes"
 
 test("closes the event stream and keeps backoff when an invalidation refresh fails", async () => {
@@ -86,7 +90,11 @@ test("ignores late callbacks from a closed subscription while in offline backoff
   scheduler.runNext()
   await flushRecovery()
   expect(reads).toBe(3)
-  expect(scheduler.delays.filter((delay) => delay !== UNCERTAIN_GRACE_MS)).toEqual([250, 1_000])
+  expect(
+    scheduler.delays.filter(
+      (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+    ),
+  ).toEqual([250, 1_000])
   expect(errors).toHaveLength(2)
   controller.stop()
 })

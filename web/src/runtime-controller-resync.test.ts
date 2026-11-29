@@ -3,11 +3,17 @@ import { describe, expect, test } from "vitest"
 import type { RuntimeApiClient, RuntimeEventCallbacks } from "./api/client"
 import type { SpaceDetails } from "./api/codec"
 import { DEFAULT_BOOT_ID, stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
-import { RuntimeController, UNCERTAIN_GRACE_MS } from "./runtime-controller"
+import {
+  RuntimeController,
+  STREAM_OPEN_DEADLINE_MS,
+  UNCERTAIN_GRACE_MS,
+} from "./runtime-controller"
 import { fakeClient, flushRecovery, ManualScheduler } from "./test/runtime-controller-fakes"
 
 function retryDelays(scheduler: ManualScheduler): number[] {
-  return scheduler.delays.filter((delay) => delay !== UNCERTAIN_GRACE_MS)
+  return scheduler.delays.filter(
+    (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+  )
 }
 
 function spaceDetail(index: number): SpaceDetails {
@@ -107,7 +113,7 @@ describe("runtime controller resync backoff", () => {
       given.callbacks.at(-1)?.onOpen()
       given.callbacks.at(-1)?.onResyncRequired()
       await flushRecovery()
-      if (scheduler.pending() > 0) {
+      if (i > 0) {
         scheduler.runNext()
         await flushRecovery()
       }
@@ -131,9 +137,10 @@ describe("runtime controller resync backoff", () => {
     given.callbacks.at(-1)?.onResyncRequired()
     await flushRecovery()
     expect(reads).toBe(readsBeforeStableResync + 1)
-    expect(scheduler.pending()).toBe(0)
+    expect(scheduler.pending()).toBe(1)
 
     given.callbacks.at(-1)?.onOpen()
+    expect(scheduler.pending()).toBe(0)
     given.callbacks.at(-1)?.onResyncRequired()
     await flushRecovery()
     expect(retryDelays(scheduler).at(-1)).toBe(250)
@@ -180,8 +187,9 @@ describe("runtime controller resync backoff", () => {
     given.callbacks.at(-1)?.onResyncRequired()
     await flushRecovery()
     expect(reads).toBe(readsBeforeNextResync + 1)
-    expect(scheduler.pending()).toBe(0)
+    expect(scheduler.pending()).toBe(1)
     controller.stop()
+    expect(scheduler.pending()).toBe(0)
   })
 
   test("pauses Space detail loading during resync backoff and cancels on stop", async () => {

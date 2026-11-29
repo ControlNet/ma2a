@@ -3,7 +3,11 @@ import { describe, expect, test } from "vitest"
 import type { RuntimeApiClient, RuntimeEventCallbacks } from "./api/client"
 import type { SpaceDetails } from "./api/codec"
 import { DEFAULT_BOOT_ID, stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
-import { RuntimeController, UNCERTAIN_GRACE_MS } from "./runtime-controller"
+import {
+  RuntimeController,
+  STREAM_OPEN_DEADLINE_MS,
+  UNCERTAIN_GRACE_MS,
+} from "./runtime-controller"
 import { STREAM_STABLE_MS } from "./runtime-controller-support"
 import {
   fakeClient,
@@ -13,7 +17,9 @@ import {
 } from "./test/runtime-controller-fakes"
 
 function retryDelays(scheduler: ManualScheduler): number[] {
-  return scheduler.delays.filter((delay) => delay !== UNCERTAIN_GRACE_MS)
+  return scheduler.delays.filter(
+    (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+  )
 }
 
 describe("runtime controller post-open disconnect backoff", () => {
