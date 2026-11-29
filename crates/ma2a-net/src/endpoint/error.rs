@@ -122,14 +122,13 @@ impl NetError {
 
     pub(crate) const fn control_from_dial(error: &crate::DialFailure) -> Self {
         match error.class() {
-            crate::ConnectionErrorClass::Transient | crate::ConnectionErrorClass::Cancelled => {
-                Self::control_transient()
-            }
+            crate::ConnectionErrorClass::Transient => Self::control_transient(),
             crate::ConnectionErrorClass::Authorization
             | crate::ConnectionErrorClass::Version
             | crate::ConnectionErrorClass::Revocation
             | crate::ConnectionErrorClass::MalformedInput
-            | crate::ConnectionErrorClass::Policy => Self::control_permanent(),
+            | crate::ConnectionErrorClass::Policy
+            | crate::ConnectionErrorClass::Cancelled => Self::control_permanent(),
         }
     }
 

@@ -127,4 +127,33 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(attempts.get(), 3);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_dial_is_permanent_and_not_retried() {
+        // Given
+        let error = NetError::control_from_dial(&crate::DialFailure::cancelled());
+        assert!(!error.is_transient_control());
+        let attempts = Cell::new(0_usize);
+        let jitter_calls = Cell::new(0_usize);
+
+        // When
+        let result = exchange_with_retry(
+            || {
+                attempts.set(attempts.get() + 1);
+                ready(Err(NetError::control_from_dial(
+                    &crate::DialFailure::cancelled(),
+                )))
+            },
+            |_| {
+                jitter_calls.set(jitter_calls.get() + 1);
+                Ok(std::time::Duration::from_millis(100))
+            },
+        )
+        .await;
+
+        // Then
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(jitter_calls.get(), 0);
+    }
 }
