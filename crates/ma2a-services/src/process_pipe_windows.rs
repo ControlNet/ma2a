@@ -1,9 +1,9 @@
-//! Cancellable overlapped output pipes for supervised Windows children.
+//! Cancellable overlapped child pipes on Windows.
 //!
 //! Tokio's Windows `ChildStdout` and `ChildStderr` run synchronous `ReadFile` calls on the
-//! blocking pool, so aborting a reader task at the drain deadline leaves a blocking thread
-//! stuck whenever a descendant inherited the write end. Using IOCP-backed named-pipe readers
-//! with an owner-only DACL lets the drain deadline drop and cancel both readers immediately.
+//! blocking pool, so dropping a reader task leaves a blocking thread stuck whenever a descendant
+//! inherited the write end. Using IOCP-backed named-pipe readers with an owner-only DACL lets
+//! callers drop and cancel both readers immediately.
 
 use std::{fmt::Write as _, fs::OpenOptions, io, num::NonZeroU8, process::Stdio};
 
@@ -13,11 +13,11 @@ use interprocess::os::windows::{
 };
 
 /// Overlapped byte-stream reader paired with a child's synchronous stdout or stderr handle.
-pub(super) type OutputReader = PipeStream<pipe_mode::Bytes, pipe_mode::None>;
+pub(crate) type OutputReader = PipeStream<pipe_mode::Bytes, pipe_mode::None>;
 
-/// Creates one owner-private overlapped pipe pair: an async read end for the supervisor and a
+/// Creates one owner-private overlapped pipe pair: an async read end for the parent and a
 /// synchronous write `Stdio` handle for the child.
-pub(super) async fn output_pipe() -> io::Result<(OutputReader, Stdio)> {
+pub(crate) async fn output_pipe() -> io::Result<(OutputReader, Stdio)> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let mut hex = String::with_capacity(32);

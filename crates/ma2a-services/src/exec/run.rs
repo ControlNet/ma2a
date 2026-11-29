@@ -26,6 +26,12 @@ pub(super) struct Limits<'a> {
     pub(super) shutdown: &'a CancellationToken,
 }
 
+/// Child output pipes drained by [`outbound`].
+pub(super) struct Output<O, E> {
+    pub(super) stdout: Option<O>,
+    pub(super) stderr: Option<E>,
+}
+
 /// Terminal facts of one run.
 #[derive(Debug)]
 pub(super) struct Run {
@@ -140,12 +146,17 @@ where
 }
 
 /// Streams output until exit plus a short drain, or until a stop condition; then kills.
-pub(super) async fn outbound<W: AsyncWrite + Unpin>(
-    (spawned, writer): (&mut Spawned, &mut FrameWriter<W>),
+pub(super) async fn outbound<W, O, E>(
+    ((spawned, output), writer): ((&mut Spawned, Output<O, E>), &mut FrameWriter<W>),
     (limits, cancelled): (Limits<'_>, oneshot::Receiver<ServiceError>),
     done: oneshot::Sender<()>,
-) -> Run {
-    let (mut stdout, mut stderr) = (spawned.child.stdout.take(), spawned.child.stderr.take());
+) -> Run
+where
+    W: AsyncWrite + Unpin,
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+{
+    let (mut stdout, mut stderr) = (output.stdout, output.stderr);
     let mut buffers = (
         vec![0_u8; MAX_DATA_CHUNK_LEN],
         vec![0_u8; MAX_DATA_CHUNK_LEN],

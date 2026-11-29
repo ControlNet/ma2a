@@ -4,6 +4,10 @@ use std::{path::PathBuf, process::ExitStatus};
 
 use ma2a_core::service::{ProcessSpec, ServiceError, Termination};
 
+#[cfg(windows)]
+#[path = "process_pipe_windows.rs"]
+pub(crate) mod pipe_windows;
+
 /// Returns the absolute working directory for a spec: its `cwd`, else the home directory.
 pub(crate) fn working_directory(spec: &ProcessSpec) -> Result<PathBuf, ServiceError> {
     let directory = match spec.cwd() {

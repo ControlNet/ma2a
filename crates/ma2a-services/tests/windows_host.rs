@@ -11,14 +11,18 @@ use std::{
 };
 
 use ma2a_core::service::{
-    Channel as DataChannel, FrameKind, LogFrom, ProcessId, ProcessSpec, ProcessStart, ServiceError,
-    Termination,
+    Channel as DataChannel, EndReason, ExecRequest, FrameKind, LogFrom, ProcessId, ProcessResult,
+    ProcessSpec, ProcessStart, ServiceError, Termination,
 };
-use ma2a_services::supervisor::{
-    Channel, Credentials, EndCause, GO_DEADLINE, Launch, SupervisorAddress, SupervisorRequest,
-    SupervisorStatus, launch::ready, log, log_directory, status, supervise,
+use ma2a_services::{
+    OperationEnd, serve_exec,
+    supervisor::{
+        Channel, Credentials, EndCause, GO_DEADLINE, Launch, SupervisorAddress, SupervisorRequest,
+        SupervisorStatus, launch::ready, log, log_directory, status, supervise,
+    },
 };
-use support::{TempRoot, TestResult};
+use support::{TempRoot, TestResult, drain, pipe_with};
+use tokio_util::sync::CancellationToken;
 
 /// A supervisor of `program args` with stdin, in a fresh directory.
 fn supervised(
@@ -255,5 +259,121 @@ fn supervisor_exits_within_drain_and_linger_while_descendant_holds_output_pipes(
     supervisor_thread
         .join()
         .map_err(|_| "supervisor thread panicked")?;
+    Ok(())
+}
+
+async fn run_exec_and_probe_blocking_pool(
+    request: ExecRequest,
+    pid_tx: std_mpsc::Sender<u32>,
+) -> TestResult {
+    let ((mut client_reader, _client_writer), (mut server_reader, mut server_writer)) =
+        pipe_with(1 << 20);
+    let shutdown = CancellationToken::new();
+    let (report, frames) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            serve_exec(request, &shutdown, (&mut server_reader, &mut server_writer)),
+            drain(&mut client_reader)
+        )
+    })
+    .await?;
+    let frames = frames?;
+    assert_eq!(report.end, OperationEnd::Completed);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for frame in frames
+        .iter()
+        .filter(|frame| frame.kind() == FrameKind::Data)
+    {
+        match frame.data()? {
+            (DataChannel::Output, bytes) => stdout.extend_from_slice(bytes),
+            (DataChannel::Error, bytes) => stderr.extend_from_slice(bytes),
+            (DataChannel::Input, _) => {}
+        }
+    }
+    let last = frames.last().ok_or("missing outcome frame")?;
+    assert_eq!(last.kind(), FrameKind::Outcome);
+    let result = ProcessResult::decode_outcome(last.payload())?
+        .map_err(|error| format!("exec outcome error: {error:?}"))?;
+    assert_eq!(
+        (result.termination, result.reason),
+        (Termination::Exited(0), EndReason::Completed)
+    );
+    let descendant_pid = parse_descendant_pid(&stdout)
+        .ok_or_else(|| format!("missing descendant pid in stdout: {stdout:?}"))?;
+    let _sent = pid_tx.send(descendant_pid);
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("err-before-exit"),
+        "missing stderr output: {stderr:?}"
+    );
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(|| 42_u8),
+    )
+    .await
+    .map_err(|_| "blocking pool exhausted by stuck Exec output reader")??;
+    assert_eq!(probe, 42);
+    Ok(())
+}
+
+#[test]
+fn exec_exits_and_frees_blocking_pool_while_descendant_holds_output_pipes() -> TestResult {
+    // Given: a short-lived Exec child that launches an idle background descendant inheriting
+    // stdout and stderr, writes to both, and exits 0.
+    let script = "$psi = New-Object System.Diagnostics.ProcessStartInfo; \
+        $psi.FileName = 'powershell.exe'; \
+        $psi.Arguments = '-NoProfile -Command Start-Sleep 60'; \
+        $psi.UseShellExecute = $false; \
+        $p = [System.Diagnostics.Process]::Start($psi); \
+        [Console]::Out.WriteLine(\"DESC=$($p.Id)\"); [Console]::Out.Flush(); \
+        [Console]::Error.WriteLine('err-before-exit'); [Console]::Error.Flush()";
+    let spec = ProcessSpec::new(
+        Some("powershell".to_owned()),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ],
+        None,
+    )?;
+    let request = ExecRequest::new(spec, false, 30_000)?;
+    let mut guard = KillPidOnDrop(None);
+
+    // Run serve_exec inside a dedicated Tokio runtime with a 2-thread blocking pool so stuck
+    // ChildStdout/ChildStderr reads saturate the pool and block runtime Drop.
+    let (pid_tx, pid_rx) = std_mpsc::channel::<u32>();
+    let (done_tx, done_rx) = std_mpsc::channel::<TestResult>();
+    let exec_thread = std::thread::spawn(move || {
+        let outcome = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            .and_then(|runtime| {
+                let inner = runtime.block_on(run_exec_and_probe_blocking_pool(request, pid_tx));
+                drop(runtime);
+                inner
+            });
+        let _sent = done_tx.send(outcome);
+    });
+
+    if let Ok(pid) = pid_rx.recv_timeout(Duration::from_secs(20)) {
+        guard.0 = Some(pid);
+    }
+    let shutdown_start = Instant::now();
+    let result = done_rx.recv_timeout(Duration::from_secs(15)).map_err(|_| {
+        format!(
+            "Exec runtime hung for {:?} while descendant {:?} held output pipes",
+            shutdown_start.elapsed(),
+            guard.0
+        )
+    })?;
+    result?;
+    let descendant_pid = guard.0.ok_or("missing descendant pid")?;
+    assert!(
+        process_alive(descendant_pid)?,
+        "descendant {descendant_pid} should still be alive when Exec runtime exits"
+    );
+    drop(guard);
+    exec_thread.join().map_err(|_| "exec thread panicked")?;
     Ok(())
 }

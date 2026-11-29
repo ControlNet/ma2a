@@ -99,11 +99,11 @@ async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, LogPumps)> {
     });
     #[cfg(windows)]
     let (stdout, stderr) = {
-        let Ok((out_read, out_write)) = pipe_windows::output_pipe().await else {
+        let Ok((out_read, out_write)) = process::pipe_windows::output_pipe().await else {
             shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
             return None;
         };
-        let Ok((err_read, err_write)) = pipe_windows::output_pipe().await else {
+        let Ok((err_read, err_write)) = process::pipe_windows::output_pipe().await else {
             shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
             return None;
         };
@@ -265,9 +265,6 @@ mod incomplete_tests;
 #[cfg(all(test, unix))]
 #[path = "host_child_log_tests.rs"]
 mod log_tests;
-#[cfg(windows)]
-#[path = "host_child_pipe_windows.rs"]
-mod pipe_windows;
 #[cfg(test)]
 #[path = "host_child_pump_tests.rs"]
 mod pump_tests;
