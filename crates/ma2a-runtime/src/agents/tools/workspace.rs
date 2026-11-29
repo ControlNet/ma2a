@@ -27,10 +27,9 @@ fn components(relative: &str) -> Result<Vec<&str>, ToolError> {
     if parts.is_empty()
         || relative.contains('\\')
         || parts.iter().any(|part| {
-            part.contains(':')
-                || part.ends_with(['.', ' '])
-                || ma2a_services::files::is_windows_reserved(part)
-                || ma2a_services::client::resume::is_private_directory(std::ffi::OsStr::new(part))
+            let part = std::ffi::OsStr::new(part);
+            ma2a_services::client::resume::is_invalid_windows_component(part)
+                || ma2a_services::client::resume::is_private_directory(part)
         })
     {
         return Err(outside());

@@ -99,23 +99,30 @@ pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
     Ok(name)
 }
 
+/// Returns whether `part` is forbidden as a Windows file-name component.
+///
+/// Rejects `<`, `>`, `:`, `"`, `/`, `\`, `|`, `?`, `*`, ASCII control bytes, trailing dots or
+/// spaces, and Windows reserved device names.
+pub fn is_invalid_windows_component(part: &OsStr) -> bool {
+    let bytes = part.as_encoded_bytes();
+    bytes.iter().any(|&b| {
+        b < 0x20
+            || matches!(
+                b,
+                b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+    }) || bytes.ends_with(b".")
+        || bytes.ends_with(b" ")
+        || crate::files::is_windows_reserved(&part.to_string_lossy())
+}
+
 #[cfg(windows)]
 fn check_windows_components(destination: &Path) -> io::Result<()> {
     for component in destination.components() {
         let std::path::Component::Normal(part) = component else {
             continue;
         };
-        let bytes = part.as_encoded_bytes();
-        let invalid = bytes.iter().any(|&b| {
-            b < 0x20
-                || matches!(
-                    b,
-                    b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
-                )
-        }) || bytes.ends_with(b".")
-            || bytes.ends_with(b" ")
-            || crate::files::is_windows_reserved(&part.to_string_lossy());
-        if invalid {
+        if is_invalid_windows_component(part) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(

@@ -280,3 +280,6 @@ fn windows_short_alias_of_private_directory_is_refused_while_ordinary_alias_work
     std::fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[path = "workspace_name_tests.rs"]
+mod name_tests;
