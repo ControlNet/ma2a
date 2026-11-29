@@ -40,11 +40,19 @@ pub(crate) fn bind(paths: &IpcPaths) -> Result<PlatformListener, IpcError> {
 }
 
 pub(crate) async fn connect(paths: &IpcPaths) -> Result<PlatformStream, IpcError> {
+    connect_for_euid(paths, rustix::process::geteuid().as_raw()).await
+}
+
+async fn connect_for_euid(
+    paths: &IpcPaths,
+    expected_euid: u32,
+) -> Result<PlatformStream, IpcError> {
     let name = paths.socket_path().to_fs_name::<GenericFilePath>()?;
-    tokio::time::timeout(super::IO_DEADLINE, Stream::connect(name))
+    let stream = tokio::time::timeout(super::IO_DEADLINE, Stream::connect(name))
         .await
-        .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::TimedOut)))?
-        .map_err(IpcError::from)
+        .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::TimedOut)))??;
+    authorize_stream(&stream, expected_euid)?;
+    Ok(stream)
 }
 
 pub(crate) async fn accept(listener: &PlatformListener) -> Result<PlatformStream, IpcError> {
@@ -52,8 +60,12 @@ pub(crate) async fn accept(listener: &PlatformListener) -> Result<PlatformStream
 }
 
 pub(crate) fn authorize(stream: &PlatformStream, _paths: &IpcPaths) -> Result<(), IpcError> {
+    authorize_stream(stream, rustix::process::geteuid().as_raw())
+}
+
+fn authorize_stream(stream: &PlatformStream, expected_euid: u32) -> Result<(), IpcError> {
     let credentials = stream.peer_creds()?;
-    authorize_euid(credentials.euid(), rustix::process::geteuid().as_raw())
+    authorize_euid(credentials.euid(), expected_euid)
 }
 
 fn authorize_euid(actual: Option<u32>, expected: u32) -> Result<(), IpcError> {
@@ -104,6 +116,34 @@ mod tests {
 
         // Then
         assert!(matches!(result, Err(IpcError::UnauthorizedPeer)));
+    }
+
+    #[tokio::test]
+    async fn connect_authenticates_server_effective_user() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base =
+            std::env::temp_dir().join(format!("ma2a-ipc-connect-auth-{}", std::process::id()));
+        let _stale = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+        let paths = IpcPaths::new(&base)?;
+        let listener = bind(&paths)?;
+
+        // Same user succeeds immediately upon connect, even before accept is polled.
+        let same_user = connect(&paths).await;
+        drop(same_user?);
+
+        // Different expected EUID fails closed with UnauthorizedPeer on the real client stream.
+        let other_euid = rustix::process::geteuid().as_raw().wrapping_add(1);
+        let mismatch = connect_for_euid(&paths, other_euid).await;
+
+        drop(listener);
+        fs::remove_dir_all(&base)?;
+        assert!(
+            matches!(mismatch, Err(IpcError::UnauthorizedPeer)),
+            "expected UnauthorizedPeer for mismatched server euid, got: {mismatch:?}"
+        );
+        Ok(())
     }
 
     #[test]

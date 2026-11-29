@@ -1,6 +1,6 @@
 use super::{
-    IpcError, IpcPaths, accept, bind, directory_identity, ensure_private_dir, name,
-    peer_disconnected, prepare,
+    IpcError, IpcPaths, UserSid, accept, authorize_server_sid, bind, connect, connect_for_user,
+    directory_identity, ensure_private_dir, name, peer_disconnected, prepare,
 };
 
 #[test]
@@ -199,5 +199,48 @@ fn prepare_rejects_non_private_or_junction_state_dir_before_creating_runtime_dir
         "{junction_result:?}"
     );
     assert!(!shared_rt && !junction_rt);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_authenticates_server_user_sid() -> Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("ma2a-ipc-srv-sid-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&base);
+    let state = base.join("state");
+    let paths = IpcPaths::new(&state)?;
+    let listener = bind(&paths)?;
+    let acceptor = tokio::spawn(async move {
+        while let Ok(stream) = accept(&listener).await {
+            drop(stream);
+        }
+    });
+
+    // Connecting to our own user's listener passes server SID authentication.
+    let same_user = connect(&paths).await;
+    drop(same_user?);
+
+    // Connecting with a different expected SID rejects the real server pipe with UnauthorizedPeer.
+    let foreign_sid = UserSid::from_bytes(vec![
+        1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 233, 3, 0, 0,
+    ])?;
+    let mismatch = connect_for_user(&paths, &foreign_sid).await;
+
+    // Failure to query the server process or token also fails closed with UnauthorizedPeer.
+    let lookup_failed = authorize_server_sid(
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        &foreign_sid,
+    );
+
+    acceptor.abort();
+    let _aborted = acceptor.await;
+    std::fs::remove_dir_all(&base)?;
+    assert!(
+        matches!(mismatch, Err(IpcError::UnauthorizedPeer)),
+        "expected UnauthorizedPeer for mismatched server SID, got: {mismatch:?}"
+    );
+    assert!(
+        matches!(lookup_failed, Err(IpcError::UnauthorizedPeer)),
+        "expected UnauthorizedPeer when server SID query fails, got: {lookup_failed:?}"
+    );
     Ok(())
 }

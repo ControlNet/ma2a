@@ -9,7 +9,9 @@ use interprocess::{
 };
 use widestring::U16CString;
 
-use ma2a_services::windows_security::{current_process_user_sid, impersonated_client_user_sid};
+use ma2a_services::windows_security::{
+    UserSid, current_process_user_sid, impersonated_client_user_sid, named_pipe_server_user_sid,
+};
 
 use super::{IpcError, IpcPaths};
 
@@ -74,10 +76,29 @@ pub(crate) fn bind(paths: &IpcPaths) -> Result<PlatformListener, IpcError> {
 }
 
 pub(crate) async fn connect(paths: &IpcPaths) -> Result<PlatformStream, IpcError> {
-    tokio::time::timeout(super::IO_DEADLINE, Stream::connect(name(paths)?))
+    let current_user = current_process_user_sid().map_err(|_| IpcError::UnauthorizedPeer)?;
+    connect_for_user(paths, &current_user).await
+}
+
+async fn connect_for_user(
+    paths: &IpcPaths,
+    expected: &UserSid,
+) -> Result<PlatformStream, IpcError> {
+    let stream = tokio::time::timeout(super::IO_DEADLINE, Stream::connect(name(paths)?))
         .await
-        .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::TimedOut)))?
-        .map_err(IpcError::from)
+        .map_err(|_| IpcError::Io(io::Error::from(io::ErrorKind::TimedOut)))??;
+    authorize_server_sid(named_pipe_server_user_sid(&stream), expected)?;
+    Ok(stream)
+}
+
+fn authorize_server_sid(
+    server_user: io::Result<UserSid>,
+    expected: &UserSid,
+) -> Result<(), IpcError> {
+    match server_user {
+        Ok(actual) if &actual == expected => Ok(()),
+        Ok(_) | Err(_) => Err(IpcError::UnauthorizedPeer),
+    }
 }
 
 pub(crate) async fn accept(listener: &PlatformListener) -> Result<PlatformStream, IpcError> {

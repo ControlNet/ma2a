@@ -193,14 +193,20 @@ PID-based termination or forced replacement of a daemon that has not released it
 
 ## Privacy and Recovery
 
-On Unix, runtime files live in `run-v1` with directory mode `0700`; `control.sock`, `startup.lock`,
-`daemon.lock`, `daemon.log` and `daemon.json` use mode `0600`. The server rejects peers whose effective user ID differs from its
-own. On Windows, pinned `interprocess` 2.4.3 leaves `accept_remote` false by default and therefore
+On Unix, the state directory and `run-v1` use directory mode `0700`; `control.sock`, `startup.lock`,
+`daemon.lock`, `daemon.log` and `daemon.json` use mode `0600`. Both the server and the client
+verify through socket peer credentials that the peer's effective user ID matches their own, and
+daemon state classification verifies owner-only `0700` non-symlink directories on both the state
+directory and `run-v1`, failing closed on `UnauthorizedPeer`. On Windows, pinned `interprocess` 2.4.3 leaves `accept_remote` false by default and therefore
 creates each named-pipe instance with `PIPE_REJECT_REMOTE_CLIENTS`. The pipe also uses a protected
-DACL granting access only to the current user's concrete SID and Local System. For every accepted
-connection, the daemon captures its process-token SID, impersonates the named-pipe client, queries
-the impersonated thread token's SID, reverts through an RAII guard, and accepts only an exact SID
-match. Authorization never derives identity from a peer process identifier.
+DACL granting access only to the current user's concrete SID and Local System. Daemon state
+classification pins both the state directory and `run-v1` as private non-reparse directories. For
+every accepted connection, the daemon captures its process-token SID, impersonates the named-pipe
+client, queries the impersonated thread token's SID, reverts through an RAII guard, and accepts only
+an exact SID match; on connect, the client queries the pipe server's process identifier via
+`GetNamedPipeServerProcessId`, opens that process and its token for `TokenUser`, and fails closed
+unless the server user SID exactly matches the current process's user SID. Server-side client
+authorization never derives identity from a peer process identifier.
 
 A stale Unix socket is removed only by a process that holds the daemon lock at that moment: a daemon
 that has just claimed it and found nothing answering the endpoint, or a `stop` that has acquired it

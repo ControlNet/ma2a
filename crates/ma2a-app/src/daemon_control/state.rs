@@ -81,37 +81,16 @@ impl DaemonState {
 /// every way of failing to get an answer means `Unresponsive`.
 pub(crate) async fn classify(paths: &IpcPaths) -> Result<DaemonState, AppError> {
     #[cfg(windows)]
-    let _runtime_pin =
-        match ma2a_services::windows_files::pin_private_directory(paths.runtime_dir()) {
-            Ok(pin) => pin,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(DaemonState::Absent);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(IpcError::UnauthorizedPeer.into());
-            }
-            Err(error) => return Err(error.into()),
-        };
+    let (_state_pin, _runtime_pin) = match pin_existing_private_dir(paths.state_dir())? {
+        Some(state_pin) => match pin_existing_private_dir(paths.runtime_dir())? {
+            Some(runtime_pin) => (state_pin, runtime_pin),
+            None => return Ok(DaemonState::Absent),
+        },
+        None => return Ok(DaemonState::Absent),
+    };
     #[cfg(not(windows))]
-    match std::fs::symlink_metadata(paths.runtime_dir()) {
-        Ok(metadata) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                if metadata.file_type().is_symlink()
-                    || metadata.uid() != rustix::process::geteuid().as_raw()
-                {
-                    return Err(IpcError::UnauthorizedPeer.into());
-                }
-            }
-            if !metadata.is_dir() {
-                return Ok(DaemonState::Absent);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DaemonState::Absent);
-        }
-        Err(error) => return Err(error.into()),
+    if !existing_private_dir(paths.state_dir())? || !existing_private_dir(paths.runtime_dir())? {
+        return Ok(DaemonState::Absent);
     }
     let lock = open_lock(&paths.lock_path())?;
     match lock.try_lock() {
@@ -119,20 +98,71 @@ pub(crate) async fn classify(paths: &IpcPaths) -> Result<DaemonState, AppError> 
             // Acquiring it only proves nobody else holds it. Release it at once:
             // classifying must never quietly become owning.
             drop(lock);
-            match responder(paths).await {
-                Responder::Silent(_) => Ok(DaemonState::Absent),
-                Responder::Denied(error) => Err(IpcError::Io(error).into()),
-                answered => Ok(DaemonState::Conflicted(format!(
-                    "the daemon lock is free but {} still answers the endpoint",
-                    answered.describe()
-                ))),
-            }
+            classify_responder(false, paths, responder(paths).await)
         }
-        Err(TryLockError::WouldBlock) => match responder(paths).await {
-            Responder::Denied(error) => Err(IpcError::Io(error).into()),
-            answered => Ok(owned_state(paths, answered)),
-        },
+        Err(TryLockError::WouldBlock) => classify_responder(true, paths, responder(paths).await),
         Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn classify_responder(
+    owned: bool,
+    paths: &IpcPaths,
+    responder: Responder,
+) -> Result<DaemonState, AppError> {
+    match (owned, responder) {
+        (_, Responder::Denied(error)) => Err(IpcError::Io(error).into()),
+        (_, Responder::Unauthorized) => Err(IpcError::UnauthorizedPeer.into()),
+        (false, Responder::Silent(_)) => Ok(DaemonState::Absent),
+        (false, answered) => Ok(DaemonState::Conflicted(format!(
+            "the daemon lock is free but {} still answers the endpoint",
+            answered.describe()
+        ))),
+        (true, answered) => Ok(owned_state(paths, answered)),
+    }
+}
+
+#[cfg(windows)]
+fn pin_existing_private_dir(path: &std::path::Path) -> Result<Option<std::fs::File>, AppError> {
+    match ma2a_services::windows_files::pin_private_directory(path) {
+        Ok(pin) => Ok(Some(pin)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(IpcError::UnauthorizedPeer.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn existing_private_dir(path: &std::path::Path) -> Result<bool, AppError> {
+    #[cfg(unix)]
+    let cleaned: std::path::PathBuf = path.components().collect();
+    #[cfg(unix)]
+    let path = cleaned.as_path();
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if metadata.file_type().is_symlink()
+                    || metadata.uid() != rustix::process::geteuid().as_raw()
+                {
+                    return Err(IpcError::UnauthorizedPeer.into());
+                }
+                if !metadata.is_dir() {
+                    return Ok(false);
+                }
+                if metadata.permissions().mode() & 0o777 != 0o700 {
+                    return Err(IpcError::UnauthorizedPeer.into());
+                }
+                Ok(true)
+            }
+            #[cfg(not(unix))]
+            Ok(metadata.is_dir())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -157,6 +187,8 @@ enum Responder {
     IncompatibleLocalApi,
     /// Connecting to the IPC endpoint was refused by the OS as permission denied.
     Denied(std::io::Error),
+    /// The runtime directory or endpoint peer failed current-user authentication.
+    Unauthorized,
     Silent(String),
 }
 
@@ -166,7 +198,7 @@ impl Responder {
             Self::Lifecycle(_) => "a daemon",
             Self::LocalApi => "a daemon of this API version",
             Self::IncompatibleLocalApi => "a daemon of another API version",
-            Self::Denied(_) | Self::Silent(_) => "nothing",
+            Self::Denied(_) | Self::Unauthorized | Self::Silent(_) => "nothing",
         }
     }
 }
@@ -181,10 +213,7 @@ async fn responder(paths: &IpcPaths) -> Responder {
         // responder, not about whether a daemon is there, so ask the question the
         // older contract can answer.
         Err(IpcError::NoLifecyclePlane) => legacy_responder(&client).await,
-        Err(IpcError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Responder::Denied(error)
-        }
-        Err(error) => Responder::Silent(error.to_string()),
+        Err(error) => map_probe_error(error),
     }
 }
 
@@ -192,11 +221,18 @@ async fn legacy_responder(client: &LocalApiClient) -> Responder {
     match tokio::time::timeout(LIFECYCLE_DEADLINE, client.probe()).await {
         Ok(Ok(())) => Responder::LocalApi,
         Ok(Err(IpcError::VersionMismatch)) => Responder::IncompatibleLocalApi,
-        Ok(Err(IpcError::Io(error))) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        Ok(Err(error)) => map_probe_error(error),
+        Err(_elapsed) => Responder::Silent("it did not complete a handshake in time".to_owned()),
+    }
+}
+
+fn map_probe_error(error: IpcError) -> Responder {
+    match error {
+        IpcError::UnauthorizedPeer => Responder::Unauthorized,
+        IpcError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             Responder::Denied(error)
         }
-        Ok(Err(error)) => Responder::Silent(error.to_string()),
-        Err(_elapsed) => Responder::Silent("it did not complete a handshake in time".to_owned()),
+        other => Responder::Silent(other.to_string()),
     }
 }
 
@@ -212,6 +248,9 @@ fn owned_state(paths: &IpcPaths, responder: Responder) -> DaemonState {
         Responder::LocalApi => DaemonState::LegacyCurrentApi,
         Responder::IncompatibleLocalApi => DaemonState::LegacyIncompatible,
         Responder::Denied(error) => DaemonState::Unresponsive(error.to_string()),
+        Responder::Unauthorized => {
+            DaemonState::Conflicted("the endpoint answered from an unauthorized peer".to_owned())
+        }
         Responder::Silent(reason) => DaemonState::Unresponsive(reason),
     }
 }
@@ -237,4 +276,29 @@ fn recorded_disagreement(paths: &IpcPaths, answering: &DaemonReport) -> Option<S
             answering.incarnation().pid()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Responder, classify_responder, map_probe_error};
+    use crate::AppError;
+    use ma2a_runtime::ipc::{IpcError, IpcPaths};
+
+    #[test]
+    fn unauthorized_peer_is_not_treated_as_silent_and_fails_closed() {
+        let Ok(paths) = IpcPaths::new(std::env::temp_dir().join("ma2a-unauth-responder")) else {
+            return;
+        };
+        assert!(matches!(
+            map_probe_error(IpcError::UnauthorizedPeer),
+            Responder::Unauthorized
+        ));
+        for owned in [false, true] {
+            let result = classify_responder(owned, &paths, Responder::Unauthorized);
+            assert!(
+                matches!(result, Err(AppError::Ipc(IpcError::UnauthorizedPeer))),
+                "owned={owned}: {result:?}"
+            );
+        }
+    }
 }

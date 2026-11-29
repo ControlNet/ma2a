@@ -1,5 +1,5 @@
 //! The current Windows user's SID, the owner-only pipe DACL built from it, and the SID of
-//! a connected named-pipe client. Private IPC and Process supervisors share these.
+//! a connected named-pipe client or server. Private IPC and Process supervisors share these.
 
 #![cfg_attr(
     windows,
@@ -13,6 +13,16 @@ use std::{fmt::Write as _, io};
 pub struct UserSid(Vec<u8>);
 
 impl UserSid {
+    /// Wraps a binary Windows SID after validating its header and subauthority length.
+    ///
+    /// # Errors
+    /// Returns `InvalidData` for a malformed binary SID.
+    pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
+        let sid = Self(bytes);
+        let _sddl = sid.to_sddl()?;
+        Ok(sid)
+    }
+
     /// Returns the binary SID.
     #[cfg(windows)]
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -77,8 +87,11 @@ mod ffi {
             GetLengthSid, GetTokenInformation, RevertToSelf, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::{
-            Pipes::ImpersonateNamedPipeClient,
-            Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
+            Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient},
+            Threading::{
+                GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
+                OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
     };
 
@@ -88,8 +101,8 @@ mod ffi {
 
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
-            // SAFETY: [Category 8 - FFI boundary] `self.0` is a non-null token handle returned by
-            // OpenProcessToken or OpenThreadToken, and this owner is dropped exactly once.
+            // SAFETY: [Category 8 - FFI boundary] `self.0` is a non-null handle returned by
+            // OpenProcess, OpenProcessToken, or OpenThreadToken, and is dropped exactly once.
             unsafe { CloseHandle(self.0) };
         }
     }
@@ -162,6 +175,43 @@ mod ffi {
         sid
     }
 
+    /// Returns the user SID of the server process hosting this client-side pipe.
+    ///
+    /// # Errors
+    /// Returns the operating-system error when the pipe server process or its token cannot be
+    /// queried.
+    pub fn named_pipe_server_user_sid(stream: &Stream) -> io::Result<UserSid> {
+        let pipe = match stream {
+            Stream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
+        };
+        let mut server_pid = 0_u32;
+        // SAFETY: [Category 8 - FFI boundary] `pipe` is borrowed from the live connected
+        // client-side named-pipe stream and `server_pid` is writable `u32` storage.
+        if unsafe { GetNamedPipeServerProcessId(pipe, &raw mut server_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if server_pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe did not report a server process identifier",
+            ));
+        }
+        // SAFETY: [Category 8 - FFI boundary] `OpenProcess` takes a plain integer PID and returns
+        // either null or a uniquely owned process handle wrapped in `OwnedHandle`.
+        let raw_process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+        if raw_process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OwnedHandle(raw_process);
+        let mut token = ptr::null_mut();
+        // SAFETY: [Category 8 - FFI boundary] `process.0` is a live
+        // `PROCESS_QUERY_LIMITED_INFORMATION` handle and `token` is writable `HANDLE` storage.
+        if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &raw mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        token_user_sid(&OwnedHandle(token))
+    }
+
     fn current_thread_user_sid() -> io::Result<UserSid> {
         // SAFETY: [Category 8 - FFI boundary] GetCurrentThread has no pointer arguments and returns
         // the current-thread pseudo-handle, which is valid for OpenThreadToken.
@@ -224,7 +274,7 @@ mod ffi {
 }
 
 #[cfg(windows)]
-pub use ffi::{current_process_user_sid, impersonated_client_user_sid};
+pub use ffi::{current_process_user_sid, impersonated_client_user_sid, named_pipe_server_user_sid};
 
 #[cfg(test)]
 mod tests {

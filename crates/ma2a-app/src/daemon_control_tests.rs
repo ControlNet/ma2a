@@ -41,6 +41,99 @@ fn open_lock_refuses_symlinks_without_touching_target() -> Result<(), Box<dyn st
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn classify_refuses_non_private_mode_or_symlinked_state_and_runtime_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ma2a_runtime::ipc::{IpcError, IpcPaths};
+
+    let base = std::env::temp_dir().join(format!("ma2a-classify-unix-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base)?;
+
+    let state_wide_rt = base.join("state-wide-rt");
+    std::fs::create_dir_all(state_wide_rt.join("run-v1"))?;
+    std::fs::set_permissions(&state_wide_rt, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(
+        state_wide_rt.join("run-v1"),
+        std::fs::Permissions::from_mode(0o770),
+    )?;
+
+    let state_wide_root = base.join("state-wide-root");
+    std::fs::create_dir_all(state_wide_root.join("run-v1"))?;
+    std::fs::set_permissions(&state_wide_root, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(
+        state_wide_root.join("run-v1"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+
+    let state_target = base.join("state-target");
+    std::fs::create_dir(&state_target)?;
+    std::fs::set_permissions(&state_target, std::fs::Permissions::from_mode(0o700))?;
+    let state_link = base.join("state-link");
+    std::os::unix::fs::symlink(&state_target, &state_link)?;
+
+    let state_ok = base.join("state-ok");
+    IpcPaths::new(&state_ok)?.prepare()?;
+
+    let wide_rt_res = super::classify(&IpcPaths::new(&state_wide_rt)?).await;
+    let wide_root_res = super::classify(&IpcPaths::new(&state_wide_root)?).await;
+    let link_res = super::classify(&IpcPaths::new(&state_link)?).await;
+    let link_slash_res =
+        super::classify(&IpcPaths::new(format!("{}/", state_link.display()))?).await;
+    let ok_res = super::classify(&IpcPaths::new(&state_ok)?).await;
+
+    let wide_rt_touched = state_wide_rt.join("run-v1").join("daemon.lock").exists();
+    let wide_root_touched = state_wide_root.join("run-v1").join("daemon.lock").exists();
+    let link_touched = state_target.join("run-v1").exists();
+    std::fs::remove_dir_all(&base)?;
+
+    assert!(
+        matches!(
+            wide_rt_res,
+            Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
+        ),
+        "expected UnauthorizedPeer for 0770 run-v1, got: {wide_rt_res:?}"
+    );
+    assert!(
+        matches!(
+            wide_root_res,
+            Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
+        ),
+        "expected UnauthorizedPeer for 0755 state_dir, got: {wide_root_res:?}"
+    );
+    assert!(
+        matches!(
+            link_res,
+            Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
+        ),
+        "expected UnauthorizedPeer for symlink state_dir, got: {link_res:?}"
+    );
+    assert!(
+        matches!(
+            link_slash_res,
+            Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
+        ),
+        "expected UnauthorizedPeer for symlink/ state_dir, got: {link_slash_res:?}"
+    );
+    assert!(
+        matches!(ok_res, Ok(super::DaemonState::Absent)),
+        "expected Absent for valid private dirs, got: {ok_res:?}"
+    );
+    assert!(
+        !wide_rt_touched,
+        "classify created daemon.lock in 0770 run-v1"
+    );
+    assert!(
+        !wide_root_touched,
+        "classify created daemon.lock inside 0755 state_dir"
+    );
+    assert!(!link_touched, "classify touched symlinked state_dir");
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn open_lock_refuses_symlinks_without_touching_target() -> Result<(), Box<dyn std::error::Error>> {
@@ -120,12 +213,25 @@ async fn classify_refuses_junction_and_non_private_runtime_dir()
     let state_ok = base.join("state-ok");
     IpcPaths::new(&state_ok)?.prepare()?;
 
+    let state_root_junction = base.join("state-root-junction");
+    let mklink_root = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&state_root_junction, &state_ok])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    assert!(
+        mklink_root.success(),
+        "mklink /J root failed: {mklink_root}"
+    );
+
     let junction_res = super::classify(&IpcPaths::new(&state_junction)?).await;
     let shared_res = super::classify(&IpcPaths::new(&state_shared)?).await;
+    let root_junction_res = super::classify(&IpcPaths::new(&state_root_junction)?).await;
     let ok_res = super::classify(&IpcPaths::new(&state_ok)?).await;
     let target_touched = private_target.join("daemon.lock").exists();
     let shared_touched = state_shared.join("run-v1").join("daemon.lock").exists();
 
+    std::fs::remove_dir(&state_root_junction)?;
     std::fs::remove_dir(&junction)?;
     std::fs::remove_dir_all(&base)?;
 
@@ -142,6 +248,13 @@ async fn classify_refuses_junction_and_non_private_runtime_dir()
             Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
         ),
         "expected UnauthorizedPeer for non-private run-v1, got: {shared_res:?}"
+    );
+    assert!(
+        matches!(
+            root_junction_res,
+            Err(crate::AppError::Ipc(IpcError::UnauthorizedPeer))
+        ),
+        "expected UnauthorizedPeer for junction state_dir, got: {root_junction_res:?}"
     );
     assert!(
         matches!(ok_res, Ok(super::DaemonState::Absent)),
