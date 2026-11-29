@@ -63,11 +63,17 @@ where
     } = target;
     #[cfg(test)]
     let hook_root = root.clone();
-    let resolved = timed_blocking(move || {
-        files::destination(&root, &path)
-            .map(|(parent, name, existing)| (parent, name.to_owned(), existing))
-    })
-    .await;
+    #[cfg(test)]
+    let open_hook_root = hook_root.clone();
+    let resolved = tokio::select! {
+        resolved = timed_blocking(move || {
+            #[cfg(test)]
+            super::hooks::run(super::hooks::Stage::Open, &open_hook_root);
+            files::destination(&root, &path)
+                .map(|(parent, name, existing)| (parent, name.to_owned(), existing))
+        }) => resolved,
+        error = reply::client_cancelled(reader) => Err(error),
+    };
     let (parent, destination, existing) = match resolved {
         Ok(resolved) => resolved,
         Err(error) => return reply::reject(writer, error).await,
@@ -91,7 +97,8 @@ where
         #[cfg(test)]
         hook_root,
     );
-    let temporary = match create(&mut lease, move || TempFile::create(parent, &name)).await {
+    let temporary = match create(&mut lease, reader, move || TempFile::create(parent, &name)).await
+    {
         Ok(temporary) => temporary,
         Err(error) => return reply::reject(writer, error).await,
     };

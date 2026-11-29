@@ -169,4 +169,6 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod upload_cancel_tests;
+#[cfg(test)]
 mod upload_tests;

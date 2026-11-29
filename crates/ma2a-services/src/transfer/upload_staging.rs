@@ -4,10 +4,17 @@
 use std::path::PathBuf;
 
 use ma2a_core::service::{ServiceError, WriteMode};
-use tokio::sync::{SemaphorePermit, oneshot};
+use tokio::{
+    io::AsyncRead,
+    sync::{SemaphorePermit, oneshot},
+};
 
 use super::{BLOCKING_JOBS, StagingJournal, blocking};
-use crate::{files::TempFile, reply::STALL_DEADLINE};
+use crate::{
+    FrameReader,
+    files::TempFile,
+    reply::{self, STALL_DEADLINE},
+};
 
 /// Owns the obligation to forget one recorded staging path once deletion or publish is confirmed.
 pub(super) struct StagingLease<J: StagingJournal + Clone + 'static> {
@@ -65,25 +72,34 @@ pub(super) async fn acquire_permit() -> Result<SemaphorePermit<'static>, Service
 }
 
 /// Creates a staging file under `BLOCKING_JOBS`, keeping `lease` until cleanup is confirmed.
-pub(super) async fn create<J: StagingJournal + Clone + 'static>(
+pub(super) async fn create<R, J>(
     lease: &mut StagingLease<J>,
+    reader: &mut FrameReader<R>,
     work: impl FnOnce() -> Result<TempFile, ServiceError> + Send + 'static,
-) -> Result<TempFile, ServiceError> {
-    let permit = match acquire_permit().await {
-        Ok(permit) => permit,
-        Err(error) => {
-            lease.forget().await;
-            return Err(error);
-        }
-    };
+) -> Result<TempFile, ServiceError>
+where
+    R: AsyncRead + Unpin,
+    J: StagingJournal + Clone + 'static,
+{
     #[cfg(test)]
     let hook_root = lease.hook_root.clone();
-    run_staged(lease, permit, move || {
-        #[cfg(test)]
-        super::hooks::run(super::hooks::Stage::Create, &hook_root);
-        work().map_err(|error| (error, true))
-    })
-    .await
+    match tokio::select! {
+        permit = acquire_permit() => permit,
+        error = reply::client_cancelled(reader) => Err(error),
+    } {
+        Ok(permit) => {
+            run_staged_with((lease, permit), Some(reader), move || {
+                #[cfg(test)]
+                super::hooks::run(super::hooks::Stage::Create, &hook_root);
+                work().map_err(|error| (error, true))
+            })
+            .await
+        }
+        Err(error) => {
+            lease.forget().await;
+            Err(error)
+        }
+    }
 }
 
 /// Runs a blocking staging operation under `permit`, keeping `lease` until cleanup is confirmed.
@@ -93,6 +109,24 @@ pub(super) async fn run_staged<J, F>(
     work: F,
 ) -> Result<TempFile, ServiceError>
 where
+    J: StagingJournal + Clone + 'static,
+    F: FnOnce() -> Result<TempFile, (ServiceError, bool)> + Send + 'static,
+{
+    run_staged_with(
+        (lease, permit),
+        None::<&mut FrameReader<tokio::io::Empty>>,
+        work,
+    )
+    .await
+}
+
+async fn run_staged_with<R, J, F>(
+    (lease, permit): (&mut StagingLease<J>, SemaphorePermit<'static>),
+    reader: Option<&mut FrameReader<R>>,
+    work: F,
+) -> Result<TempFile, ServiceError>
+where
+    R: AsyncRead + Unpin,
     J: StagingJournal + Clone + 'static,
     F: FnOnce() -> Result<TempFile, (ServiceError, bool)> + Send + 'static,
 {
@@ -114,7 +148,18 @@ where
             }
         }
     });
-    match tokio::time::timeout(STALL_DEADLINE, &mut rx).await {
+    let outcome = match reader {
+        Some(reader) => tokio::select! {
+            outcome = tokio::time::timeout(STALL_DEADLINE, &mut rx) => {
+                outcome.map_err(|_| ServiceError::TimedOut)
+            }
+            error = reply::client_cancelled(reader) => Err(error),
+        },
+        None => tokio::time::timeout(STALL_DEADLINE, &mut rx)
+            .await
+            .map_err(|_| ServiceError::TimedOut),
+    };
+    match outcome {
         Ok(Ok(Ok(temporary))) => Ok(temporary),
         Ok(Ok(Err((error, removed)))) => {
             if removed {
@@ -128,11 +173,11 @@ where
             lease.disarm();
             Err(ServiceError::Internal)
         }
-        Err(_) => {
+        Err(error) => {
             rx.close();
             match rx.try_recv() {
                 Ok(Ok(temporary)) => discard(Some(temporary), lease).await,
-                Ok(Err((_error, removed))) => {
+                Ok(Err((_err, removed))) => {
                     if removed {
                         lease.forget().await;
                     } else {
@@ -141,7 +186,7 @@ where
                 }
                 Err(_) => lease.forget_when_confirmed(done_rx),
             }
-            Err(ServiceError::TimedOut)
+            Err(error)
         }
     }
 }
