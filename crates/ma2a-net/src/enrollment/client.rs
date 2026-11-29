@@ -95,12 +95,28 @@ async fn exchange_connected(
             .map_err(|_| NetError::enrollment_response_lost("bootstrap_transfer"))?;
         pages.push(page);
     }
+    #[cfg(test)]
+    let _ = BEFORE_EOF.try_with(|notify| notify.notify_one());
     let mut trailing = [0_u8; 1];
-    match timeout(ENROLLMENT_IO_TIMEOUT, receive.read_exact(&mut trailing)).await {
-        Ok(Err(iroh::endpoint::ReadExactError::FinishedEarly(0))) => {}
-        Ok(Ok(()) | Err(_)) | Err(_) => return Err(NetError::enrollment_at("bootstrap_eof")),
-    }
+    classify_bootstrap_eof(
+        &timeout(ENROLLMENT_IO_TIMEOUT, receive.read_exact(&mut trailing)).await,
+    )?;
     Ok((header[0], pages))
+}
+
+const fn classify_bootstrap_eof(
+    outcome: &Result<Result<(), iroh::endpoint::ReadExactError>, tokio::time::error::Elapsed>,
+) -> Result<(), NetError> {
+    match outcome {
+        Ok(Err(iroh::endpoint::ReadExactError::FinishedEarly(0))) => Ok(()),
+        Ok(Ok(())) => Err(NetError::enrollment_at("bootstrap_eof")),
+        Ok(Err(_)) | Err(_) => Err(NetError::enrollment_response_lost("bootstrap_eof")),
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_EOF: std::sync::Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
