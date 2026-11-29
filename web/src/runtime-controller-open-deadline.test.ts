@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest"
 import { stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
 import {
   RuntimeController,
+  STREAM_LIVENESS_DEADLINE_MS,
   STREAM_OPEN_DEADLINE_MS,
   UNCERTAIN_GRACE_MS,
 } from "./runtime-controller"
@@ -141,5 +142,115 @@ describe("runtime controller subscription opening deadline", () => {
     await flushRecovery()
     expect(stopReads).toBe(1)
     expect(stopGiven.closed()).toBe(1)
+  })
+
+  test("clears the opening deadline during an in-flight refresh on both success and failure", async () => {
+    // Success path: a slow refresh past the opening deadline must not queue a redundant reload.
+    const okScheduler = new ManualScheduler()
+    let okReads = 0
+    let resolveOk: ((stamped: ReturnType<typeof runtimeSnapshot>) => void) | undefined
+    const okGiven = fakeClient(() => {
+      okReads += 1
+      if (okReads === 2) {
+        return new Promise((resolve) => {
+          resolveOk = resolve
+        })
+      }
+      return Promise.resolve(runtimeSnapshot(10 + okReads))
+    })
+    const okController = new RuntimeController(
+      { onRuntime: () => undefined, onSessionExpired: () => undefined, onError: () => undefined },
+      okGiven.client,
+      okScheduler,
+    )
+    await okController.start()
+    const okRefresh = okController.refresh()
+    okScheduler.advance(STREAM_OPEN_DEADLINE_MS)
+    okScheduler.advance(250)
+    await flushRecovery()
+    resolveOk?.(runtimeSnapshot(12))
+    await okRefresh
+    await flushRecovery()
+    expect(okReads).toBe(2)
+    expect(okGiven.callbacks).toHaveLength(2)
+    okController.stop()
+
+    // Failure path: a slow failing refresh past the opening deadline must still start offline
+    // backoff at 250 ms rather than advancing retryAttempt early.
+    const failScheduler = new ManualScheduler()
+    let failReads = 0
+    let rejectFail: ((error: Error) => void) | undefined
+    const connections: string[] = []
+    const failGiven = fakeClient(() => {
+      failReads += 1
+      if (failReads === 2) {
+        return new Promise((_resolve, reject) => {
+          rejectFail = reject
+        })
+      }
+      return Promise.resolve(runtimeSnapshot(20 + failReads))
+    })
+    const failController = new RuntimeController(
+      {
+        onRuntime: (runtime) => {
+          if (runtime !== undefined) connections.push(runtime.connection)
+        },
+        onSessionExpired: () => undefined,
+        onError: () => undefined,
+      },
+      failGiven.client,
+      failScheduler,
+    )
+    await failController.start()
+    const failRefresh = failController.refresh()
+    failScheduler.advance(STREAM_OPEN_DEADLINE_MS)
+    failScheduler.advance(250)
+    await flushRecovery()
+    rejectFail?.(new TypeError("network down"))
+    await failRefresh
+    await flushRecovery()
+    expect(connections.at(-1)).toBe("offline")
+    const retryDelays = failScheduler.delays.filter(
+      (delay) =>
+        delay !== UNCERTAIN_GRACE_MS &&
+        delay !== STREAM_OPEN_DEADLINE_MS &&
+        delay !== STREAM_LIVENESS_DEADLINE_MS,
+    )
+    expect(retryDelays).toEqual([250])
+    failController.stop()
+  })
+
+  test("clears and suspends the liveness deadline during an in-flight refresh", async () => {
+    const scheduler = new ManualScheduler()
+    let reads = 0
+    let resolveRefresh: ((stamped: ReturnType<typeof runtimeSnapshot>) => void) | undefined
+    const given = fakeClient(() => {
+      reads += 1
+      if (reads === 2) {
+        return new Promise((resolve) => {
+          resolveRefresh = resolve
+        })
+      }
+      return Promise.resolve(runtimeSnapshot(30 + reads))
+    })
+    const controller = new RuntimeController(
+      { onRuntime: () => undefined, onSessionExpired: () => undefined, onError: () => undefined },
+      given.client,
+      scheduler,
+    )
+    await controller.start()
+    given.callbacks[0]?.onOpen()
+
+    const refreshing = controller.refresh()
+    given.callbacks[0]?.onHeartbeat?.()
+    scheduler.advance(STREAM_LIVENESS_DEADLINE_MS + 1_000)
+    await flushRecovery()
+    resolveRefresh?.(runtimeSnapshot(32))
+    await refreshing
+    await flushRecovery()
+
+    expect(reads).toBe(2)
+    expect(given.callbacks).toHaveLength(2)
+    controller.stop()
   })
 })

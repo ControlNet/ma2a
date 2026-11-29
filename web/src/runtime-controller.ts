@@ -45,6 +45,7 @@ export class RuntimeController {
   private subscriptionEpoch = 0
   private latest: StampedRuntimeSnapshot | undefined
   private recoveryPending = false
+  private streamRefreshing = false
   private refreshQueued = false
   private offline = false
   private stopped = false
@@ -97,12 +98,15 @@ export class RuntimeController {
       return
     }
     this.recoveryPending = true
+    this.streamRefreshing = true
     this.retries.cancel()
+    this.retries.clearDeadline()
     if (!this.offline && this.latest !== undefined) this.retries.armGrace(UNCERTAIN_GRACE_MS)
     try {
       await this.coordinator.resyncRequired()
     } finally {
       if (this.coordinator.currentState().kind === "uncertain") this.retries.clearGrace()
+      this.streamRefreshing = false
       this.recoveryPending = false
     }
     if (this.stopped) return
@@ -126,6 +130,7 @@ export class RuntimeController {
   }
 
   private dropEvents(): void {
+    this.streamRefreshing = false
     this.retries.markStreamClosed()
     this.subscriptionEpoch += 1
     this.closeEvents?.()
@@ -184,7 +189,7 @@ export class RuntimeController {
       this.retries.armGrace(UNCERTAIN_GRACE_MS)
     }
     const armLiveness = (): void => {
-      if (isActive()) {
+      if (!this.streamRefreshing && isActive()) {
         this.retries.armDeadline(STREAM_LIVENESS_DEADLINE_MS, () => {
           if (opened && isActive()) resync()
         })
@@ -219,7 +224,7 @@ export class RuntimeController {
       },
       snapshot.view_sequence,
     )
-    if (!opened && isActive()) {
+    if (!opened && !this.streamRefreshing && isActive()) {
       this.retries.armDeadline(STREAM_OPEN_DEADLINE_MS, () => {
         if (!opened && isActive()) refuse()
       })
