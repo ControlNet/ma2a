@@ -241,7 +241,12 @@ impl UiStatusView {
     /// Creates a status view from the actual bound address, or a stopped state.
     pub fn new(address: Option<std::net::SocketAddr>) -> Self {
         Self {
-            url: address.map(|address| format!("http://{address}")),
+            url: address.map(|address| match address {
+                std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+                    format!("http://[{}%25{}]:{}", v6.ip(), v6.scope_id(), v6.port())
+                }
+                other => format!("http://{other}"),
+            }),
         }
     }
 }

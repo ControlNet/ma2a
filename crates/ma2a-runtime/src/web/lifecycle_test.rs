@@ -71,7 +71,12 @@ fn set_forced_only_v6(web: &WebLifecycle, value: Option<bool>) {
 
 fn bound_addr(status: &crate::api::UiStatusView) -> TestResult<SocketAddr> {
     let url = status.url.as_deref().ok_or("missing Web UI url")?;
-    Ok(url.trim_start_matches("http://").parse()?)
+    let authority = url.trim_start_matches("http://");
+    let normalized = match authority.split_once("%25") {
+        Some((prefix, suffix)) if authority.starts_with('[') => format!("{prefix}%{suffix}"),
+        _ => authority.to_owned(),
+    };
+    Ok(normalized.parse()?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

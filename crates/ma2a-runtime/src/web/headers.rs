@@ -53,7 +53,13 @@ pub(super) fn valid_same_origin(headers: &HeaderMap, state: &WebState) -> bool {
     // Origin remains mandatory; duplicate or cross-site metadata still fails closed.
     let valid_fetch_site = fetch_site == Some("same-origin")
         || (state.config.binding.is_some() && !headers.contains_key(&fetch_site_name));
-    valid_host_value(host, state) && origin == format!("http://{host}") && valid_fetch_site
+    if !valid_fetch_site || !valid_host_value(host, state) {
+        return false;
+    }
+    let Some(origin_authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    origin_authority == host || same_link_local_origin(host, origin_authority, state)
 }
 
 fn valid_host(headers: &HeaderMap, state: &WebState) -> bool {
@@ -74,15 +80,10 @@ fn valid_host_value(host: &str, state: &WebState) -> bool {
         return host == format!("127.0.0.1:{}", state.port)
             || host == format!("[::1]:{}", state.port);
     };
-    if host.contains('@') {
-        return false;
-    }
-    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+    let Some((authority, port)) = parse_authority_and_port(host) else {
         return false;
     };
-    if (authority.port().is_some() && authority.port_u16().is_none())
-        || authority.port_u16().unwrap_or(80) != state.port
-    {
+    if port != state.port {
         return false;
     }
     let name = authority
@@ -100,6 +101,55 @@ fn valid_host_value(host: &str, state: &WebState) -> bool {
         || name
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.to_canonical() == binding_ip)
+        || bracketed_link_local_ipv6(authority.host())
+            .is_some_and(|ip| std::net::IpAddr::V6(ip) == binding_ip)
+}
+
+fn parse_authority_and_port(value: &str) -> Option<(axum::http::uri::Authority, u16)> {
+    if value.contains('@') {
+        return None;
+    }
+    let authority = value.parse::<axum::http::uri::Authority>().ok()?;
+    if authority.port().is_some() && authority.port_u16().is_none() {
+        return None;
+    }
+    let port = authority.port_u16().unwrap_or(80);
+    Some((authority, port))
+}
+
+fn same_link_local_origin(host: &str, origin_authority: &str, state: &WebState) -> bool {
+    if !valid_host_value(origin_authority, state) {
+        return false;
+    }
+    let Some((host_auth, host_port)) = parse_authority_and_port(host) else {
+        return false;
+    };
+    let Some((origin_auth, origin_port)) = parse_authority_and_port(origin_authority) else {
+        return false;
+    };
+    host_port == origin_port
+        && bracketed_link_local_ipv6(host_auth.host())
+            .is_some_and(|host_ip| bracketed_link_local_ipv6(origin_auth.host()) == Some(host_ip))
+}
+
+fn bracketed_link_local_ipv6(authority_host: &str) -> Option<std::net::Ipv6Addr> {
+    let inner = authority_host.strip_prefix('[')?.strip_suffix(']')?;
+    let ip_text = match inner.split_once('%') {
+        Some((ip_part, zone_part)) => {
+            let zone = zone_part.strip_prefix("25").unwrap_or(zone_part);
+            if zone.is_empty()
+                || !zone.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                })
+            {
+                return None;
+            }
+            ip_part
+        }
+        None => inner,
+    };
+    let ip = ip_text.parse::<std::net::Ipv6Addr>().ok()?;
+    ip.is_unicast_link_local().then_some(ip)
 }
 
 fn secured(mut response: Response) -> Response {
@@ -126,135 +176,5 @@ fn secured(mut response: Response) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        net::SocketAddr,
-        sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        },
-    };
-
-    use axum::{
-        body::Body,
-        extract::connect_info::MockConnectInfo,
-        http::{Request, StatusCode},
-    };
-    use ma2a_store::StoreConfig;
-    use tower::ServiceExt as _;
-
-    use crate::web::{
-        SystemClock, WebAssets, WebAuthConfig, WebAuthService, WebServerConfig, build_router,
-        router::WebBinding,
-    };
-
-    struct TempDir(std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    async fn send_guard_request(
-        auth: WebAuthService,
-        binding: Option<(&str, &str)>,
-        (peer, host): (&str, &str),
-    ) -> Result<StatusCode, Box<dyn std::error::Error + Send + Sync>> {
-        let port = 43_210;
-        let binding = binding
-            .map(|(bind_host, addr)| {
-                Ok::<_, std::net::AddrParseError>(Arc::new(WebBinding {
-                    host: bind_host.to_owned(),
-                    address: addr.parse()?,
-                }))
-            })
-            .transpose()?;
-        let config = WebServerConfig {
-            binding,
-            ..WebServerConfig::default()
-        };
-        let router = build_router(auth, WebAssets::new(&[]), config, port)
-            .layer(MockConnectInfo(peer.parse::<SocketAddr>()?));
-        let request = Request::builder()
-            .uri("/api/v1/web/auth/state")
-            .header("host", host)
-            .body(Body::empty())?;
-        Ok(router.oneshot(request).await?.status())
-    }
-
-    #[tokio::test]
-    async fn mapped_ipv4_addresses_canonicalize_in_host_and_loopback_guards()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "ma2a-web-headers-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::create_dir(&dir.0)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let auth = WebAuthService::open(
-            StoreConfig::new(&dir.0),
-            Arc::new(SystemClock),
-            WebAuthConfig::default(),
-        )
-        .await?;
-
-        let cases = [
-            (
-                Some(("0.0.0.0", "[::ffff:0.0.0.0]:43210")),
-                "127.0.0.1:12345",
-                "127.0.0.1:43210",
-                StatusCode::OK,
-            ),
-            (
-                Some(("0.0.0.0", "[::ffff:0.0.0.0]:43210")),
-                "127.0.0.1:12345",
-                "example.test:43210",
-                StatusCode::OK,
-            ),
-            (
-                Some(("mapped-loopback", "[::ffff:127.0.0.1]:43210")),
-                "[::ffff:127.0.0.1]:12345",
-                "127.0.0.1:43210",
-                StatusCode::OK,
-            ),
-            (
-                Some(("ipv4-loopback", "127.0.0.1:43210")),
-                "[::ffff:127.0.0.1]:12345",
-                "[::ffff:127.0.0.1]:43210",
-                StatusCode::OK,
-            ),
-            (
-                Some(("mapped-loopback", "[::ffff:127.0.0.1]:43210")),
-                "192.0.2.1:12345",
-                "mapped-loopback:43210",
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                None,
-                "[::ffff:127.0.0.1]:12345",
-                "127.0.0.1:43210",
-                StatusCode::OK,
-            ),
-            (
-                None,
-                "[::ffff:192.0.2.1]:12345",
-                "127.0.0.1:43210",
-                StatusCode::FORBIDDEN,
-            ),
-        ];
-        for (binding, peer, host, expected) in cases {
-            assert_eq!(
-                send_guard_request(auth.clone(), binding, (peer, host)).await?,
-                expected,
-                "binding={binding:?}, peer={peer}, host={host}"
-            );
-        }
-        Ok(())
-    }
-}
+#[path = "headers_test.rs"]
+mod tests;
