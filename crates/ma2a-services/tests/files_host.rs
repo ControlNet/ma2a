@@ -413,6 +413,43 @@ async fn a_recursive_removal_keeps_a_downloads_progress() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_recursive_removal_deletes_reserved_looking_child_directories() -> TestResult {
+    // Given: an ordinary tree containing nested directories with runtime-staging prefixes
+    // beside an ordinary sibling, and a caller path naming one directly.
+    let root = TempRoot::new("files-reserved-dir-inside")?;
+    fs::create_dir_all(root.path().join("tree/.ma2a-write-archive/nested"))?;
+    fs::write(
+        root.path().join("tree/.ma2a-write-archive/nested/data"),
+        b"d",
+    )?;
+    fs::create_dir_all(root.path().join("tree/.ma2a-upload-stale"))?;
+    fs::write(root.path().join("tree/.ma2a-upload-stale/part"), b"p")?;
+    fs::write(root.path().join("tree/sibling"), b"s")?;
+
+    // Direct caller-supplied paths to runtime-reserved names remain refused.
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/tree/.ma2a-write-archive")?, true),
+        None,
+    )
+    .await?;
+    assert_eq!(rejection(&frames)?, ServiceError::InvalidPath);
+
+    // When: removing the ordinary parent directory recursively.
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/tree")?, true),
+        None,
+    )
+    .await?;
+
+    // Then: the whole tree, including the reserved-looking child directories and sibling, goes.
+    assert_eq!(outcome(&frames)?, Ok(FilesResult::Done));
+    assert!(!root.path().join("tree").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_recursive_removal_deletes_hundreds_of_files() -> TestResult {
     let root = TempRoot::new("files-many-entries")?;
     let tree = root.path().join("many");

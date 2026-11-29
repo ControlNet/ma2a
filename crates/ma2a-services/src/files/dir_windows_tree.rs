@@ -42,7 +42,7 @@ impl Directory {
         name: &str,
         ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
     ) -> Result<(), ServiceError> {
-        self.remove_tree_inner((name, None), ((stop, depth), list))
+        self.remove_tree_inner((name, true, None), ((stop, depth), list))
     }
 
     #[cfg(test)]
@@ -51,10 +51,14 @@ impl Directory {
         (name, on_before_delete): (&str, &mut dyn FnMut()),
         ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
     ) -> Result<(), ServiceError> {
-        self.remove_tree_inner((name, Some(on_before_delete)), ((stop, depth), list))
+        self.remove_tree_inner((name, true, Some(on_before_delete)), ((stop, depth), list))
     }
 
-    fn open_delete_child(&self, name: &str) -> Result<(Self, Arc<File>), ServiceError> {
+    fn open_delete_child(
+        &self,
+        name: &str,
+        check_reserved: bool,
+    ) -> Result<(Self, Arc<File>), ServiceError> {
         let file = fs_error::map(
             OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE)
@@ -69,7 +73,15 @@ impl Directory {
         if !metadata.is_dir() {
             return Err(ServiceError::NotADirectory);
         }
-        let path = reject_reserved_handle(&file)?;
+        let path = if check_reserved {
+            reject_reserved_handle(&file)?
+        } else {
+            let resolved = fs_error::map(crate::windows_files::final_path(&file))?;
+            if resolved.file_name().is_some_and(is_private_directory) {
+                return Err(ServiceError::NotEmpty);
+            }
+            resolved
+        };
         let delete_handle = Arc::new(file);
         let mut held = self.held.clone();
         held.push(Arc::clone(&delete_handle));
@@ -78,7 +90,7 @@ impl Directory {
 
     fn remove_tree_inner(
         &self,
-        (name, mut on_before_delete): (&str, Option<&mut dyn FnMut()>),
+        (name, check_reserved, mut on_before_delete): (&str, bool, Option<&mut dyn FnMut()>),
         ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
     ) -> Result<(), ServiceError> {
         if stop.is_set() {
@@ -86,7 +98,7 @@ impl Directory {
         }
         // Hold one verified, delete-capable pin without delete sharing across all passes and
         // through final deletion so the directory cannot be replaced on any volume.
-        let (directory, delete_handle) = self.open_delete_child(name)?;
+        let (directory, delete_handle) = self.open_delete_child(name, check_reserved)?;
         // Repeat passes while a pass removes at least one entry: non-NTFS volumes whose
         // enumeration cookies shift on unlink can skip entries in a single pass.
         loop {
@@ -117,7 +129,9 @@ impl Directory {
                         let Some(below) = depth.checked_sub(1) else {
                             return ControlFlow::Continue(());
                         };
-                        match directory.remove_tree_with(child, ((stop, below), list)) {
+                        match directory
+                            .remove_tree_inner((child, false, None), ((stop, below), list))
+                        {
                             Ok(()) => {
                                 removed_any = true;
                                 Ok(())
