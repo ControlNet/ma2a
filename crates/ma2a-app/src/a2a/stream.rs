@@ -141,12 +141,22 @@ async fn produce(
         Err(refusal) => return send(frames, &refused(refusal)).await.then_some(()),
     };
     let shown = view::last_seq(&details);
+    // A non-waiting remote stream has not scanned prior events yet, so its single follow replays
+    // from 0 to capture any Agent prompt up to `shown` without an extra `Watch` round trip.
+    let scan_from_start = matches!(owned.route, Route::Remote(..)) && current != "waiting";
     let mut position = Position::new((current, changed), finishes, (u64::from(shown), prompt));
+    if scan_from_start {
+        position.track_replay_prompt();
+    }
     let settled_now = position.closes_at_once(lifecycle.sent_at);
     if !send(frames, &success(id, &json!({"task": first}))).await || settled_now {
         return Some(());
     }
-    let after = lifecycle.sent_at.unwrap_or(shown);
+    let after = if scan_from_start {
+        0
+    } else {
+        lifecycle.sent_at.unwrap_or(shown)
+    };
     let (events, mut received) = mpsc::unbounded_channel();
     let following = owned.backend.follow((&owned.route, (task, after)), &events);
     tokio::pin!(following);

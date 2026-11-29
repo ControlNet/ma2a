@@ -105,6 +105,8 @@ pub(super) struct Position {
     shown_finished: bool,
     /// Pending Agent prompt or elision carried from the opening snapshot or earlier events.
     prompt: WaitingPrompt,
+    /// Whether replayed Agent messages (`seq <= shown`) update `prompt`.
+    replay_prompt: bool,
 }
 
 impl Position {
@@ -121,7 +123,14 @@ impl Position {
             finishes,
             shown,
             prompt,
+            replay_prompt: false,
         }
+    }
+
+    /// Tracks the newest Agent message replayed up to `shown` so entering `waiting` delivers it
+    /// when the opening frame did not.
+    pub(super) const fn track_replay_prompt(&mut self) {
+        self.replay_prompt = true;
     }
 
     /// Whether the stream closes with its first frame. An ended task never changes again;
@@ -148,9 +157,16 @@ impl Position {
                 .get("at_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(self.changed_ms);
-        } else if seq > self.shown && kind == "message" && message_role(event) == "agent" {
+        } else if kind == "message"
+            && message_role(event) == "agent"
+            && (seq > self.shown || self.replay_prompt)
+        {
             self.prompt = if event.get("message_elided") == Some(&Value::Bool(true)) {
                 WaitingPrompt::Elided
+            } else if seq <= self.shown
+                && let Some(message) = event.get("message").filter(|message| !message.is_null())
+            {
+                WaitingPrompt::Message(mapping::message(message, (task, &format!("m{seq}"))))
             } else {
                 WaitingPrompt::Absent
             };

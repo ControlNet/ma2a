@@ -75,7 +75,7 @@ async fn streamed(opened: Vec<Script>) -> TestResult<String> {
 /// event 2 and then answers with a summary of the task in `state`.
 async fn subscribed(state: AgentTaskState) -> TestResult<String> {
     let completed = state_at(2, AgentTaskState::Completed)?;
-    streamed(vec![watch(1, vec![completed], (state, 2))?]).await
+    streamed(vec![watch(0, vec![completed], (state, 2))?]).await
 }
 
 #[tokio::test]
@@ -106,7 +106,7 @@ async fn a_stream_shows_no_end_a_later_one_contradicts() -> TestResult {
     let completed = state_at(2, AgentTaskState::Completed)?;
     let failed = state_at(3, AgentTaskState::Failed)?;
     let twice = watch(
-        1,
+        0,
         vec![completed.clone(), failed],
         (AgentTaskState::Failed, 3),
     )?;
@@ -121,7 +121,7 @@ async fn a_stream_shows_no_end_a_later_one_contradicts() -> TestResult {
     // Given: a watch lost after it delivered the task completed at event 2, whose reconnect
     // ends with the Summary of the task failed at event 2.
     let lost = AgentReply::encode_outcome(&Err(ServiceError::Unavailable))?;
-    let mut interrupted = watch(1, vec![completed], (AgentTaskState::Completed, 2))?;
+    let mut interrupted = watch(0, vec![completed], (AgentTaskState::Completed, 2))?;
     interrupted.pop();
     interrupted.push((FrameKind::Outcome, lost));
     let contradicting = watch(2, Vec::new(), (AgentTaskState::Failed, 2))?;
@@ -149,7 +149,7 @@ async fn a_stream_shows_an_agent_message_however_long_it_escapes() -> TestResult
     ];
 
     // When
-    let text = streamed(vec![watch(1, events, (AgentTaskState::Completed, 3))?]).await?;
+    let text = streamed(vec![watch(0, events, (AgentTaskState::Completed, 3))?]).await?;
 
     // Then: one update carries the whole message.
     assert_eq!(
@@ -191,7 +191,7 @@ async fn streamed_progress_and_messages_keep_the_last_state_change_timestamp() -
     ];
 
     // When
-    let text = streamed(vec![watch(1, events, (AgentTaskState::Completed, 6))?]).await?;
+    let text = streamed(vec![watch(0, events, (AgentTaskState::Completed, 6))?]).await?;
 
     // Then: every status timestamp matches the last state transition, not progress/message times.
     let stamps: Vec<(String, String)> = text
@@ -225,8 +225,13 @@ async fn streamed_progress_and_messages_keep_the_last_state_change_timestamp() -
 
 #[tokio::test]
 async fn a_stream_fails_when_the_watch_ends_without_a_terminal_event() -> TestResult {
-    // Given: a running task at event 1 whose watch sends no events and claims it ended at 1.
-    let empty = streamed(vec![watch(1, Vec::new(), (AgentTaskState::Completed, 1))?]).await?;
+    // Given: a running task at event 1 whose watch ends claiming it completed at 1 (`<= shown`).
+    let empty = streamed(vec![watch(
+        0,
+        vec![state_at(1, AgentTaskState::Completed)?],
+        (AgentTaskState::Completed, 1),
+    )?])
+    .await?;
 
     // Then: the stream refuses with -32603 instead of closing cleanly while still working.
     assert!(empty.contains("-32603"), "{empty}");
@@ -241,7 +246,7 @@ async fn a_stream_fails_when_the_watch_ends_without_a_terminal_event() -> TestRe
     let scripts = vec![
         answering(AgentAccept::Admitted, &details)?,
         watch(
-            1,
+            0,
             vec![state_at(2, AgentTaskState::Completed)?],
             (AgentTaskState::Completed, 2),
         )?,

@@ -256,3 +256,54 @@ fn elided_agent_message_sets_prompt_elided_for_waiting_and_resets_on_new_agent_m
         None
     );
 }
+
+#[test]
+fn replay_prompt_tracking_delivers_replayed_agent_question_on_waiting() {
+    let replayed_question = json!({
+        "seq": 3, "kind": "message", "message_role": "agent", "message_elided": false,
+        "message": {"role": "agent", "parts": [{"kind": "text", "content": "Which file?"}]},
+    });
+    let waiting = json!({"seq": 4, "at_ms": 3_000, "kind": "state", "state": "waiting"});
+
+    let mut without_tracking = Position::new(
+        ("running".to_owned(), 1_000),
+        settled,
+        (3, WaitingPrompt::Absent),
+    );
+    assert_eq!(
+        without_tracking.forward(&replayed_question, ("t", "b")),
+        (None, false)
+    );
+    let (plain_wait, _) = without_tracking.forward(&waiting, ("t", "b"));
+    assert_eq!(
+        plain_wait
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/status/message")),
+        None
+    );
+
+    let mut with_tracking = Position::new(
+        ("running".to_owned(), 1_000),
+        settled,
+        (3, WaitingPrompt::Absent),
+    );
+    with_tracking.track_replay_prompt();
+    assert_eq!(
+        with_tracking.forward(&replayed_question, ("t", "b")),
+        (None, false)
+    );
+    let (delivered, closes) = with_tracking.forward(&waiting, ("t", "b"));
+    assert!(closes);
+    assert_eq!(
+        delivered
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/status/message/messageId")),
+        Some(&json!("t-m3"))
+    );
+    assert_eq!(
+        delivered
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/status/message/parts/0/text")),
+        Some(&json!("Which file?"))
+    );
+}

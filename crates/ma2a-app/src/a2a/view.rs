@@ -214,3 +214,7 @@ mod local_tests;
 #[cfg(all(test, unix))]
 #[path = "view_remote_tests.rs"]
 mod remote_tests;
+
+#[cfg(all(test, unix))]
+#[path = "view_remote_stream_tests.rs"]
+mod remote_stream_tests;
