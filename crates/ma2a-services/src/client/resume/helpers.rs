@@ -142,6 +142,23 @@ impl Helpers {
     }
 
     fn tidy_with(self, before_remove_dir: impl FnOnce()) {
+        self.tidy_hooks(before_remove_dir, || {});
+    }
+
+    #[cfg(all(test, windows))]
+    fn tidy_after_verify(self, after_verify: impl FnOnce()) {
+        self.tidy_hooks(|| {}, after_verify);
+    }
+
+    fn tidy_hooks(
+        self,
+        before_remove_dir: impl FnOnce(),
+        #[cfg_attr(
+            not(all(test, windows)),
+            expect(unused_variables, reason = "Windows delete-handle test hook only")
+        )]
+        after_verify: impl FnOnce(),
+    ) {
         let Self {
             parent: (parent, _),
             directory,
@@ -203,15 +220,21 @@ impl Helpers {
             }
         }
         #[cfg(not(unix))]
-        if let Some(expected_id) = expected_id
-            && parent
-                .remove_verified_dir(OsStr::new(PRIVATE_DIRECTORY), expected_id)
-                .is_err()
-            && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
-            && directory.id().ok() == Some(expected_id)
-            && directory.is_private().unwrap_or(false)
-        {
-            let _marked = mark(&directory);
+        if let Some(expected_id) = expected_id {
+            #[cfg(test)]
+            let removed = parent.remove_verified_dir_with(
+                (OsStr::new(PRIVATE_DIRECTORY), expected_id),
+                after_verify,
+            );
+            #[cfg(not(test))]
+            let removed = parent.remove_verified_dir(OsStr::new(PRIVATE_DIRECTORY), expected_id);
+            if removed.is_err()
+                && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
+                && directory.id().ok() == Some(expected_id)
+                && directory.is_private().unwrap_or(false)
+            {
+                let _marked = mark(&directory);
+            }
         }
     }
 }

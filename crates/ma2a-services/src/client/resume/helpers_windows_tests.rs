@@ -90,3 +90,28 @@ fn empty_verified_directory_is_removed_by_tidy() -> TestResult {
     assert!(!private.exists());
     Ok(())
 }
+
+#[test]
+fn verified_delete_handle_prevents_replacement_between_check_and_delete() -> TestResult {
+    let dir = TempDir::new("verified-delete-handle")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+    let moved = dir.path().join("moved");
+
+    helpers.tidy_after_verify(|| {
+        assert!(
+            std::fs::remove_dir(&private).is_err(),
+            "held DELETE handle must block removing .ma2a-downloads after verification"
+        );
+        assert!(
+            std::fs::rename(&private, &moved).is_err(),
+            "held DELETE handle must block renaming .ma2a-downloads after verification"
+        );
+        assert!(private.exists());
+    });
+
+    assert!(!private.exists());
+    assert!(!moved.exists());
+    Ok(())
+}

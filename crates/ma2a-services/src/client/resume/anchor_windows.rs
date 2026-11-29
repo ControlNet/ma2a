@@ -225,6 +225,23 @@ impl Anchor {
         name: &OsStr,
         expected_id: FileId,
     ) -> io::Result<bool> {
+        self.remove_verified_dir_inner((name, expected_id), || {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_verified_dir_with(
+        &self,
+        target: (&OsStr, FileId),
+        after_verify: impl FnOnce(),
+    ) -> io::Result<bool> {
+        self.remove_verified_dir_inner(target, after_verify)
+    }
+
+    fn remove_verified_dir_inner(
+        &self,
+        (name, expected_id): (&OsStr, FileId),
+        after_verify: impl FnOnce(),
+    ) -> io::Result<bool> {
         let opened = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -242,6 +259,7 @@ impl Anchor {
         {
             return Ok(false);
         }
+        after_verify();
         windows_files::mark_delete_on_close(&file)?;
         drop(file);
         Ok(true)
