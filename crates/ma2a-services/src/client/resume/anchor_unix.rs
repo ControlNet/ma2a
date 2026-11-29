@@ -2,7 +2,13 @@
 //! relative to a directory opened once, so renaming a directory on the path afterwards cannot
 //! redirect it into another directory that happens to carry the same names.
 
-use std::{ffi::OsStr, fs::File, io, os::fd::OwnedFd, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io,
+    os::fd::OwnedFd,
+    path::Path,
+};
 
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, Stat};
 
@@ -159,6 +165,16 @@ impl Anchor {
     /// Which directory this handle refers to.
     pub(super) fn id(&self) -> io::Result<(i128, i128)> {
         Ok(identity(&at::fstat(&self.fd)?))
+    }
+
+    /// Returns the lease key for `name` inside this directory.
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "matches Windows signature where resolving an existing 8.3 alias queries the directory"
+    )]
+    pub(super) fn lease_key(&self, name: &OsStr) -> io::Result<OsString> {
+        Ok(name.to_os_string())
     }
 
     /// Whether `path` still names this directory.

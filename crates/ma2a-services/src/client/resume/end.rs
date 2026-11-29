@@ -164,6 +164,20 @@ fn publish_blocking(
     // An open file without delete sharing cannot be renamed on Windows; it is known
     // by its identity from here on.
     drop(file);
+    let current_key = match helpers.parent.0.lease_key(&name) {
+        Ok(key) => key,
+        Err(error) => {
+            cleanup(helpers, lease, PartCleanup::Remove);
+            return Err(error);
+        }
+    };
+    if !current_key
+        .as_encoded_bytes()
+        .eq_ignore_ascii_case(lease.key().as_encoded_bytes())
+    {
+        cleanup(helpers, lease, PartCleanup::Remove);
+        return Err(super::lease::in_progress());
+    }
     let to = (&helpers.parent.0, name.as_os_str());
     let moved = if replace {
         helpers

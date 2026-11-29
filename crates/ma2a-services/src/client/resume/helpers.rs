@@ -151,7 +151,17 @@ impl Helpers {
                 );
             }
         };
-        let lease = match Lease::acquire(&locks, name) {
+        let lease_key = match parent.lease_key(name) {
+            Ok(key) => key,
+            Err(error) => {
+                return finish_inside(
+                    error,
+                    can_retry,
+                    (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
+                );
+            }
+        };
+        let lease = match Lease::acquire(&locks, &lease_key) {
             Ok(lease) => lease,
             Err(error) => {
                 return finish_inside(

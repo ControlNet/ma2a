@@ -119,3 +119,95 @@ fn reserved_and_trailing_dot_space_token_paths_are_refused_on_windows() -> TestR
     assert!(!scratch.path().join(".ma2a-a2a-locks").exists());
     Ok(())
 }
+
+fn windows_short_name(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::windows::process::CommandExt as _;
+
+    let output = std::process::Command::new("cmd")
+        .env("MA2A_TARGET", path)
+        .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "cmd short-name lookup failed: {}",
+            output.status
+        )));
+    }
+    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let long = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if short.is_empty() || short.eq_ignore_ascii_case(&long) {
+        Ok(None)
+    } else {
+        Ok(Some(short))
+    }
+}
+
+#[test]
+fn windows_long_and_short_names_share_one_token_claim() -> TestResult {
+    let scratch = Scratch::new("win-8dot3-claim")?;
+    std::fs::write(scratch.path().join("long token alpha.txt"), "alpha")?;
+    let long_path = scratch.path().join("long token beta.txt");
+    std::fs::write(&long_path, "original-token")?;
+
+    let short_name = windows_short_name(&long_path)?
+        .ok_or("volume did not assign an 8.3 short name to long token beta.txt")?;
+    let short_path = scratch.path().join(&short_name);
+
+    let first = claim(&long_path).map_err(|error| error.to_string())?;
+    assert!(
+        claim(&short_path).is_err(),
+        "short alias {short_name} must be refused while long name holds token claim"
+    );
+    assert_eq!(std::fs::read_to_string(&long_path)?, "original-token");
+    drop(first);
+
+    let second = claim(&short_path).map_err(|error| error.to_string())?;
+    assert!(
+        claim(&long_path).is_err(),
+        "long name must be refused while short alias {short_name} holds token claim"
+    );
+    assert_eq!(std::fs::read_to_string(&long_path)?, "original-token");
+    drop(second);
+    Ok(())
+}
+
+#[test]
+fn missing_token_initial_claim_and_publication_is_serialized_on_windows() -> TestResult {
+    use std::sync::mpsc;
+
+    let scratch = Scratch::new("win-missing-serialize")?;
+    let long_path = scratch.path().join("long token missing.txt");
+    let short_path = scratch.path().join("LONGTO~1.TXT");
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let long_for_thread = long_path.clone();
+    let first_thread = std::thread::spawn(move || {
+        crate::a2a::token_file::claim_published_with_hook(&long_for_thread, "token-first", || {
+            let _sent = ready_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        })
+        .map_err(|error| error.to_string())
+    });
+
+    ready_rx.recv()?;
+    let second = crate::a2a::token_file::claim_published(&short_path, "token-second");
+    let first = first_thread
+        .join()
+        .map_err(|_| std::io::Error::other("first thread panicked"))?
+        .map_err(std::io::Error::other)?;
+
+    assert!(
+        second.is_err(),
+        "short alias claim for previously missing token must wait for initial publish and be refused"
+    );
+    assert_eq!(
+        windows_short_name(&long_path)?,
+        Some("LONGTO~1.TXT".to_owned())
+    );
+    assert_eq!(std::fs::read_to_string(&long_path)?, "token-first");
+    drop(first);
+    Ok(())
+}

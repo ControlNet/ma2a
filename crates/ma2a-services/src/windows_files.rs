@@ -3,7 +3,7 @@
 //! and a directory whose protected ACL is in place from the moment it exists.
 
 use std::{
-    ffi::{OsString, c_void},
+    ffi::{OsStr, OsString, c_void},
     fs::File,
     io,
     os::windows::{
@@ -15,7 +15,10 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GENERIC_WRITE,
+        INVALID_HANDLE_VALUE, LocalFree,
+    },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
@@ -23,8 +26,9 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
-        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, GetFullPathNameW, SetFileInformationByHandle,
+        FileDispositionInfo, FileIdInfo, FindClose, FindFirstFileW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+        SetFileInformationByHandle, WIN32_FIND_DATAW,
     },
 };
 
@@ -149,9 +153,51 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
 }
 
 mod pin;
+mod verbatim;
 
 pub(crate) use pin::pin;
 pub use pin::{pin_directory, pin_private_directory};
+use verbatim::{is_verbatim_or_device, wrap_verbatim};
+
+/// Returns the stored directory entry name matching `name` in `directory` (resolving an 8.3
+/// short alias or case variant to the entry's actual name), or `None` when absent.
+///
+/// # Errors
+/// Returns the operating system's error, or [`io::ErrorKind::InvalidInput`] for an invalid path.
+pub fn actual_entry_name(directory: &Path, name: &OsStr) -> io::Result<Option<OsString>> {
+    if name
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'?'))
+    {
+        return Ok(None);
+    }
+    let wide = verbatim_wide(&directory.join(name))?;
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: [Category 8 - FFI boundary] `wide` is a live NUL-terminated UTF-16 path and `data`
+    // is valid writable storage of `WIN32_FIND_DATAW`.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        return match error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+        {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_MORE_FILES) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: [Category 8 - FFI boundary] `handle` was returned by FindFirstFileW above and is
+    // closed exactly once.
+    let _closed = unsafe { FindClose(handle) };
+    let len = data
+        .cFileName
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(data.cFileName.len());
+    let slice = data.cFileName.get(..len).unwrap_or_default();
+    Ok(Some(OsString::from_wide(slice)))
+}
 
 fn with_private_object<T>(
     path: &Path,
@@ -288,34 +334,6 @@ pub(crate) fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
         }
         buffer.resize(needed, 0);
     }
-}
-
-fn is_verbatim_or_device(wide: &[u16]) -> bool {
-    [r"\\?\", r"\\.\", r"\??\"].iter().any(|prefix| {
-        wide.len() >= prefix.len()
-            && wide
-                .iter()
-                .zip(prefix.bytes())
-                .all(|(unit, byte)| *unit == u16::from(byte))
-    })
-}
-
-fn wrap_verbatim(mut full: Vec<u16>) -> Vec<u16> {
-    if is_verbatim_or_device(&full) {
-        full.push(0);
-        return full;
-    }
-    let unc = [u16::from(b'\\'), u16::from(b'\\')];
-    let (prefix, suffix): (&[u8], &[u16]) = if full.starts_with(&unc) {
-        (br"\\?\UNC\", full.get(2..).unwrap_or_default())
-    } else {
-        (br"\\?\", &full)
-    };
-    let mut verbatim = Vec::with_capacity(prefix.len() + suffix.len() + 1);
-    verbatim.extend(prefix.iter().copied().map(u16::from));
-    verbatim.extend_from_slice(suffix);
-    verbatim.push(0);
-    verbatim
 }
 
 #[cfg(test)]

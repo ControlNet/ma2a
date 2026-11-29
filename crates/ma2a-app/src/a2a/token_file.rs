@@ -85,13 +85,43 @@ fn store_error(error: ma2a_store::StoreError) -> AppError {
 /// never replaced underneath its clients. The lock directory must be private to this account;
 /// one that is not is refused and left as it was. The empty lock file stays behind: removing
 /// it could let two claims race.
+#[cfg(test)]
 pub(super) fn claim(path: &Path) -> Result<Claim, AppError> {
+    claim_with(path, None, || {})
+}
+
+/// Claims the token file at `path` and publishes `token` to it while serializing missing-token
+/// initialization across callers in the same directory.
+pub(super) fn claim_published(path: &Path, token: &str) -> Result<Claim, AppError> {
+    claim_with(path, Some(token), || {})
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn claim_published_with_hook(
+    path: &Path,
+    token: &str,
+    before_publish: impl FnOnce(),
+) -> Result<Claim, AppError> {
+    claim_with(path, Some(token), before_publish)
+}
+
+fn claim_with(
+    path: &Path,
+    token: Option<&str>,
+    before_publish: impl FnOnce(),
+) -> Result<Claim, AppError> {
     let (parent_pin, parent, name) = locate(path)?;
-    let path = parent.join(name);
     let locks = parent.join(LOCK_DIRECTORY);
     ma2a_store::ensure_private_directory(&locks, "A2A lock directory").map_err(store_error)?;
     #[cfg(windows)]
     let locks_pin = ma2a_services::windows_files::pin_private_directory(&locks)?;
+    #[cfg(windows)]
+    let _init_lock = windows::acquire_init_lock(&locks)?;
+    #[cfg(windows)]
+    let lease_name = windows::lease_name(&parent, name)?;
+    #[cfg(not(windows))]
+    let lease_name = name.to_os_string();
+    let path = parent.join(&lease_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -99,15 +129,28 @@ pub(super) fn claim(path: &Path) -> Result<Claim, AppError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let lock = options.open(locks.join(name))?;
+    let lock = options.open(locks.join(&lease_name))?;
     match lock.try_lock() {
-        Ok(()) => Ok(Claim {
-            _lock: lock,
-            #[cfg(windows)]
-            _locks_pin: locks_pin,
-            _parent_pin: parent_pin,
-            path,
-        }),
+        Ok(()) => {
+            before_publish();
+            if let Some(token) = token {
+                #[cfg(windows)]
+                windows::write_staged(
+                    (parent_pin.try_clone()?, &parent),
+                    (&lease_name, token),
+                    std::iter::repeat_with(random_name),
+                )?;
+                #[cfg(not(windows))]
+                write_private(&path, token)?;
+            }
+            Ok(Claim {
+                _lock: lock,
+                #[cfg(windows)]
+                _locks_pin: locks_pin,
+                _parent_pin: parent_pin,
+                path,
+            })
+        }
         Err(std::fs::TryLockError::WouldBlock) => Err(AppError::Usage(
             "another adapter is serving with this token file; give this one its own --token-file",
         )),
@@ -146,6 +189,7 @@ impl Drop for Published<'_> {
 }
 
 /// Writes `token` to `path`, readable only by this user, replacing any earlier file.
+#[cfg(any(unix, test))]
 pub(super) fn write_private(path: &Path, token: &str) -> Result<(), AppError> {
     write_staged(path, token, std::iter::repeat_with(random_name))
 }
@@ -168,6 +212,7 @@ fn random_name() -> String {
 /// inherit), so the token file inherits nothing from a shared parent directory, and no handle
 /// to it can be opened by another account before it is protected. A name already taken, by
 /// anything, is left alone and the next one tried. Only what this call created is removed.
+#[cfg(any(unix, test))]
 fn write_staged(
     path: &Path,
     token: &str,

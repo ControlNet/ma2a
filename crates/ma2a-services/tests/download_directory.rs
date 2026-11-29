@@ -295,24 +295,32 @@ async fn an_operators_files_in_its_private_directory_are_kept() -> TestResult {
 #[tokio::test]
 async fn trailing_separators_and_terminal_dots_are_refused_without_touching_existing_files()
 -> TestResult {
+    let append_raw = |base: &std::path::Path, suffix: &str| {
+        let mut raw = base.as_os_str().to_os_string();
+        raw.push(suffix);
+        std::path::PathBuf::from(raw)
+    };
     let local = TempRoot::new("download-dir-syntax")?;
     let existing = local.path().join("existing");
     std::fs::write(&existing, b"original")?;
 
+    let absent_base = local.path().join("absent");
     let bad_paths = [
-        local.path().join("absent/"),
-        local.path().join("absent/."),
-        local.path().join("absent/./"),
-        local.path().join("existing/"),
-        local.path().join("existing/."),
-        local.path().join("existing/./"),
+        append_raw(&absent_base, "/"),
+        append_raw(&absent_base, "/."),
+        append_raw(&absent_base, "/./"),
+        append_raw(&existing, "/"),
+        append_raw(&existing, "/."),
+        append_raw(&existing, "/./"),
+        std::path::PathBuf::from("absent/"),
+        std::path::PathBuf::from("other/."),
     ];
     #[cfg(windows)]
     let extra_windows = [
-        local.path().join("absent\\"),
-        local.path().join("absent\\."),
-        local.path().join("existing\\"),
-        local.path().join("existing\\."),
+        append_raw(&absent_base, "\\"),
+        append_raw(&absent_base, "\\."),
+        append_raw(&existing, "\\"),
+        append_raw(&existing, "\\."),
     ];
     #[cfg(not(windows))]
     let extra_windows: [std::path::PathBuf; 0] = [];
@@ -335,5 +343,71 @@ async fn trailing_separators_and_terminal_dots_are_refused_without_touching_exis
 
     assert_eq!(std::fs::read(&existing)?, b"original");
     assert!(!local.path().join(PRIVATE_DIRECTORY).exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_short_name(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::windows::process::CommandExt as _;
+
+    let output = std::process::Command::new("cmd")
+        .env("MA2A_TARGET", path)
+        .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "cmd short-name lookup failed: {}",
+            output.status
+        )));
+    }
+    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let long = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if short.is_empty() || short.eq_ignore_ascii_case(&long) {
+        Ok(None)
+    } else {
+        Ok(Some(short))
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_long_and_short_names_share_one_download_lease() -> TestResult {
+    let local = TempRoot::new("download-8dot3-lease")?;
+    // Create an earlier sibling so destination and lock directories assign distinct 8.3 aliases.
+    std::fs::write(local.path().join("long report alpha.txt"), b"alpha")?;
+    let long_path = local.path().join("long report beta.txt");
+    std::fs::write(&long_path, b"original")?;
+
+    let short_name = windows_short_name(&long_path)?
+        .ok_or("volume did not assign an 8.3 short name to long report beta.txt")?;
+    let short_path = local.path().join(&short_name);
+    assert_ne!(short_name.to_ascii_lowercase(), "long report beta.txt");
+
+    let held = Partial::open(&long_path, "peer docs:/beta", false).await?;
+    let second = Partial::open(&short_path, "peer docs:/other", false).await;
+    assert_eq!(
+        second.err().map(|error| error.kind()),
+        Some(ErrorKind::WouldBlock),
+        "short alias {short_name} must be refused while long name holds lease"
+    );
+    assert_eq!(std::fs::read(&long_path)?, b"original");
+
+    held.discard().await?;
+
+    // Reverse order: short alias first, long name second.
+    let mut held_short = Partial::open(&short_path, "peer docs:/beta", false).await?;
+    let second_long = Partial::open(&long_path, "peer docs:/other", false).await;
+    assert_eq!(
+        second_long.err().map(|error| error.kind()),
+        Some(ErrorKind::WouldBlock),
+        "long name must be refused while short alias {short_name} holds lease"
+    );
+    assert_eq!(std::fs::read(&long_path)?, b"original");
+    held_short.sink().0.write_all(b"published-first").await?;
+    held_short.finish(true).await?;
+    assert_eq!(std::fs::read(&long_path)?, b"published-first");
     Ok(())
 }

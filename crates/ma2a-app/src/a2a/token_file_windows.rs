@@ -1,7 +1,7 @@
 //! Windows-specific staging and publication pinning for the adapter's token file.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -102,4 +102,18 @@ pub(super) fn write_staged(
     names: impl IntoIterator<Item = String>,
 ) -> Result<(), AppError> {
     Stage::create(parent, name, names)?.publish(token)
+}
+
+pub(super) fn acquire_init_lock(locks: &Path) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(".ma2a-a2a-init"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(super) fn lease_name(parent: &Path, name: &OsStr) -> io::Result<OsString> {
+    Ok(windows_files::actual_entry_name(parent, name)?.unwrap_or_else(|| name.to_os_string()))
 }

@@ -64,6 +64,17 @@ impl Partial {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let (helpers, lease) = Helpers::open(parent, &name, check)?;
+        // When an 8.3 alias resolved to a differently named existing entry, bind the helper
+        // files and final publication to that actual entry name while preserving case variants.
+        let name = if lease
+            .key()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(name.as_encoded_bytes())
+        {
+            name
+        } else {
+            lease.key().to_os_string()
+        };
         let part = place::partial_name(&name);
         let sidecar = place::suffixed(&part, ".meta");
         let staged = place::suffixed(&sidecar, ".tmp");

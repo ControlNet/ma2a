@@ -53,6 +53,11 @@ impl Lease {
         Err(in_progress())
     }
 
+    /// Returns the lock key held by this lease.
+    pub(super) fn key(&self) -> &OsStr {
+        &self.name
+    }
+
     /// Ends the lease and removes its lock file from `locks`.
     pub(super) fn release(self, locks: &Anchor) {
         let Self { name, file } = self;
