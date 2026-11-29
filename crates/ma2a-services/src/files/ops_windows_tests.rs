@@ -194,3 +194,6 @@ fn rename_replace_replaces_ordinary_file_and_handles_case_rename()
     assert_eq!(fs::read(root.0.join("DST.txt"))?, b"new");
     Ok(())
 }
+
+#[path = "ops_windows_edge_tests.rs"]
+mod edge_tests;

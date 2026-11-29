@@ -1,6 +1,6 @@
 //! Content-free Files operations, run on a blocking thread.
 
-use std::{collections::BTreeSet, io::ErrorKind, ops::ControlFlow, path::Path};
+use std::{collections::BTreeSet, ops::ControlFlow, path::Path};
 
 use ma2a_core::service::{
     DirEntry, FileKind, FilesResult, MAX_LIST_PAGE, MAX_PATH_COMPONENTS, MAX_REMOTE_PATH_LEN,
@@ -159,14 +159,24 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
         current
             .entry(component)
             .map_err(|error| fail(error, created))?;
-        match current.mkdir(component) {
+        #[cfg(all(test, windows))]
+        windows_hooks::run(windows_hooks::Stage::Mkdir, current.path());
+        match fs_error::map(current.mkdir(component)) {
             Ok(()) => created = true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Err(ServiceError::AlreadyExists) => {
                 current
                     .entry(component)
                     .map_err(|entry_error| fail(entry_error, created))?;
             }
-            Err(error) => return Err(fail(fs_error::service_error(&error), created)),
+            Err(ServiceError::PermissionDenied) => {
+                let existing = current
+                    .entry(component)
+                    .map_err(|entry_error| fail(entry_error, created))?;
+                if existing.is_none() {
+                    return Err(fail(ServiceError::PermissionDenied, created));
+                }
+            }
+            Err(error) => return Err(fail(error, created)),
         }
         current = current
             .child(component)
