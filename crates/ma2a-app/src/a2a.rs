@@ -63,6 +63,15 @@ pub(crate) async fn serve(
         ));
     }
     crate::daemon_control::require(&paths).await?;
+    serve_after_daemon(state_dir, paths, (listen, token_file)).await
+}
+
+async fn serve_after_daemon(
+    state_dir: &Path,
+    paths: IpcPaths,
+    (listen, token_file): (SocketAddr, Option<PathBuf>),
+) -> Result<(), AppError> {
+    let listener = tokio::net::TcpListener::bind(listen).await?;
     let token_file = token_file.unwrap_or_else(|| state_dir.join("a2a-token"));
     let mut secret = [0_u8; 32];
     getrandom::fill(&mut secret).map_err(|_| io::Error::other("random source failed"))?;
@@ -72,7 +81,6 @@ pub(crate) async fn serve(
         path: claim.path(),
         token: &token,
     };
-    let listener = tokio::net::TcpListener::bind(listen).await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let ready = json!({"url": origin, "token_file": claim.path().display().to_string()});
     writeln!(io::stdout().lock(), "{ready}")?;
@@ -95,4 +103,38 @@ pub(crate) async fn serve(
         .await;
     signal.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use ma2a_runtime::ipc::IpcPaths;
+
+    use super::serve_after_daemon;
+
+    #[tokio::test]
+    async fn bind_failure_keeps_existing_token_file_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("ma2a-a2a-bind-fail-{}", std::process::id()));
+        let _stale = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let token_file = dir.join("existing-token");
+        std::fs::write(&token_file, "keep-existing")?;
+
+        let occupied = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let listen = occupied.local_addr()?;
+        let paths = IpcPaths::new(&dir)?;
+        let result = serve_after_daemon(&dir, paths, (listen, Some(token_file.clone()))).await;
+
+        let kept = std::fs::read_to_string(&token_file);
+        let locks_exists = dir.join(".ma2a-a2a-locks").exists();
+        let _cleanup = std::fs::remove_dir_all(&dir);
+
+        assert!(result.is_err(), "bind to occupied address must fail");
+        assert_eq!(kept?, "keep-existing");
+        assert!(!locks_exists);
+        Ok(())
+    }
 }
