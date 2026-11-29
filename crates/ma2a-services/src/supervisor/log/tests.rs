@@ -6,9 +6,9 @@ use ma2a_core::service::{Channel, LogWindow};
 
 use super::{LogWriter, MAX_RECORD_LEN, SEGMENT_BYTES, name, read, staging_name, window};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+pub(super) type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-const MIB: u64 = 1_048_576;
+pub(super) const MIB: u64 = 1_048_576;
 
 fn disk_bytes(directory: &std::path::Path) -> std::io::Result<u64> {
     let mut total = 0;
@@ -18,10 +18,10 @@ fn disk_bytes(directory: &std::path::Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-struct TempDirectory(PathBuf);
+pub(super) struct TempDirectory(pub(super) PathBuf);
 
 impl TempDirectory {
-    fn new(label: &str) -> std::io::Result<Self> {
+    pub(super) fn new(label: &str) -> std::io::Result<Self> {
         let mut nonce = [0_u8; 8];
         getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
         let name = format!("ma2a-log-{label}-{:016x}", u64::from_le_bytes(nonce));

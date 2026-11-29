@@ -150,7 +150,8 @@ fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
             output.records.push((channel, taken.to_vec()));
         }
     }
-    if let Some(IncompleteLog::TrailingGap(gap_end)) = incomplete
+    if max > 0
+        && let Some(IncompleteLog::TrailingGap(gap_end)) = incomplete
         && gap_end > output.next
         && output.records.is_empty()
     {
@@ -160,3 +161,7 @@ fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
     }
     Ok(output)
 }
+
+#[cfg(test)]
+#[path = "read_tests.rs"]
+mod tests;
