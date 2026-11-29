@@ -80,7 +80,7 @@ impl CancelEnv {
     async fn new(label: &str, started_ms: i64) -> TestResult<Self> {
         let serial = NEXT_STATE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("{label}-{:x}-{serial}", std::process::id()));
-        super::private_dir(&dir)?;
+        ma2a_store::create_private_directory(&dir)?;
         let config = StoreConfig::new(&dir);
         let backend = StoreBackend::open(&config)?;
         let (sender, receiver) = mpsc::channel(STORE_CAPACITY);
