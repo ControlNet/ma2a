@@ -14,6 +14,11 @@ use super::{
 #[path = "end_windows.rs"]
 mod windows;
 
+#[cfg(all(test, windows))]
+pub(in crate::client::resume) use windows::publish as windows_publish_for_test;
+#[cfg(all(test, windows))]
+pub(in crate::client::resume) use windows::test_hooks as windows_test_hooks;
+
 impl Partial {
     /// Publishes the verified partial file as the destination and forgets the sidecar.
     ///
