@@ -670,19 +670,24 @@ An Agent asks for a tool with a `tool` line. The daemon:
 - **Remote paths.** `root` and `path` form the Services v1 path `ROOT:PATH`.
 - **Workspace paths.** `to`, `from`, and `path` (of `artifact.publish`) are relative to the
   instance workspace `<state>/agents-v1/<agent>/workspace`. Only normal components are allowed:
-  no `..`, no root, no backslash, and not empty. A file read must canonicalize to a path inside the
-  canonical workspace and outside every `.ma2a-downloads` directory, so a symbolic link may be
-  followed only within it and never into a download's helpers. The file is opened, the path is
-  resolved again, and the open file must be the one it names; the tool reads that open file. A
-  destination's parent directories are created as needed, and none of them may be a symbolic
-  link; a destination that is a directory is refused. Downloads (`transfer.get`, `agent.artifact`)
-  go to a partial file in the private `.ma2a-downloads` directory beside the destination, whose
-  helper names have a fixed length whatever the destination is called, are verified, and are then
-  renamed over the destination, replacing an existing file. Once the destination's directory is
-  held, and before any helper file in it is made or changed, the destination is checked again and
-  must still name that directory. A destination named
-  `.ma2a-downloads` is refused. These checks keep a tool to the paths it was given; they are not a
-  boundary against the Agent itself, which runs as the same OS user.
+  no `..`, no root, no backslash, and not empty. Every component, parent or leaf, is also held to
+  the cross-platform filename rules on every host (Linux, macOS, and Windows): it may not contain
+  ASCII control bytes (`0x00`–`0x1f`) or `< > : " | ? *`, end with a dot or space, name a Windows
+  reserved device (`CON`, `PRN`, `AUX`, `NUL`, or `COM`/`LPT` with a digit `1`–`9` or superscript
+  `¹`/`²`/`³`, with or without an extension, ignoring ASCII case), or match `.ma2a-downloads` in
+  any ASCII case; any violation is rejected up front with `invalid_tool`. A file read must
+  canonicalize to a path inside the canonical workspace and outside every `.ma2a-downloads`
+  directory, so a symbolic link may be followed only within it and never into a download's
+  helpers. The file is opened, the path is resolved again, and the open file must be the one it
+  names; the tool reads that open file. A destination's parent directories are created as needed,
+  and none of them may be a symbolic link; a destination that is a directory is refused. Downloads
+  (`transfer.get`, `agent.artifact`) go to a partial file in the private `.ma2a-downloads`
+  directory beside the destination, whose helper names have a fixed length whatever the destination
+  is called, are verified, and are then renamed over the destination, replacing an existing file.
+  Once the destination's directory is held, and before any helper file in it is made or changed,
+  the destination is checked again and must still name that directory. These checks keep a tool to
+  the paths it was given; they are not a boundary against the Agent itself, which runs as the same
+  OS user.
 - **`exec.run`.** Stdin is empty, and nothing is interpreted by a shell. `timeout_ms` defaults to
   60 s and is at most 24 hours. `stdout` and `stderr` each carry at most the first 64 KiB as lossy
   UTF-8; when the whole answer would exceed the 64 KiB result bound, the longer stream is halved
