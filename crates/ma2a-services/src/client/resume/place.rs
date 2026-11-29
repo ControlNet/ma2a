@@ -30,8 +30,9 @@ pub(super) const CREATED_CONTENT: &[u8] = b"ma2a-download-directory v1\n";
 /// Returns where the partial file of a download to `destination` lives.
 ///
 /// # Errors
-/// Returns [`io::ErrorKind::InvalidInput`] when `destination` has no file name or is named
-/// like the private directory itself.
+/// Returns [`io::ErrorKind::InvalidInput`] when `destination` has no file name, is named
+/// like the private directory itself, or on Windows contains a reserved or trailing-dot/space
+/// component.
 pub fn partial_path(destination: &Path) -> io::Result<PathBuf> {
     let name = file_name(destination)?;
     Ok(destination
@@ -56,7 +57,8 @@ pub fn is_private_directory(name: &OsStr) -> bool {
         .eq_ignore_ascii_case(PRIVATE_DIRECTORY.as_bytes())
 }
 
-/// Returns the destination's file name, refusing one named like the private directory.
+/// Returns the destination's file name, refusing one named like the private directory or,
+/// on Windows, any destination component with trailing dots/spaces or a reserved device name.
 pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
     let name = destination
         .file_name()
@@ -67,7 +69,31 @@ pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
             format!("`{PRIVATE_DIRECTORY}` is reserved for MA2A downloads; choose another name"),
         ));
     }
+    #[cfg(windows)]
+    check_windows_components(destination)?;
     Ok(name)
+}
+
+#[cfg(windows)]
+fn check_windows_components(destination: &Path) -> io::Result<()> {
+    for component in destination.components() {
+        let std::path::Component::Normal(part) = component else {
+            continue;
+        };
+        let invalid = part.as_encoded_bytes().ends_with(b".")
+            || part.as_encoded_bytes().ends_with(b" ")
+            || part.to_str().is_some_and(crate::files::is_windows_reserved);
+        if invalid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "`{}` is not a valid Windows file name",
+                    part.to_string_lossy()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `name` with `suffix` appended.
@@ -111,3 +137,7 @@ pub(super) fn foreign_directory() -> io::Error {
         ),
     )
 }
+
+#[cfg(all(test, windows))]
+#[path = "place_windows_tests.rs"]
+mod windows_tests;

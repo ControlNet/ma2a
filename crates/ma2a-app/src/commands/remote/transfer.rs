@@ -17,6 +17,15 @@ pub(super) async fn get(
     (resume, force): (bool, bool),
 ) -> Result<(), AppError> {
     let remote = remote_path(path)?;
+    // Validate the local destination before Win32 path normalization in `try_exists` can
+    // resolve a trailing-period or trailing-space spelling to a different file.
+    let _ = ma2a_services::client::resume::partial_path(local).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            AppError::Invalid(error.to_string())
+        } else {
+            error.into()
+        }
+    })?;
     // The sidecar binds a partial file to the exact target Endpoint and remote path, in its one
     // canonical spelling, so `docs:/a//b` resumes what `docs:/a/b` began.
     let source = format!("{} {remote}", target.1);
@@ -154,3 +163,7 @@ pub(super) async fn put(
     client::transfer::upload((&mut reader, &mut writer), (&mut file, size)).await?;
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+#[path = "transfer_windows_tests.rs"]
+mod windows_tests;
