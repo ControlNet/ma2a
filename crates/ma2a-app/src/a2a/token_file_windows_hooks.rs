@@ -10,6 +10,7 @@ pub(crate) enum HookPoint {
     PublishValidated,
     TargetMoved,
     LocksCreated,
+    LocksPinNotFound,
     InitLockExists,
 }
 

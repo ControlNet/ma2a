@@ -98,7 +98,7 @@ pub(crate) fn link_count(file: &File) -> io::Result<u32> {
 /// # Errors
 /// Returns the operating system's error (for example `DirectoryNotEmpty` for a non-empty
 /// directory).
-pub(crate) fn mark_delete_on_close(file: &File) -> io::Result<()> {
+pub fn mark_delete_on_close(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(u32::MAX);
     // SAFETY: [Category 8 - FFI boundary] the handle is live for the borrow of `file`, and
