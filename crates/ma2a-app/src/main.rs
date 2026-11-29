@@ -161,14 +161,20 @@ async fn call(
 }
 
 fn default_state_dir() -> Result<PathBuf, AppError> {
+    resolve_state_dir(|name| std::env::var_os(name))
+}
+
+fn resolve_state_dir(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, AppError> {
+    let non_empty = |name| get(name).filter(|value| !value.is_empty());
     #[cfg(windows)]
-    let root = PathBuf::from(
-        std::env::var_os("LOCALAPPDATA").ok_or(AppError::Usage("LOCALAPPDATA is not set"))?,
-    );
+    let root =
+        PathBuf::from(non_empty("LOCALAPPDATA").ok_or(AppError::Usage("LOCALAPPDATA is not set"))?);
     #[cfg(unix)]
-    let root = match std::env::var_os("XDG_STATE_HOME") {
+    let root = match non_empty("XDG_STATE_HOME") {
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or(AppError::Usage("HOME is not set"))?)
+        None => PathBuf::from(non_empty("HOME").ok_or(AppError::Usage("HOME is not set"))?)
             .join(".local/state"),
     };
     Ok(root.join("ma2a"))
@@ -176,10 +182,69 @@ fn default_state_dir() -> Result<PathBuf, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::embedded_web;
+    use std::{ffi::OsString, path::PathBuf};
+
+    use super::{AppError, embedded_web, resolve_state_dir};
 
     #[test]
     fn embedded_frontend_is_present_when_binary_is_built() {
         assert!(!embedded_web::WEB_ASSETS.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_state_dir_treats_empty_env_vars_as_unset() {
+        let lookup = |xdg: Option<&'static str>, home: Option<&'static str>| {
+            move |name: &str| match name {
+                "XDG_STATE_HOME" => xdg.map(OsString::from),
+                "HOME" => home.map(OsString::from),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            resolve_state_dir(lookup(Some(""), Some("/srv/demo"))).ok(),
+            Some(PathBuf::from("/srv/demo/.local/state/ma2a"))
+        );
+        assert_eq!(
+            resolve_state_dir(lookup(None, Some("/srv/demo"))).ok(),
+            Some(PathBuf::from("/srv/demo/.local/state/ma2a"))
+        );
+        assert_eq!(
+            resolve_state_dir(lookup(Some("/var/state"), Some("/srv/demo"))).ok(),
+            Some(PathBuf::from("/var/state/ma2a"))
+        );
+        assert!(matches!(
+            resolve_state_dir(lookup(Some(""), Some(""))),
+            Err(AppError::Usage("HOME is not set"))
+        ));
+        assert!(matches!(
+            resolve_state_dir(lookup(None, Some(""))),
+            Err(AppError::Usage("HOME is not set"))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_state_dir_treats_empty_env_vars_as_unset() {
+        let lookup = |local: Option<&'static str>| {
+            move |name: &str| match name {
+                "LOCALAPPDATA" => local.map(OsString::from),
+                _ => None,
+            }
+        };
+
+        assert!(matches!(
+            resolve_state_dir(lookup(Some(""))),
+            Err(AppError::Usage("LOCALAPPDATA is not set"))
+        ));
+        assert!(matches!(
+            resolve_state_dir(lookup(None)),
+            Err(AppError::Usage("LOCALAPPDATA is not set"))
+        ));
+        assert_eq!(
+            resolve_state_dir(lookup(Some(r"C:\Users\demo\AppData\Local"))).ok(),
+            Some(PathBuf::from(r"C:\Users\demo\AppData\Local").join("ma2a"))
+        );
     }
 }
