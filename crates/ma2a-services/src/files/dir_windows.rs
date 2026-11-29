@@ -106,10 +106,7 @@ impl Directory {
         ))?))
     }
 
-    /// Returns metadata of one child without following it, or `None` when absent.
-    ///
-    /// Refuses entries whose actual resolved name on disk is reserved (such as an 8.3 alias).
-    pub(crate) fn entry(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
+    fn open_entry(&self, name: &str) -> Result<Option<(Entry, PathBuf)>, ServiceError> {
         let opened = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -120,10 +117,32 @@ impl Directory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(fs_error::service_error(&error)),
         };
-        reject_reserved_handle(&handle)?;
-        Ok(Some(Entry::from_metadata(&fs_error::map(
-            handle.metadata(),
-        )?)))
+        let resolved = reject_reserved_handle(&handle)?;
+        let entry = Entry::from_metadata(&fs_error::map(handle.metadata())?);
+        Ok(Some((entry, resolved)))
+    }
+
+    /// Returns metadata of one child without following it, or `None` when absent.
+    ///
+    /// Refuses entries whose actual resolved name on disk is reserved (such as an 8.3 alias).
+    pub(crate) fn entry(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
+        Ok(self.open_entry(name)?.map(|(entry, _)| entry))
+    }
+
+    /// Returns metadata and resolved on-disk name of one child, refusing reserved entries.
+    pub(crate) fn entry_resolved(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Entry, String)>, ServiceError> {
+        let Some((entry, resolved)) = self.open_entry(name)? else {
+            return Ok(None);
+        };
+        let name = resolved
+            .file_name()
+            .and_then(|file| file.to_str())
+            .ok_or(ServiceError::InvalidPath)?
+            .to_owned();
+        Ok(Some((entry, name)))
     }
 
     fn entry_raw(&self, name: &str) -> Result<Option<Entry>, ServiceError> {

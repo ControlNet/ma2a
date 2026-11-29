@@ -5,7 +5,7 @@ use std::{
     io::{ErrorKind, Write as _},
 };
 
-use ma2a_core::service::{ServiceError, WriteMode};
+use ma2a_core::service::{FileKind, ServiceError, WriteMode};
 
 use super::resolve::Directory;
 use crate::fs_error;
@@ -74,10 +74,8 @@ impl TempFile {
         drop(file);
         let directory = &self.directory;
         match mode {
-            WriteMode::Replace => {
-                fs_error::map(directory.rename(&self.name, (directory, destination)))?;
-            }
-            WriteMode::CreateNew => create_new(directory, (&self.name, destination))?,
+            WriteMode::Replace => replace(directory, (&self.name, destination))?,
+            WriteMode::CreateNew => create_new_checked(directory, (&self.name, destination))?,
         }
         self.finalized = true;
         directory.sync();
@@ -111,3 +109,43 @@ fn create_new(
         Err(_) => directory.rename_no_clobber(temporary, (directory, destination)),
     }
 }
+
+fn create_new_checked(
+    directory: &Directory,
+    (temporary, destination): (&str, &str),
+) -> Result<(), ServiceError> {
+    match create_new(directory, (temporary, destination)) {
+        Err(ServiceError::AlreadyExists) => {
+            // Re-check a collision so a late Windows 8.3 alias of a reserved entry reports
+            // InvalidPath rather than AlreadyExists.
+            directory.entry(destination)?;
+            Err(ServiceError::AlreadyExists)
+        }
+        result => result,
+    }
+}
+
+/// Publishes `temporary` under `destination`, using a no-clobber claim first and revalidating any
+/// late collision against reserved names, non-regular entries, and short-name aliases.
+fn replace(
+    directory: &Directory,
+    (temporary, destination): (&str, &str),
+) -> Result<(), ServiceError> {
+    for _ in 0..4 {
+        match create_new(directory, (temporary, destination)) {
+            Ok(()) => return Ok(()),
+            Err(ServiceError::AlreadyExists | ServiceError::PermissionDenied) => {}
+            Err(error) => return Err(error),
+        }
+        let Some((entry, resolved)) = directory.entry_resolved(destination)? else {
+            continue;
+        };
+        entry.require(FileKind::File)?;
+        return fs_error::map(directory.rename(temporary, (directory, &resolved)));
+    }
+    Err(ServiceError::AlreadyExists)
+}
+
+#[cfg(all(test, windows))]
+#[path = "commit_windows_tests.rs"]
+mod windows_tests;
