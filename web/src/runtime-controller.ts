@@ -176,8 +176,8 @@ export class RuntimeController {
       this.dropEvents()
       if (this.streamRefreshing) return
       this.clearDetails()
+      this.detailLoader.paused = true
       if (this.retries.scheduleResync(() => void this.refresh())) {
-        this.detailLoader.paused = true
         this.retries.armGrace(UNCERTAIN_GRACE_MS)
       } else {
         void this.refresh()
@@ -248,7 +248,7 @@ export class RuntimeController {
       isStopped: () => this.stopped,
       isOffline: () => this.offline,
       currentSpaces: () => this.latest?.snapshot.spaces,
-      fetchDetail: (spaceId) => this.client.fetchSpaceDetails(spaceId),
+      fetchDetail: (spaceId, signal) => this.client.fetchSpaceDetails(spaceId, signal),
       onMembershipError: (error) => this.callbacks.onError(error),
       onError: (error) => this.handleError(error),
       onSettled: () => this.publishDetails(),

@@ -87,7 +87,7 @@ export type RuntimeEventSource = {
 export type RuntimeEventSourceFactory = (url: string, init: EventSourceInit) => RuntimeEventSource
 
 export type RuntimeApiClient = {
-  readonly fetchSpaceDetails: (spaceId: string) => Promise<SpaceDetails>
+  readonly fetchSpaceDetails: (spaceId: string, signal?: AbortSignal) => Promise<SpaceDetails>
   readonly fetchSnapshot: () => Promise<StampedRuntimeSnapshot>
   readonly subscribe: (
     revision: number,
@@ -116,9 +116,12 @@ export function createRuntimeApiClient(
   })
 
   return {
-    fetchSpaceDetails: async (spaceId) => {
+    fetchSpaceDetails: async (spaceId, signal) => {
       if (!/^[0-9a-f]{64}$/.test(spaceId)) throw new RuntimeApiPathError(spaceId)
-      return parseSpaceDetails(await http.get(`/api/v1/spaces/${spaceId}`).json())
+      const url = new URL(spaceId, new URL("/api/v1/spaces/", window.location.origin))
+      return parseSpaceDetails(
+        await http.get(url, signal === undefined ? undefined : { signal }).json(),
+      )
     },
     fetchSnapshot: async () => {
       const controller = new AbortController()

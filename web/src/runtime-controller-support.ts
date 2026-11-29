@@ -169,7 +169,7 @@ export type SpaceDetailLoaderOptions = {
   readonly isStopped: () => boolean
   readonly isOffline: () => boolean
   readonly currentSpaces: () => readonly RuntimeSnapshot["spaces"][number][] | undefined
-  readonly fetchDetail: (spaceId: string) => Promise<SpaceDetails>
+  readonly fetchDetail: (spaceId: string, signal: AbortSignal) => Promise<SpaceDetails>
   readonly onMembershipError: (error: Error) => void
   readonly onError: (error: unknown) => void
   readonly onSettled: () => void
@@ -180,11 +180,14 @@ export class SpaceDetailLoader {
   readonly failed = new Set<string>()
   paused = false
   private epoch = 0
+  private controller = new AbortController()
   private workers = 0
   private readonly pending = new Set<string>()
 
   clear(): void {
     this.epoch += 1
+    this.controller.abort()
+    this.controller = new AbortController()
     this.details.clear()
     this.failed.clear()
   }
@@ -207,12 +210,13 @@ export class SpaceDetailLoader {
       )
         continue
       const epoch = this.epoch
+      const { signal } = this.controller
       const currentSpace = () =>
         options.currentSpaces()?.find((item) => item.space_id === space.space_id)
       this.workers += 1
       this.pending.add(key)
       void options
-        .fetchDetail(space.space_id)
+        .fetchDetail(space.space_id, signal)
         .then((detail) => {
           if (options.isStopped() || epoch !== this.epoch) return
           const current = currentSpace()
