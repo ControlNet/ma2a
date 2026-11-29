@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::{LogWriter, format::name};
+use crate::supervisor::status::IncompleteLog;
 
 pub(super) fn staging_name(first: u64) -> String {
     format!("{first:020}.part")
@@ -37,6 +38,41 @@ pub(super) fn sync_marker(marker: &File) -> io::Result<()> {
 }
 
 impl LogWriter {
+    pub(in crate::supervisor) fn finish_or_mark_incomplete(
+        &mut self,
+    ) -> ma2a_core::service::LogWindow {
+        if self.finish().is_ok() {
+            self.incomplete = None;
+        } else {
+            let next_end = self.end.saturating_add(self.discarded);
+            self.incomplete = Some(if next_end > self.end {
+                IncompleteLog::TrailingGap(next_end)
+            } else {
+                IncompleteLog::SyncFailed
+            });
+        }
+        self.window()
+    }
+
+    pub(in crate::supervisor) const fn incomplete(&self) -> Option<IncompleteLog> {
+        self.incomplete
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "test builds check injected marker sync failure"
+        )
+    )]
+    pub(super) fn sync_finish_marker(&self, marker: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_finish_marker {
+            return Err(io::Error::other("injected marker sync failure"));
+        }
+        sync_marker(marker)
+    }
+
     pub(super) fn write_record(&mut self, record: &[u8]) -> io::Result<()> {
         let file = self
             .current

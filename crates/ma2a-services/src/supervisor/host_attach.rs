@@ -11,7 +11,7 @@ use super::{
     host_stdin::{Lease, relay_stdin},
     log,
     protocol::encode_reading,
-    status::SupervisorStatus,
+    status::{IncompleteLog, SupervisorStatus},
 };
 use crate::{FrameReader, FrameWriter};
 
@@ -141,8 +141,16 @@ async fn follow<W: AsyncWrite + Unpin>(
             if !read.records.is_empty() {
                 continue;
             }
+            if ended && cursor < window.end {
+                cursor = window.end;
+                let skipped = encode_skipped(cursor).map_err(|_| ServiceError::Internal)?;
+                writer.frame(FrameKind::Control, &skipped).await?;
+            }
         }
         if ended {
+            if matches!(shared.incomplete_log(), Some(IncompleteLog::SyncFailed)) {
+                return Err(ServiceError::Io);
+            }
             let last = status.borrow().to_bytes();
             return writer.frame(FrameKind::Outcome, &last).await;
         }

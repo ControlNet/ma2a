@@ -327,7 +327,11 @@ The supervisor appends every chunk it reads from the child's stdout (channel 1) 
   this cursor.
 - **Write failures.** If appending a valid chunk fails, any partly written record is rolled back,
   the open segment is sealed, and the lost byte count is recorded as a cursor gap when the next
-  segment opens or when the child ends, rather than splicing bytes around the loss.
+  segment opens or when the child ends, rather than splicing bytes around the loss. If finalizing
+  the log at exit cannot write or sync the trailing gap marker, the supervisor still records the
+  child's real termination and carries the incomplete-log state in its live terminal log view and
+  persisted terminal status record so `attach` and disk-only `logs` reads report the gap (or an
+  I/O failure if final synchronization failed without a gap) instead of clean completion.
 
 ## State machine
 
@@ -600,6 +604,7 @@ to a temporary file, fsynced, renamed, and the directory synced.
 | 2 | `ended` | termination kind u8, value u32, cause u8 (0 exited, 1 terminated), ended_ms u64 |
 | 3 | `spawn_failed` | ms u64 |
 | 4 | `never_started` | ms u64 |
+| 5 | `ended_incomplete_log` | same fields as `ended`, then log kind u8 (0 sync failed; 1 trailing gap followed by end cursor u64) |
 
 The recorded PID is never used as evidence.
 

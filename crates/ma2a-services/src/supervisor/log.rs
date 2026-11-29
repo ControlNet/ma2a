@@ -20,7 +20,9 @@ use std::{
 
 use format::{HEADER, content_len, name, parse, segments};
 use ma2a_core::service::{Channel, LogWindow};
-use retain::{staging_name, sync_marker};
+use retain::staging_name;
+
+use super::status::IncompleteLog;
 
 pub use read::{LogRead, read, window};
 
@@ -59,10 +61,15 @@ pub struct LogWriter {
     staged: Option<u64>,
     end: u64,
     discarded: u64,
+    incomplete: Option<IncompleteLog>,
     #[cfg(test)]
     pub(super) blocked_deletes: BTreeSet<u64>,
     #[cfg(test)]
     pub(super) max_file_bytes: Option<u64>,
+    #[cfg(test)]
+    pub(super) fail_finish_marker: bool,
+    #[cfg(test)]
+    pub(super) fail_sync: bool,
 }
 
 impl LogWriter {
@@ -83,20 +90,26 @@ impl LogWriter {
             staged: None,
             end: 0,
             discarded: 0,
+            incomplete: None,
             #[cfg(test)]
             blocked_deletes: BTreeSet::new(),
             #[cfg(test)]
             max_file_bytes: None,
+            #[cfg(test)]
+            fail_finish_marker: false,
+            #[cfg(test)]
+            fail_sync: false,
         })
     }
 
     /// Returns the retained window.
     pub fn window(&self) -> LogWindow {
-        let first = self
-            .segments
-            .front()
-            .map_or(self.end, |segment| segment.first);
-        LogWindow::new(first, self.end)
+        let end = match self.incomplete {
+            Some(IncompleteLog::TrailingGap(gap_end)) => self.end.max(gap_end),
+            _ => self.end,
+        };
+        let first = self.segments.front().map_or(end, |segment| segment.first);
+        LogWindow::new(first, end)
     }
 
     /// Appends one record and returns the cursor after it.
@@ -174,6 +187,10 @@ impl LogWriter {
     /// # Errors
     /// Returns an I/O error when the current segment cannot be synced.
     pub fn sync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_sync {
+            return Err(io::Error::other("injected sync failure"));
+        }
         self.current.as_ref().map_or(Ok(()), File::sync_all)
     }
 
@@ -198,7 +215,7 @@ impl LogWriter {
                 .write(true)
                 .truncate(true)
                 .open(&staged_path)?;
-            if let Err(error) = sync_marker(&marker) {
+            if let Err(error) = self.sync_finish_marker(&marker) {
                 drop(marker);
                 let _removed = self.remove_file(&staged_name, next_end);
                 return Err(error);
