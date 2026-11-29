@@ -173,14 +173,29 @@ fn replace(
             Err(error) => return Err(error),
         };
         last_error = error;
-        let Some((entry, resolved)) = directory.entry_resolved(destination)? else {
-            if error == ServiceError::PermissionDenied {
+        #[cfg(unix)]
+        {
+            let Some((entry, resolved)) = directory.entry_resolved(destination)? else {
+                if error == ServiceError::PermissionDenied {
+                    return Err(ServiceError::PermissionDenied);
+                }
+                continue;
+            };
+            entry.require(FileKind::File)?;
+            return fs_error::map(directory.rename(temporary, (directory, &resolved)))
+                .map(|()| true);
+        }
+        #[cfg(windows)]
+        {
+            if directory.replace_verified((temporary, directory, destination), |entry| {
+                entry.require(FileKind::File)
+            })? {
+                return Ok(true);
+            }
+            if error == ServiceError::PermissionDenied && directory.entry(destination)?.is_none() {
                 return Err(ServiceError::PermissionDenied);
             }
-            continue;
-        };
-        entry.require(FileKind::File)?;
-        return fs_error::map(directory.rename(temporary, (directory, &resolved))).map(|()| true);
+        }
     }
     Err(last_error)
 }
@@ -196,46 +211,8 @@ impl TempFile {
 }
 
 #[cfg(test)]
-mod test_hooks {
-    use std::{
-        collections::HashSet,
-        path::{Path, PathBuf},
-        sync::{Mutex, OnceLock},
-    };
-
-    static FAIL_UNLINK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-
-    fn fail_unlink_set() -> &'static Mutex<HashSet<PathBuf>> {
-        FAIL_UNLINK.get_or_init(|| Mutex::new(HashSet::new()))
-    }
-
-    /// Causes the next post-hard-link staging unlink in `directory` to fail with permission denied.
-    pub(crate) struct FailUnlinkGuard(PathBuf);
-
-    impl Drop for FailUnlinkGuard {
-        fn drop(&mut self) {
-            fail_unlink_set()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.0);
-        }
-    }
-
-    pub(crate) fn fail_next_staging_unlink(directory: &Path) -> FailUnlinkGuard {
-        fail_unlink_set()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(directory.to_path_buf());
-        FailUnlinkGuard(directory.to_path_buf())
-    }
-
-    pub(super) fn take_fail_unlink(directory: &Path) -> bool {
-        fail_unlink_set()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(directory)
-    }
-}
+#[path = "commit_hooks.rs"]
+pub(super) mod test_hooks;
 
 #[cfg(test)]
 #[path = "commit_tests.rs"]

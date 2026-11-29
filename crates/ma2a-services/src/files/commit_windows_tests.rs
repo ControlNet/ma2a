@@ -218,3 +218,6 @@ fn create_new_and_replace_handle_permission_denied_and_late_reserved_directory()
     );
     Ok(())
 }
+
+#[path = "commit_windows_replace_tests.rs"]
+mod replace_tests;

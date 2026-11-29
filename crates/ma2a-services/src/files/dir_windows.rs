@@ -245,6 +245,9 @@ impl Directory {
     pub(crate) const fn sync(&self) {}
 }
 
+#[path = "dir_windows_publish.rs"]
+mod publish;
+
 #[cfg(test)]
 #[path = "dir_windows_tests.rs"]
 mod tests;
