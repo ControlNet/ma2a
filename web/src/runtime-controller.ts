@@ -156,9 +156,9 @@ export class RuntimeController {
     this.loadDetails()
     this.dropEvents()
     // A stream the Runtime refuses at once, as when every event connection is taken, would
-    // otherwise reload the snapshot in a tight loop. Only an open stream resets the refusal pause,
-    // and only losing one reconnects at once. Repeated streams that only emit resync-required
-    // without staying usable back off separately so baseline misses cannot drive a refetch loop.
+    // otherwise reload the snapshot in a tight loop. Only an open stream resets the refusal pause.
+    // Repeated streams that disconnect before STREAM_STABLE_MS or only emit resync-required without
+    // staying usable back off separately so short-lived streams cannot drive a refetch loop.
     let opened = false
     const epoch = this.subscriptionEpoch
     const isActive = (): boolean =>
@@ -166,10 +166,10 @@ export class RuntimeController {
     const guard = (fn: () => void) => (): void => {
       if (isActive()) fn()
     }
-    const resync = (allowBackoff: boolean): void => {
+    const resync = (): void => {
       this.dropEvents()
       this.clearDetails()
-      if (allowBackoff && this.retries.scheduleResync(() => void this.refresh())) {
+      if (this.retries.scheduleResync(() => void this.refresh())) {
         this.detailLoader.paused = true
         this.retries.armGrace(UNCERTAIN_GRACE_MS)
       } else {
@@ -193,8 +193,8 @@ export class RuntimeController {
           this.retries.markStreamUsable()
           void this.refresh()
         }),
-        onResyncRequired: guard(() => resync(true)),
-        onDisconnect: guard(() => (opened ? resync(false) : refuse())),
+        onResyncRequired: guard(resync),
+        onDisconnect: guard(() => (opened ? resync() : refuse())),
         onPayloadError: (error) => {
           if (isActive()) this.handleError(error)
         },
