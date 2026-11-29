@@ -664,16 +664,11 @@ async fn a_task_and_its_artifacts_are_read_as_of_one_moment() -> TestResult {
     Ok(())
 }
 
-/// Records the bound Process `[4; 16]` as exited and writes `records` to its durable log.
-fn write_ended_instance_log(
-    live: &Live,
-    records: &[(ma2a_core::service::Channel, &[u8])],
-) -> TestResult {
+/// Records the bound Process `[4; 16]` as exited in the Store.
+fn record_ended_process(live: &Live, process: ProcessId) -> TestResult {
     use ma2a_core::service::{ProcessState, Termination};
-    use ma2a_services::supervisor::{log::LogWriter, log_directory};
     use ma2a_store::{NewProcess, ProcessTransition};
 
-    let process = ProcessId::from_bytes([4; 16]);
     let mut repository = Repository::open(&live.config)?;
     let local = repository.endpoint()?.ok_or("no endpoint")?.endpoint_id();
     let spec = ProcessSpec::new(Some("/bin/true".to_owned()), Vec::new(), None)?;
@@ -687,33 +682,33 @@ fn write_ended_instance_log(
         created_ms: 3,
     };
     repository.create_process(&new)?;
-    repository.transition_process(
-        process,
-        ProcessTransition {
-            to: ProcessState::Starting,
-            reason: None,
-            termination: None,
-            at_ms: 4,
-        },
-    )?;
-    repository.transition_process(
-        process,
-        ProcessTransition {
-            to: ProcessState::Running,
-            reason: None,
-            termination: None,
-            at_ms: 5,
-        },
-    )?;
-    repository.transition_process(
-        process,
-        ProcessTransition {
-            to: ProcessState::Exited,
-            reason: None,
-            termination: Some(Termination::Exited(0)),
-            at_ms: 9,
-        },
-    )?;
+    for (to, termination, at_ms) in [
+        (ProcessState::Starting, None, 4),
+        (ProcessState::Running, None, 5),
+        (ProcessState::Exited, Some(Termination::Exited(0)), 9),
+    ] {
+        repository.transition_process(
+            process,
+            ProcessTransition {
+                to,
+                reason: None,
+                termination,
+                at_ms,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Records the bound Process `[4; 16]` as exited and writes `records` to its durable log.
+fn write_ended_instance_log(
+    live: &Live,
+    records: &[(ma2a_core::service::Channel, &[u8])],
+) -> TestResult {
+    use ma2a_services::supervisor::{log::LogWriter, log_directory};
+
+    let process = ProcessId::from_bytes([4; 16]);
+    record_ended_process(live, process)?;
     let dir = live.dir.join("processes-v1").join(process.to_string());
     let mut log = LogWriter::create(&log_directory(&dir), u64::from(MAX_LOG_LIMIT))?;
     for (channel, bytes) in records {
@@ -1546,17 +1541,92 @@ async fn malformed_status_concludes_ended_instance_and_fails_unresolved_task() -
 }
 
 #[cfg(unix)]
+struct RestorePermissions(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _restored = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(unix)]
+async fn assert_unreadable_segment_after_non_line_batch_bounds_retries(
+    channel: ma2a_core::service::Channel,
+    fill: u8,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ma2a_core::service::Channel;
+    use ma2a_services::supervisor::{
+        log::{LogWriter, MAX_RECORD_LEN, SEGMENT_BYTES},
+        log_directory,
+    };
+
+    if rustix::process::getuid().is_root() {
+        return Ok(());
+    }
+
+    // Given: an ended instance whose segment 0 holds only non-line-completing bytes on `channel`
+    // past the ready cursor, followed by a permanently unreadable rotated segment 1.
+    let live = Live::new().await?;
+    let process = ProcessId::from_bytes([4; 16]);
+    record_ended_process(&live, process)?;
+
+    let dir = live.dir.join("processes-v1").join(process.to_string());
+    let log_dir = log_directory(&dir);
+    let mut log = LogWriter::create(&log_dir, u64::from(MAX_LOG_LIMIT))?;
+    let mut cursor = log.append(Channel::Output, b"\n")?;
+    let chunk = vec![fill; usize::try_from(MAX_RECORD_LEN)?];
+    let mut segment0_file_bytes = 5_u64 + 1;
+    let record_file_bytes = u64::try_from(5 + chunk.len())?;
+    while segment0_file_bytes < SEGMENT_BYTES {
+        cursor = log.append(channel, &chunk)?;
+        segment0_file_bytes += record_file_bytes;
+    }
+    // One more record rotates into segment 1 starting at `cursor`.
+    log.append(channel, b"tail")?;
+    log.sync()?;
+    let segment1 = log_dir.join(format!("{cursor:020}.seg"));
+    std::fs::set_permissions(&segment1, std::fs::Permissions::from_mode(0o000))?;
+    let restore = RestorePermissions(segment1);
+
+    // When: the link follows the ended instance.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        live.manager.follow_instance(&live.agent, live.generation),
+    )
+    .await?;
+    drop(restore);
+
+    // Then: bounded retries conclude the dead instance, fail the task as agent_lost, and allow
+    // a replacement generation to start.
+    let mut repository = Repository::open(&live.config)?;
+    let record = repository.agent_task(live.task)?.ok_or("missing task")?;
+    let instance = repository
+        .agent(&live.agent)?
+        .and_then(|agent| agent.instance)
+        .ok_or("missing instance")?;
+    let next = repository
+        .begin_agent_instance(&live.agent, 100)?
+        .into_value()
+        .and_then(|agent| agent.instance)
+        .ok_or("missing next generation")?;
+    let generation = live.generation;
+    live.finish().await?;
+    assert_eq!(record.summary.state, AgentTaskState::Failed);
+    assert_eq!(record.summary.reason, Some(AgentTaskReason::AgentLost));
+    assert!(!instance.is_live());
+    assert_eq!(next.generation, generation + 1);
+    assert!(next.is_live());
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permanent_segment_permission_error_bounds_terminal_drain_retries() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
-
-    struct RestorePermissions(PathBuf);
-    impl Drop for RestorePermissions {
-        fn drop(&mut self) {
-            let _restored =
-                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
-        }
-    }
 
     if rustix::process::getuid().is_root() {
         return Ok(());
@@ -1595,4 +1665,24 @@ async fn permanent_segment_permission_error_bounds_terminal_drain_retries() -> T
     assert_eq!(record.summary.reason, Some(AgentTaskReason::AgentLost));
     assert!(!instance.is_live());
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stderr_batch_before_unreadable_segment_bounds_terminal_drain_retries() -> TestResult {
+    assert_unreadable_segment_after_non_line_batch_bounds_retries(
+        ma2a_core::service::Channel::Error,
+        b'e',
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_stdout_before_unreadable_segment_bounds_terminal_drain_retries() -> TestResult {
+    assert_unreadable_segment_after_non_line_batch_bounds_retries(
+        ma2a_core::service::Channel::Output,
+        b'x',
+    )
+    .await
 }

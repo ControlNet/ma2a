@@ -101,14 +101,16 @@ impl AgentManager {
     /// Drains complete stdout lines past `instance.cursor` from `record`'s durable log
     /// before the instance is concluded.
     ///
-    /// A transient log-read or Store-apply failure returns [`Linked::Broken`] so the link retries
-    /// from the updated cursor instead of concluding early and failing tasks with `agent_lost`.
+    /// A Store-apply failure or a log-read failure after advancing the durable Store cursor
+    /// returns [`Linked::Broken`] so the link retries with a fresh budget; zero-progress
+    /// log-read failures return [`Linked::TerminalDrainIo`] so permanent faults still conclude.
     async fn drain_ended(
         &self,
         (agent, instance): (&AgentId, AgentInstanceRecord),
         record: &ProcessRecord,
     ) -> Linked {
         let mut cursor = instance.cursor;
+        let mut persisted_cursor = instance.cursor;
         let mut lines = Lines::new(cursor);
         loop {
             let read = match self
@@ -135,7 +137,7 @@ impl AgentManager {
                         "agent {agent} instance {} log read failed ({error}); retrying",
                         instance.generation
                     );
-                    return if cursor > instance.cursor {
+                    return if persisted_cursor > instance.cursor {
                         Linked::Broken
                     } else {
                         Linked::TerminalDrainIo
@@ -151,12 +153,16 @@ impl AgentManager {
             for (channel, bytes) in read.records {
                 if channel == DataChannel::Output {
                     let complete = lines.output(&bytes);
+                    let last_cursor = complete.last().map(|(_, cursor)| *cursor);
                     if self
                         .apply_lines((agent, instance.generation), (complete, false))
                         .await
                         .is_err()
                     {
                         return Linked::Broken;
+                    }
+                    if let Some(last) = last_cursor {
+                        persisted_cursor = last;
                     }
                 } else {
                     lines.other(bytes.len());
