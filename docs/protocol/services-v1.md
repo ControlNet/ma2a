@@ -128,7 +128,7 @@ refused.
 | list | 1 | read | byte-order sorted page of at most 128 entries after a cursor, the last name the previous page reached; memory bounded by the page; names a path cannot address (not UTF-8, not a valid path component, such as one with a control character, `\`, or `:`, or longer than 255 UTF-8 bytes, which a Windows volume allows), names the Runtime reserves (see above), and children whose path would pass 64 components or the path byte bound are left out; a page whose entry name or cursor is not a valid path component, whose entries are not in strictly increasing order after the cursor sent, or whose next cursor sorts before its last entry (or, on an empty page, not after the cursor sent) is malformed |
 | mkdir | 2 | write | `parents`: missing ancestors are created and an existing directory succeeds; otherwise `already_exists` |
 | read | 3 | read | at most 64 KiB from an offset: `accept`, one `data` (output), then `outcome {length, eof}` |
-| write | 4 | write | at most 64 KiB: `accept`, then the client sends `data` (input) and `end`; `create_new` publishes by hard link (falling back to the platform no-clobber rename) and `replace` by atomic rename, both after fsync of a temporary sibling |
+| write | 4 | write | at most 64 KiB: `accept`, then the client sends `data` (input) and `end`; both modes fsync a temporary sibling and claim an absent destination by hard link (falling back to the platform no-clobber rename), and on collision `replace` revalidates the existing regular file (binding the replacement to the verified entry on Windows) before replacing it |
 | rename | 5 | write | same root only; no-replace uses `renameat2(RENAME_NOREPLACE)` (Linux), `renamex_np(RENAME_EXCL)` (macOS), or `MoveFileExW` without the replace flag (Windows) |
 | remove | 6 | write | file, link, or empty directory; `recursive` removes a tree without following links |
 
@@ -164,19 +164,26 @@ survives any daemon restart.
 
 1. The server records the staging path `.ma2a-upload-<request_id><nonce>.part` in SQLite
    *before* creating the file exclusively. The nonce is 16 random bytes, so each attempt has its
-   own name and no entry already in the directory carries it; when the file cannot be created,
-   the record is dropped at once.
+   own name and no entry already in the directory carries it; the record is dropped once the
+   staging file is confirmed absent (for example, after an immediate create failure) and kept for
+   startup recovery otherwise.
 2. It sends `accept`.
 3. The client sends exactly `size` bytes of `data` (input), then `end`, then
    `control {commit: blake3}`.
-4. The server checks the size and hash, fsyncs, and publishes atomically with `create_new` or
-   `replace`.
+4. The server checks the size and hash, fsyncs, and publishes with `create_new` or `replace`,
+   claiming an absent destination no-clobber first (hard link, falling back to no-clobber rename)
+   and revalidating any collision before `replace` overwrites an existing regular file. The
+   journal record is dropped only once the staging name is confirmed absent; if unlinking the
+   staging link fails after a hard-link publication, the destination stays published and the
+   record stays for startup recovery.
 
-Every failure, cancellation, and stall removes the staging file. Startup removes every recorded
-staging file before the Runtime serves any stream. Upload resume is not supported in v1. While an
-upload runs, its staging file is an ordinary entry of the destination directory on the host, but no
-remote caller can list, read, or replace it: Files and Transfer leave `.ma2a-upload-*` names out of
-`list` and answer `invalid_path` for any path that names one.
+Failures, cancellations, and stalls remove the staging file through the bounded blocking worker
+pool; if the pool is saturated, the operation is dropped before hand-off, or removal cannot be
+confirmed, the staging file and its journal record stay for startup recovery. Startup removes every
+recorded staging file before the Runtime serves any stream. Upload resume is not supported in v1.
+While an upload runs, its staging file is an ordinary entry of the destination directory on the
+host, but no remote caller can list, read, or replace it: Files and Transfer leave `.ma2a-upload-*`
+names out of `list` and answer `invalid_path` for any path that names one.
 
 Progress stalls longer than 30 seconds fail with `timed_out`. Memory use is one 64 KiB frame, and
 QUIC flow control provides backpressure.
