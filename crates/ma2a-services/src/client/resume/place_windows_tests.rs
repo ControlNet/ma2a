@@ -109,3 +109,61 @@ async fn trailing_period_and_space_destinations_are_rejected_without_touching_ex
     assert!(!dir.path().join(PRIVATE_DIRECTORY).exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn windows_wildcard_and_control_char_destinations_are_rejected_without_touching_existing_file()
+-> TestResult {
+    let dir = TempDir::new("wildcards")?;
+    let important = dir.path().join("important.txt");
+    fs::write(&important, b"original")?;
+
+    let bad_names = [
+        "<",
+        ">",
+        "important\"",
+        "important<",
+        "important>",
+        "bad|name",
+        "bad?name",
+        "bad*name",
+        "bad\x01name",
+        "bad\tname",
+    ];
+    for bad in bad_names {
+        let destination = dir.path().join(bad);
+        assert_eq!(
+            partial_path(&destination).err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput),
+            "{bad:?}: partial_path must reject Windows-invalid character"
+        );
+        for resume in [false, true] {
+            let opened = Partial::open(&destination, "peer docs:/file", resume).await;
+            assert_eq!(
+                opened.err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidInput),
+                "{bad:?} (resume={resume}): Partial::open must reject Windows-invalid character"
+            );
+        }
+    }
+
+    let nested = dir.path().join("sub\"").join("report");
+    assert_eq!(
+        partial_path(&nested).err().map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        Partial::open(&nested, "peer docs:/file", false)
+            .await
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+
+    assert_eq!(fs::read(&important)?, b"original");
+    let entries = fs::read_dir(dir.path())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(entries, vec!["important.txt".to_owned()]);
+    assert!(!dir.path().join(PRIVATE_DIRECTORY).exists());
+    Ok(())
+}

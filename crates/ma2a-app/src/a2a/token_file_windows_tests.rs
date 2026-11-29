@@ -211,3 +211,37 @@ fn missing_token_initial_claim_and_publication_is_serialized_on_windows() -> Tes
     drop(first);
     Ok(())
 }
+
+#[test]
+fn windows_wildcard_and_control_char_token_paths_are_refused() -> TestResult {
+    let scratch = Scratch::new("win-wildcards")?;
+    let existing = scratch.path().join("important.txt");
+    std::fs::write(&existing, "original-token")?;
+
+    for bad in [
+        "<",
+        ">",
+        "important\"",
+        "important<",
+        "important>",
+        "bad|name",
+        "bad?name",
+        "bad*name",
+        "bad\x01name",
+    ] {
+        let path = scratch.path().join(bad);
+        assert!(claim(&path).is_err(), "{bad:?}: claim must reject");
+        assert!(
+            crate::a2a::token_file::claim_published(&path, "new").is_err(),
+            "{bad:?}: claim_published must reject"
+        );
+        assert!(
+            write_private(&path, "new").is_err(),
+            "{bad:?}: write_private must reject"
+        );
+    }
+
+    assert_eq!(std::fs::read_to_string(&existing)?, "original-token");
+    assert!(!scratch.path().join(".ma2a-a2a-locks").exists());
+    Ok(())
+}

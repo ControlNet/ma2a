@@ -145,3 +145,43 @@ fn create_protected_dir_and_file_accept_paths_crossing_legacy_limit()
     std::fs::remove_dir_all(&canon_base)?;
     Ok(())
 }
+
+#[test]
+fn actual_entry_name_rejects_dos_wildcards_and_enforces_literal_match()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::OsStr;
+
+    let base = std::env::temp_dir().join(format!("ma2a-actual-name-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base)?;
+    std::fs::write(base.join("important.txt"), b"keep")?;
+
+    for wildcard in [
+        "<",
+        ">",
+        "\"",
+        "important\"",
+        "important<",
+        "important>",
+        "important*",
+        "important?",
+        "important.txt.",
+        "important.txt ",
+        "bad\x01",
+        ".",
+        "..",
+    ] {
+        assert_eq!(
+            super::actual_entry_name(&base, OsStr::new(wildcard))?,
+            None,
+            "{wildcard}: actual_entry_name must not match via wildcard or normalization"
+        );
+    }
+    assert_eq!(
+        super::actual_entry_name(&base, OsStr::new("IMPORTANT.TXT"))?,
+        Some(std::ffi::OsString::from("important.txt"))
+    );
+
+    std::fs::remove_dir_all(&base)?;
+    Ok(())
+}

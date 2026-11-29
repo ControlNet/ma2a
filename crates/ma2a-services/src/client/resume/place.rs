@@ -60,8 +60,8 @@ pub fn is_private_directory(name: &OsStr) -> bool {
 /// Returns `destination`'s file name after validating its path components.
 ///
 /// Refuses paths without a terminal file name (including raw trailing separators and terminal
-/// dot components) or, on Windows, any component with `:`, trailing dots/spaces, or a reserved
-/// device name.
+/// dot components) or, on Windows, any component with `<`, `>`, `:`, `"`, `/`, `\`, `|`, `?`,
+/// `*`, ASCII control bytes, trailing dots/spaces, or a reserved device name.
 ///
 /// # Errors
 /// Returns [`io::ErrorKind::InvalidInput`] when `destination` fails validation.
@@ -105,10 +105,15 @@ fn check_windows_components(destination: &Path) -> io::Result<()> {
         let std::path::Component::Normal(part) = component else {
             continue;
         };
-        let invalid = part.as_encoded_bytes().contains(&b':')
-            || part.as_encoded_bytes().contains(&b'/')
-            || part.as_encoded_bytes().ends_with(b".")
-            || part.as_encoded_bytes().ends_with(b" ")
+        let bytes = part.as_encoded_bytes();
+        let invalid = bytes.iter().any(|&b| {
+            b < 0x20
+                || matches!(
+                    b,
+                    b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+                )
+        }) || bytes.ends_with(b".")
+            || bytes.ends_with(b" ")
             || crate::files::is_windows_reserved(&part.to_string_lossy());
         if invalid {
             return Err(io::Error::new(

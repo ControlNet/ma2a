@@ -3,7 +3,7 @@
 //! and a directory whose protected ACL is in place from the moment it exists.
 
 use std::{
-    ffi::{OsStr, OsString, c_void},
+    ffi::{OsString, c_void},
     fs::File,
     io,
     os::windows::{
@@ -152,27 +152,16 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
+mod lookup;
 mod pin;
 mod verbatim;
 
+pub use lookup::actual_entry_name;
 pub(crate) use pin::pin;
 pub use pin::{pin_directory, pin_private_directory};
 use verbatim::{is_verbatim_or_device, wrap_verbatim};
 
-/// Returns the stored directory entry name matching `name` in `directory` (resolving an 8.3
-/// short alias or case variant to the entry's actual name), or `None` when absent.
-///
-/// # Errors
-/// Returns the operating system's error, or [`io::ErrorKind::InvalidInput`] for an invalid path.
-pub fn actual_entry_name(directory: &Path, name: &OsStr) -> io::Result<Option<OsString>> {
-    if name
-        .as_encoded_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'*' | b'?'))
-    {
-        return Ok(None);
-    }
-    let wide = verbatim_wide(&directory.join(name))?;
+pub(super) fn find_first_entry(wide: &[u16]) -> io::Result<Option<WIN32_FIND_DATAW>> {
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: [Category 8 - FFI boundary] `wide` is a live NUL-terminated UTF-16 path and `data`
     // is valid writable storage of `WIN32_FIND_DATAW`.
@@ -190,13 +179,7 @@ pub fn actual_entry_name(directory: &Path, name: &OsStr) -> io::Result<Option<Os
     // SAFETY: [Category 8 - FFI boundary] `handle` was returned by FindFirstFileW above and is
     // closed exactly once.
     let _closed = unsafe { FindClose(handle) };
-    let len = data
-        .cFileName
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(data.cFileName.len());
-    let slice = data.cFileName.get(..len).unwrap_or_default();
-    Ok(Some(OsString::from_wide(slice)))
+    Ok(Some(data))
 }
 
 fn with_private_object<T>(
