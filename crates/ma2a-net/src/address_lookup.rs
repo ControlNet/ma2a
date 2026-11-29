@@ -117,11 +117,20 @@ impl SpaceAddressLookup {
             replacement.order.push(space_id);
         }
         {
+            let mut records = self.records.write().map_err(|_| AddressLookupStateError)?;
             let mut state = self
                 .authorizations
                 .write()
                 .map_err(|_| AddressLookupStateError)?;
+            records.retain(|(space_id, endpoint_id), _| {
+                replacement
+                    .by_space
+                    .get(space_id)
+                    .is_some_and(|authorization| authorization.contains_member(*endpoint_id))
+            });
             *state = replacement;
+            drop(state);
+            drop(records);
         }
         Ok(())
     }
@@ -250,3 +259,7 @@ impl AddressLookup for RuntimeAddressLookup {
         self.resolver.resolve(endpoint_id)
     }
 }
+
+#[cfg(test)]
+#[path = "address_lookup_test.rs"]
+mod tests;
