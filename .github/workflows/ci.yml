@@ -127,6 +127,8 @@ jobs:
           ./scripts/test-runtime-references.sh
       - name: Check the license report does not name its checkout
         run: ./scripts/test-license-report.sh
+      - name: Check architecture probe script
+        run: ./scripts/test-probe-targets.sh
 
   architecture-probe:
     timeout-minutes: 60
@@ -138,7 +140,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: windows-latest
+          - os: windows-11-arm
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
@@ -153,40 +155,7 @@ jobs:
       - name: Capture architecture evidence
         shell: bash
         run: |
-          mkdir -p architecture-evidence
-          set +e
-          {
-            echo "$ cargo check --locked --workspace --all-targets --all-features --target ${{ matrix.target }}"
-            cargo check --locked --workspace --all-targets --all-features --target "${{ matrix.target }}"
-          } > architecture-evidence/compile.log 2>&1
-          compile_exit=$?
-          {
-            echo "$ cargo build --locked --release -p ma2a-app --target ${{ matrix.target }}"
-            cargo build --locked --release -p ma2a-app --target "${{ matrix.target }}"
-          } > architecture-evidence/package.log 2>&1
-          package_exit=$?
-          case "${{ matrix.target }}" in
-            aarch64-unknown-linux-gnu)
-              smoke_command="qemu-aarch64 target/aarch64-unknown-linux-gnu/release/ma2a --version"
-              ;;
-            aarch64-apple-darwin)
-              smoke_command="target/aarch64-apple-darwin/release/ma2a --version"
-              ;;
-            aarch64-pc-windows-msvc)
-              smoke_command="target/aarch64-pc-windows-msvc/release/ma2a.exe --version"
-              ;;
-          esac
-          {
-            echo "$ uname -m"
-            uname -m
-            echo "$ $smoke_command"
-            bash -c "$smoke_command"
-          } > architecture-evidence/smoke.log 2>&1
-          smoke_exit=$?
-          set -e
-          printf 'target=%s\nhost_arch=%s\ncompile_exit=%s\npackage_exit=%s\nsmoke_exit=%s\n' \
-            "${{ matrix.target }}" "$(uname -m)" "$compile_exit" "$package_exit" "$smoke_exit" \
-            > architecture-evidence/results.txt
+          ./scripts/probe-targets.sh "${{ matrix.target }}" architecture-evidence
           test -s architecture-evidence/compile.log
           test -s architecture-evidence/package.log
           test -s architecture-evidence/smoke.log

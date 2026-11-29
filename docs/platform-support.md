@@ -21,10 +21,11 @@ cargo build --locked --release -p ma2a-app --target TARGET
 qemu-aarch64 target/aarch64-unknown-linux-gnu/release/ma2a --version
 ```
 
-For Apple and Windows use the target binary directly on the matching native runner. The exact exit
-codes and captured blocker output are in `platform-support.json`. Linux ARM64 is re-evaluated after
-installing the GNU cross-compiler and QEMU. Apple ARM64 is re-evaluated on a native Apple ARM64
-runner. Windows ARM64 is re-evaluated only when both packaging and reliable execution are available.
+On a native Linux ARM64 host, or for Apple and Windows on the matching native runner, run the
+target binary directly. The exact exit codes and captured blocker output are in
+`platform-support.json`. Linux ARM64 is re-evaluated after installing the GNU cross-compiler and
+QEMU or on a native Linux ARM64 host. Apple ARM64 is re-evaluated on a native Apple ARM64 runner.
+Windows ARM64 is re-evaluated only when both packaging and reliable execution are available.
 
 `cargo xtask check-support` requires this exact six-target set and rejects every entry without
 supported evidence or a concrete deferred blocker and re-evaluation condition. `cargo xtask
