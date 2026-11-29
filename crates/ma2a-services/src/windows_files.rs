@@ -22,9 +22,9 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
-        FILE_ATTRIBUTE_NORMAL, FILE_ID_INFO, FILE_NAME_NORMALIZED, FileIdInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        GetFullPathNameW,
+        FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetFullPathNameW, SetFileInformationByHandle,
     },
 };
 
@@ -85,6 +85,32 @@ pub(crate) fn link_count(file: &File) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.nNumberOfLinks)
+}
+
+/// Marks the file or empty directory referred to by `file` for deletion when its handle closes.
+///
+/// The handle must have been opened with `DELETE` access.
+///
+/// # Errors
+/// Returns the operating system's error (for example `DirectoryNotEmpty` for a non-empty
+/// directory).
+pub(crate) fn mark_delete_on_close(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(u32::MAX);
+    // SAFETY: [Category 8 - FFI boundary] the handle is live for the borrow of `file`, and
+    // `info` is a valid, readable structure of `size` bytes matching `FileDispositionInfo`.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast::<c_void>(),
+            size,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Returns the path `file` is reachable at now, with every link and junction resolved.

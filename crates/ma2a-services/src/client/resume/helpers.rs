@@ -177,33 +177,41 @@ impl Helpers {
         #[cfg(not(unix))]
         drop(directory);
         before_remove_dir();
-        let still_ours = expected_id.is_some_and(|id| {
-            parent
-                .names(OsStr::new(PRIVATE_DIRECTORY), id)
-                .unwrap_or(false)
-        });
-        if !still_ours {
-            return;
+        #[cfg(unix)]
+        {
+            // POSIX has no handle-based or identity-conditional rmdir/unlinkat(AT_REMOVEDIR).
+            // Keeping `directory` open prevents inode reuse, so re-checking identity right
+            // before `remove_dir` narrows the race to the irreducible statat -> unlinkat
+            // boundary (where any actor able to replace `.ma2a-downloads` already holds write
+            // permission on `parent`, `AT_REMOVEDIR` only removes empty directories, and the
+            // failure branch re-verifies identity and privacy on the held handle before marking).
+            let still_ours = expected_id.is_some_and(|id| {
+                parent
+                    .names(OsStr::new(PRIVATE_DIRECTORY), id)
+                    .unwrap_or(false)
+            });
+            if !still_ours {
+                return;
+            }
+            if parent.remove_dir(OsStr::new(PRIVATE_DIRECTORY)).is_err()
+                && parent
+                    .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
+                    .unwrap_or(false)
+                && directory.is_private().unwrap_or(false)
+            {
+                let _marked = mark(&directory);
+            }
         }
-        if parent.remove_dir(OsStr::new(PRIVATE_DIRECTORY)).is_err() {
-            // Another download still keeps files there; its end tidies instead, provided
-            // the path still names the same private directory we held.
-            #[cfg(unix)]
-            if parent
-                .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
-                .unwrap_or(false)
-                && directory.is_private().unwrap_or(false)
-            {
-                let _marked = mark(&directory);
-            }
-            #[cfg(not(unix))]
-            if let Some(expected_id) = expected_id
-                && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
-                && directory.id().ok() == Some(expected_id)
-                && directory.is_private().unwrap_or(false)
-            {
-                let _marked = mark(&directory);
-            }
+        #[cfg(not(unix))]
+        if let Some(expected_id) = expected_id
+            && parent
+                .remove_verified_dir(OsStr::new(PRIVATE_DIRECTORY), expected_id)
+                .is_err()
+            && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
+            && directory.id().ok() == Some(expected_id)
+            && directory.is_private().unwrap_or(false)
+        {
+            let _marked = mark(&directory);
         }
     }
 }
@@ -233,3 +241,7 @@ fn is_marked(directory: &Anchor) -> bool {
 #[cfg(all(test, unix))]
 #[path = "helpers_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "helpers_windows_tests.rs"]
+mod windows_tests;

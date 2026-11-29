@@ -13,7 +13,7 @@ use std::{
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
@@ -211,6 +211,40 @@ impl Anchor {
 
     pub(super) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
         std::fs::remove_dir(self.path.join(name))
+    }
+
+    /// Removes the child directory `name` by handle if and only if it is still the non-reparse
+    /// directory identified by `expected_id`.
+    ///
+    /// Returns `Ok(true)` when that verified directory was deleted, `Ok(false)` when `name` is
+    /// absent or now names another entry (leaving any replacement untouched), and `Err` when
+    /// opening or deleting the verified directory failed (for example because it is non-empty
+    /// or still pinned by another download).
+    pub(super) fn remove_verified_dir(
+        &self,
+        name: &OsStr,
+        expected_id: FileId,
+    ) -> io::Result<bool> {
+        let opened = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path.join(name));
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !metadata.is_dir()
+            || windows_files::file_id(&file)? != expected_id
+        {
+            return Ok(false);
+        }
+        windows_files::mark_delete_on_close(&file)?;
+        drop(file);
+        Ok(true)
     }
 
     /// Renames `from` here to `name` in `to`, replacing an existing file there.
