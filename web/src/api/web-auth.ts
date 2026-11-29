@@ -68,11 +68,17 @@ export function adoptCsrfCookieName(cookieName: string, session?: WebSession): v
   }
 }
 
+function splitCookiePair(part: string): readonly [string, string] {
+  const trimmed = part.trim()
+  const equals = trimmed.indexOf("=")
+  return equals === -1 ? [trimmed, ""] : [trimmed.slice(0, equals), trimmed.slice(equals + 1)]
+}
+
 export function currentWebSession(session?: WebSession): WebSession | undefined {
   const csrfCookie = csrfCookieName(session)
   const tokens = document.cookie
     .split(";")
-    .map((part) => part.trim().split("=", 2))
+    .map(splitCookiePair)
     .filter(([name]) => name === csrfCookie)
     .map(([, value]) => CsrfTokenSchema.safeParse(value))
   if (tokens.length !== 1) {

@@ -208,3 +208,12 @@ test("uses the login response CSRF cookie name for later reads and logout retrie
   await logoutSession(session)
   expect(logoutTokens).toEqual([tokenB1, tokenB2])
 })
+
+test("preserves everything after the first equals sign when reading a cookie", () => {
+  Object.defineProperty(document, "cookie", {
+    configurable: true,
+    value: `ma2a_csrf=${"cd".repeat(32)}=extra`,
+  })
+
+  expect(currentWebSession()).toBeUndefined()
+})
