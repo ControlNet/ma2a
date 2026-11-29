@@ -14,19 +14,20 @@ impl Partial {
     /// Returns [`io::ErrorKind::WouldBlock`] while another download holds `destination`, or
     /// another local file error.
     pub async fn open(destination: &Path, source: &str, resume: bool) -> io::Result<Self> {
-        Self::open_checked(destination, (source, resume), || Ok(())).await
+        Self::open_checked(destination, (source, resume), || Ok(None)).await
     }
 
     /// Opens like [`Partial::open`], running `check` once the destination's directory is held
-    /// and before any helper file is made, changed, or removed; an error from `check` ends the
-    /// open with nothing touched.
+    /// and before any helper file is made, changed, or removed; an error from `check`, or a
+    /// returned directory handle whose identity differs from the held destination directory, ends
+    /// the open with nothing touched.
     ///
     /// # Errors
     /// Returns the error from `check`, or one [`Partial::open`] returns.
     pub async fn open_checked(
         destination: &Path,
         (source, resume): (&str, bool),
-        check: impl Fn() -> io::Result<()> + Send + 'static,
+        check: impl Fn() -> io::Result<Option<std::fs::File>> + Send + 'static,
     ) -> io::Result<Self> {
         let destination = destination.to_path_buf();
         let source = source.to_owned();
@@ -40,7 +41,7 @@ impl Partial {
     pub(super) fn open_blocking(
         destination: &Path,
         (source, resume): (String, bool),
-        check: &dyn Fn() -> io::Result<()>,
+        check: &dyn Fn() -> io::Result<Option<std::fs::File>>,
     ) -> io::Result<Self> {
         Self::open_blocking_with(
             destination,
@@ -53,7 +54,7 @@ impl Partial {
         destination: &Path,
         (source, resume): (String, bool),
         (check, sync_part): (
-            &dyn Fn() -> io::Result<()>,
+            &dyn Fn() -> io::Result<Option<std::fs::File>>,
             impl FnOnce(&std::fs::File) -> io::Result<()>,
         ),
     ) -> io::Result<Self> {

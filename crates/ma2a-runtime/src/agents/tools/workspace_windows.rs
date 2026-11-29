@@ -18,15 +18,21 @@ pub(super) fn destination_with_hook(
     relative: &str,
     on_parent: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<PathBuf, ToolError> {
+    destination_parent_with_hook(workspace, relative, on_parent).map(|(path, _)| path)
+}
+
+pub(super) fn destination_parent_with_hook(
+    workspace: &Path,
+    relative: &str,
+    on_parent: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(PathBuf, std::fs::File), ToolError> {
     let parts = components(relative)?;
     let (name, parents) = parts.split_last().ok_or_else(outside)?;
     let (root_pin, mut current_dir) =
         ma2a_services::windows_files::pin_directory(workspace).map_err(|error| local(&error))?;
     let mut held = vec![root_pin];
-    let mut logical = workspace.to_path_buf();
     for part in parents {
         current_dir.push(part);
-        logical.push(part);
         match std::fs::create_dir(&current_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -39,6 +45,7 @@ pub(super) fn destination_with_hook(
     let is_dir = std::fs::symlink_metadata(&target_real).is_ok_and(|metadata| {
         metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
     });
+    let parent_pin = held.pop().ok_or_else(outside)?;
     drop(held);
     if is_dir {
         return Err(ToolError::new(
@@ -46,7 +53,7 @@ pub(super) fn destination_with_hook(
             "the destination is a directory",
         ));
     }
-    Ok(logical.join(name))
+    Ok((target_real, parent_pin))
 }
 
 fn pin_child_dir(path: &Path) -> Result<std::fs::File, ToolError> {

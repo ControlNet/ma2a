@@ -58,14 +58,21 @@ impl Helpers {
     pub(super) fn open(
         parent: &Path,
         name: &OsStr,
-        check: &dyn Fn() -> io::Result<()>,
+        check: &dyn Fn() -> io::Result<Option<std::fs::File>>,
     ) -> io::Result<(Self, Lease)> {
         let private = OsStr::new(PRIVATE_DIRECTORY);
         let mut created_private = false;
         for attempt in 0..ATTEMPTS {
             let can_retry = attempt + 1 < ATTEMPTS;
             let anchor = Anchor::open(parent)?;
-            check()?;
+            let verified = check()?;
+            if let Some(verified) = &verified
+                && anchor.id()? != super::anchor::id_of(verified)?
+            {
+                return Err(io::Error::other(
+                    "the destination's directory does not match the verified directory",
+                ));
+            }
             if !anchor.is_at(parent)? {
                 return Err(io::Error::other(
                     "the destination's directory was moved or replaced while it was opened",

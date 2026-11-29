@@ -17,7 +17,7 @@ use ma2a_services::{client, client::resume::Partial};
 
 use super::{
     Call, Outcome, bounded, failed, ok, status,
-    workspace::{destination, existing, local, prepare_destination},
+    workspace::{destination_parent, existing, local, prepare_destination},
 };
 use crate::agents::convert::{artifact, hex};
 
@@ -179,9 +179,7 @@ async fn partial(
 ) -> Result<Partial, ToolError> {
     let (root, path) = (workspace.to_path_buf(), relative.to_owned());
     Partial::open_checked(target, ("agent tool download", false), move || {
-        destination(&root, &path)
-            .map(drop)
-            .map_err(io::Error::other)
+        destination_parent(&root, &path).map_err(io::Error::other)
     })
     .await
     .map_err(|error| {
@@ -211,6 +209,32 @@ mod tests {
         // Then
         let error = opened.err().ok_or("the escape was opened")?;
         assert_eq!(error.code, "invalid_tool");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_whose_parent_became_a_symlink_is_refused_before_creating_helpers()
+    -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!("ma2a-partial-sym-{}", std::process::id()));
+        let _stale = std::fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(&outside, workspace.join("sub"))
+            .map_err(|error| error.to_string())?;
+        let target = workspace.join("sub").join("file");
+
+        let opened = partial((&workspace, "sub/file"), &target).await;
+        let outside_has_helpers = outside
+            .join(ma2a_services::client::resume::PRIVATE_DIRECTORY)
+            .exists();
+        let _cleanup = std::fs::remove_dir_all(&base);
+
+        let error = opened.err().ok_or("symlink parent was opened")?;
+        assert_eq!(error.code, "invalid_tool");
+        assert!(!outside_has_helpers);
         Ok(())
     }
 }

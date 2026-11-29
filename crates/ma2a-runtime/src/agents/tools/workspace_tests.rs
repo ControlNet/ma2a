@@ -30,7 +30,11 @@ fn workspace_paths_never_leave_the_workspace() -> Result<(), Box<dyn std::error:
     }
     assert!(existing(&workspace, "ok.txt").is_ok());
     let nested = destination(&workspace, "out/deep/file.bin")?;
-    assert!(nested.starts_with(&workspace) && workspace.join("out/deep").is_dir());
+    #[cfg(windows)]
+    let expected_root = std::fs::canonicalize(&workspace)?;
+    #[cfg(not(windows))]
+    let expected_root = workspace.clone();
+    assert!(nested.starts_with(&expected_root) && workspace.join("out/deep").is_dir());
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&base, workspace.join("link"))?;
@@ -100,7 +104,7 @@ fn destination_syncs_newly_created_parent_directories_on_unix()
     std::fs::create_dir_all(&workspace)?;
 
     let mut synced = Vec::new();
-    let target = destination_with_sync(&workspace, "out/deep/file.bin", &mut |dir, fd| {
+    let (target, _) = destination_with_sync(&workspace, "out/deep/file.bin", &mut |dir, fd| {
         if dir == workspace {
             assert!(workspace.join("out").is_dir());
         } else if dir == workspace.join("out") {
@@ -141,7 +145,11 @@ async fn prepare_destination_creates_nested_parents_on_blocking_worker()
     let target = prepare_destination(&workspace, "nested/dir/file.bin")
         .await
         .map_err(|error| error.message)?;
-    assert_eq!(target, workspace.join("nested/dir/file.bin"));
+    #[cfg(windows)]
+    let expected = std::fs::canonicalize(&workspace)?.join("nested/dir/file.bin");
+    #[cfg(not(windows))]
+    let expected = workspace.join("nested/dir/file.bin");
+    assert_eq!(target, expected);
     assert!(workspace.join("nested/dir").is_dir());
 
     std::fs::remove_dir_all(&workspace)?;

@@ -180,7 +180,7 @@ async fn begin_directory_sync_does_not_block_single_worker_runtime() -> TestResu
             let lease_held = Partial::open_blocking(
                 &probe_dest,
                 ("peer docs:/other".to_owned(), false),
-                &|| Ok(()),
+                &|| Ok(None),
             )
             .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
             let _woke = wake_tx.send(());

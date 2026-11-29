@@ -89,7 +89,7 @@ async fn open_blocking_syncs_truncated_partial_before_unlinking_sidecar() -> Tes
     let failed = Partial::open_blocking_with(
         &destination,
         ("peer docs:/report".to_owned(), false),
-        (&|| Ok(()), |file| {
+        (&|| Ok(None), |file| {
             assert_eq!(file.metadata()?.len(), 0);
             assert!(sidecar.exists());
             synced_fail.store(true, Ordering::SeqCst);
@@ -112,7 +112,7 @@ async fn open_blocking_syncs_truncated_partial_before_unlinking_sidecar() -> Tes
     let opened = Partial::open_blocking_with(
         &destination,
         ("peer docs:/report".to_owned(), false),
-        (&|| Ok(()), |file| {
+        (&|| Ok(None), |file| {
             assert_eq!(file.metadata()?.len(), 0);
             assert!(sidecar.exists());
             synced_ok.store(true, Ordering::SeqCst);

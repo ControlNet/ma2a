@@ -111,6 +111,7 @@ pub(super) fn destination(workspace: &Path, relative: &str) -> Result<PathBuf, T
     #[cfg(unix)]
     {
         destination_with_sync(workspace, relative, &mut |_, fd| Ok(rustix::fs::fsync(fd)?))
+            .map(|(path, _)| path)
     }
     #[cfg(windows)]
     {
@@ -122,12 +123,34 @@ pub(super) fn destination(workspace: &Path, relative: &str) -> Result<PathBuf, T
     }
 }
 
+/// Resolves a destination without following links and returns an open handle to the verified
+/// parent directory when the platform supports directory handles.
+pub(super) fn destination_parent(
+    workspace: &Path,
+    relative: &str,
+) -> Result<Option<std::fs::File>, ToolError> {
+    #[cfg(unix)]
+    {
+        destination_with_sync(workspace, relative, &mut |_, fd| Ok(rustix::fs::fsync(fd)?))
+            .map(|(_, parent)| Some(parent))
+    }
+    #[cfg(windows)]
+    {
+        windows::destination_parent_with_hook(workspace, relative, &mut |_| Ok(()))
+            .map(|(_, parent)| Some(parent))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        destination_plain(workspace, relative).map(|_| None)
+    }
+}
+
 #[cfg(unix)]
 fn destination_with_sync(
     workspace: &Path,
     relative: &str,
     sync_dir: &mut impl FnMut(&Path, &std::os::fd::OwnedFd) -> io::Result<()>,
-) -> Result<PathBuf, ToolError> {
+) -> Result<(PathBuf, std::fs::File), ToolError> {
     use rustix::{
         fs::{self as at, AtFlags, FileType, Mode, OFlags},
         io::Errno,
@@ -135,52 +158,42 @@ fn destination_with_sync(
 
     let parts = components(relative)?;
     let (name, parents) = parts.split_last().ok_or_else(outside)?;
+    let open_root = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let open_child = open_root | OFlags::NOFOLLOW;
+    let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
     let mut path = workspace.to_path_buf();
-    if !parents.is_empty() {
-        let open_root = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let open_child = open_root | OFlags::NOFOLLOW;
-        let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
-        let mut dir = at::openat(at::CWD, workspace, open_root, Mode::empty())
-            .map_err(|errno| local(&io::Error::from(errno)))?;
-        for part in parents {
-            match at::mkdirat(&dir, *part, mode) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(errno) => return Err(local(&io::Error::from(errno))),
+    let mut dir = at::openat(at::CWD, workspace, open_root, Mode::empty())
+        .map_err(|errno| local(&io::Error::from(errno)))?;
+    for part in parents {
+        match at::mkdirat(&dir, *part, mode) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(errno) => return Err(local(&io::Error::from(errno))),
+        }
+        let child = match at::openat(&dir, *part, open_child, Mode::empty()) {
+            Ok(child) => child,
+            Err(errno) => {
+                return Err(match at::statat(&dir, *part, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if !FileType::from_raw_mode(stat.st_mode).is_dir() => outside(),
+                    _ => local(&io::Error::from(errno)),
+                });
             }
-            let child = match at::openat(&dir, *part, open_child, Mode::empty()) {
-                Ok(child) => child,
-                Err(errno) => {
-                    return Err(match at::statat(&dir, *part, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(stat) if !FileType::from_raw_mode(stat.st_mode).is_dir() => outside(),
-                        _ => local(&io::Error::from(errno)),
-                    });
-                }
-            };
-            // Sync each parent directory after creating/verifying its child so newly created
-            // parent entries are durable before any file published beneath them reports success.
-            sync_dir(&path, &dir).map_err(|error| local(&error))?;
-            dir = child;
-            path.push(part);
-        }
-        let target = path.join(name);
-        if at::statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_dir())
-        {
-            return Err(ToolError::new(
-                "invalid_tool",
-                "the destination is a directory",
-            ));
-        }
-        return Ok(target);
+        };
+        // Sync each parent directory after creating/verifying its child so newly created
+        // parent entries are durable before any file published beneath them reports success.
+        sync_dir(&path, &dir).map_err(|error| local(&error))?;
+        dir = child;
+        path.push(part);
     }
     let target = path.join(name);
-    if std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
+    if at::statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_dir())
+    {
         return Err(ToolError::new(
             "invalid_tool",
             "the destination is a directory",
         ));
     }
-    Ok(target)
+    Ok((target, std::fs::File::from(dir)))
 }
 
 #[cfg(windows)]

@@ -85,7 +85,8 @@ async fn a_directory_swapped_while_it_is_opened_is_left_as_it_was() -> TestResul
     // When
     let opened = Partial::open_checked(&held.join("file"), ("peer docs:/file", false), move || {
         std::fs::rename(&named, &moved)?;
-        std::fs::create_dir(&named)
+        std::fs::create_dir(&named)?;
+        Ok(None)
     })
     .await;
 
@@ -96,5 +97,33 @@ async fn a_directory_swapped_while_it_is_opened_is_left_as_it_was() -> TestResul
         before
     );
     assert!(!held.join(PRIVATE_DIRECTORY).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mismatched_verified_directory_handle_is_refused_before_creating_helpers() -> TestResult {
+    let local = TempRoot::new("client-download-mismatch")?;
+    let (held_dir, approved_dir) = (local.path().join("held"), local.path().join("approved"));
+    std::fs::create_dir(&held_dir)?;
+    std::fs::create_dir(&approved_dir)?;
+
+    #[cfg(unix)]
+    let approved = std::fs::File::open(&approved_dir)?;
+    #[cfg(windows)]
+    let (approved, _) = ma2a_services::windows_files::pin_directory(&approved_dir)?;
+
+    let opened = Partial::open_checked(
+        &held_dir.join("file"),
+        ("peer docs:/file", false),
+        move || Ok(Some(approved.try_clone()?)),
+    )
+    .await;
+
+    assert!(
+        opened.is_err(),
+        "mismatch between held anchor and verified directory handle must be refused"
+    );
+    assert!(!held_dir.join(PRIVATE_DIRECTORY).exists());
+    assert!(!approved_dir.join(PRIVATE_DIRECTORY).exists());
     Ok(())
 }

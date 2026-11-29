@@ -38,7 +38,7 @@ impl Drop for TempDir {
 fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
     for (label, private_acl) in [("protected", true), ("inherited", false)] {
         let dir = TempDir::new(&format!("empty-replaced-{label}"))?;
-        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
         lease.release(&helpers.locks);
         let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -66,7 +66,7 @@ fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
 #[test]
 fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
     let dir = TempDir::new("same-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -81,7 +81,7 @@ fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
 #[test]
 fn empty_verified_directory_is_removed_by_tidy() -> TestResult {
     let dir = TempDir::new("empty-verified")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -94,7 +94,7 @@ fn empty_verified_directory_is_removed_by_tidy() -> TestResult {
 #[test]
 fn verified_delete_handle_prevents_replacement_between_check_and_delete() -> TestResult {
     let dir = TempDir::new("verified-delete-handle")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
     let moved = dir.path().join("moved");
@@ -124,7 +124,7 @@ fn open_retries_while_tidy_holds_delete_handle() -> TestResult {
     };
 
     let dir = TempDir::new("open-vs-delete-handle")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("first"), &|| Ok(()))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("first"), &|| Ok(None))?;
     lease.release(&helpers.locks);
 
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -145,7 +145,7 @@ fn open_retries_while_tidy_holds_delete_handle() -> TestResult {
             let _ = release_tx.send(());
             let _ = done_rx.recv_timeout(Duration::from_secs(2));
         }
-        Ok(())
+        Ok(None)
     });
     let _ = release_tx.send(());
     tidier
@@ -173,7 +173,7 @@ fn open_retries_while_tidy_holds_delete_pending_handle() -> TestResult {
     };
 
     let dir = TempDir::new("open-vs-delete-pending")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("first"), &|| Ok(()))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("first"), &|| Ok(None))?;
     lease.release(&helpers.locks);
     drop(helpers);
     let private = dir.path().join(PRIVATE_DIRECTORY);
@@ -205,7 +205,7 @@ fn open_retries_while_tidy_holds_delete_pending_handle() -> TestResult {
             let _ = release_tx.send(());
             let _ = done_rx.recv_timeout(Duration::from_secs(2));
         }
-        Ok(())
+        Ok(None)
     });
     let _ = release_tx.send(());
     deleter
@@ -228,7 +228,7 @@ fn concurrent_open_and_tidy_never_reports_foreign_directory() -> TestResult {
             let root = dir.path().to_path_buf();
             std::thread::spawn(move || -> io::Result<()> {
                 for _ in 0..80 {
-                    let (helpers, lease) = Helpers::open(&root, OsStr::new(name), &|| Ok(()))?;
+                    let (helpers, lease) = Helpers::open(&root, OsStr::new(name), &|| Ok(None))?;
                     lease.release(&helpers.locks);
                     helpers.tidy();
                 }
@@ -250,7 +250,7 @@ fn concurrent_open_and_tidy_never_reports_foreign_directory() -> TestResult {
 fn failed_open_after_creating_private_directory_tidies_it() -> TestResult {
     let dir = TempDir::new("failed-open-tidy")?;
     let too_long = "a".repeat(300);
-    let err = Helpers::open(dir.path(), OsStr::new(&too_long), &|| Ok(()))
+    let err = Helpers::open(dir.path(), OsStr::new(&too_long), &|| Ok(None))
         .err()
         .ok_or_else(|| io::Error::other("overlong lock name must fail"))?;
     assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
