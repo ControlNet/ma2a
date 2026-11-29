@@ -284,3 +284,6 @@ fn windows_short_alias_of_reserved_token_name_is_refused() -> TestResult {
     drop(held_ordinary);
     Ok(())
 }
+
+#[path = "token_file_windows_alias_tests.rs"]
+mod alias_tests;

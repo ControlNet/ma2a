@@ -60,7 +60,9 @@ fn locate(path: &Path) -> Result<(ParentPin, PathBuf, &OsStr), AppError> {
     let (pin, parent) = ((), std::fs::canonicalize(parent)?);
     #[cfg(windows)]
     let (pin, parent) = ma2a_services::windows_files::pin_directory(parent)?;
-    if parent.file_name().is_some_and(is_reserved) {
+    if parent.components().any(
+        |component| matches!(component, std::path::Component::Normal(part) if is_reserved(part)),
+    ) {
         return Err(AppError::Usage(
             "--token-file cannot be inside a directory the adapter keeps for itself",
         ));

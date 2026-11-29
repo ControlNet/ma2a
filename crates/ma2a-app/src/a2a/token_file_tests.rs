@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Published, claim, remove_if_ours, write_private, write_staged};
+use super::{Published, claim, claim_published, remove_if_ours, write_private, write_staged};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -82,6 +82,28 @@ fn names_the_adapter_keeps_for_itself_are_refused_as_token_files() -> TestResult
     assert!(claim(&inside).is_err());
     assert!(write_private(&inside, "x").is_err());
     drop(held);
+    Ok(())
+}
+
+#[test]
+fn token_files_nested_below_reserved_directories_are_refused() -> TestResult {
+    let scratch = Scratch::new("reserved-nested")?;
+    for reserved in [".ma2a-a2a-locks", ".MA2A-A2A-stage-00"] {
+        let nested_parent = scratch.path().join(reserved).join("sub");
+        std::fs::create_dir_all(&nested_parent)?;
+        let token = nested_parent.join("token");
+        assert!(claim(&token).is_err(), "{reserved}: claim must refuse");
+        assert!(
+            claim_published(&token, "secret").is_err(),
+            "{reserved}: claim_published must refuse"
+        );
+        assert!(
+            write_private(&token, "secret").is_err(),
+            "{reserved}: write_private must refuse"
+        );
+        assert!(!nested_parent.join(".ma2a-a2a-locks").exists());
+        assert!(!token.exists());
+    }
     Ok(())
 }
 
