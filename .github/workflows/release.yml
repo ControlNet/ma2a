@@ -46,7 +46,7 @@ jobs:
                   if $target == "x86_64-unknown-linux-gnu" then "ubuntu-latest"
                   elif $target == "aarch64-unknown-linux-gnu" then "ubuntu-24.04-arm"
                   elif $target == "x86_64-apple-darwin" then "macos-15-intel"
-                  elif $target == "aarch64-apple-darwin" then "macos-14"
+                  elif $target == "aarch64-apple-darwin" then "macos-15"
                   elif $target == "x86_64-pc-windows-msvc" then "windows-latest"
                   elif $target == "aarch64-pc-windows-msvc" then "windows-11-arm"
                   else error("unsupported target mapping: " + $target)
