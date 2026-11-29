@@ -130,7 +130,6 @@ export class RuntimeController {
   }
 
   private dropEvents(): void {
-    this.streamRefreshing = false
     this.retries.markStreamClosed()
     this.subscriptionEpoch += 1
     this.closeEvents?.()
@@ -175,6 +174,7 @@ export class RuntimeController {
     }
     const resync = (): void => {
       this.dropEvents()
+      if (this.streamRefreshing) return
       this.clearDetails()
       if (this.retries.scheduleResync(() => void this.refresh())) {
         this.detailLoader.paused = true
@@ -185,6 +185,7 @@ export class RuntimeController {
     }
     const refuse = (): void => {
       this.dropEvents()
+      if (this.streamRefreshing) return
       this.scheduleRetry()
       this.retries.armGrace(UNCERTAIN_GRACE_MS)
     }
@@ -195,6 +196,7 @@ export class RuntimeController {
         })
       }
     }
+    this.streamRefreshing = false
     this.closeEvents = this.client.subscribe(
       snapshot.revision,
       stamped.bootId,
