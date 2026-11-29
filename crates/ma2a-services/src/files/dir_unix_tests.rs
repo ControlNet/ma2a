@@ -226,3 +226,45 @@ fn rename_no_clobber_falls_back_to_hard_link_on_notsup_and_refuses_directories()
     fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn rename_no_clobber_fallback_rolls_back_link_when_source_unlink_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use rustix::io::Errno;
+
+    struct DirGuard(PathBuf, PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _restored = fs::set_permissions(&self.1, fs::Permissions::from_mode(0o755));
+            let _removed = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = temp_root("unix-noreplace-rollback")?;
+    let src_dir = base.join("src");
+    let dst_dir = base.join("dst");
+    fs::create_dir(&src_dir)?;
+    fs::create_dir(&dst_dir)?;
+    let _guard = DirGuard(base.clone(), src_dir.clone());
+    fs::write(src_dir.join("src.txt"), b"hello")?;
+
+    let root = Directory::open_root(&base)?;
+    let src = root.child("src")?;
+    let dst = root.child("dst")?;
+    fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o555))?;
+
+    let result = src.rename_no_clobber_with(("src.txt", &dst, "dst.txt"), |_, _, _, _| {
+        Err(Errno::NOTSUP)
+    });
+
+    assert_eq!(result, Err(ServiceError::PermissionDenied));
+    assert_eq!(fs::read(src_dir.join("src.txt"))?, b"hello");
+    assert!(
+        !dst_dir.join("dst.txt").exists(),
+        "extra hard link must be rolled back when unlinking the source fails"
+    );
+    assert_eq!(fs::symlink_metadata(src_dir.join("src.txt"))?.nlink(), 1);
+    Ok(())
+}
