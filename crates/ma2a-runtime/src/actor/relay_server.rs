@@ -6,6 +6,8 @@ use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use overlap::find_bindable_link_local_pair;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 pub(crate) use overlap::probe_proposed_ipv6_wildcard_mode_with;
 pub(crate) use overlap::{

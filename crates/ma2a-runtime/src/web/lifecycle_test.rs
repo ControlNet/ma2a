@@ -194,3 +194,34 @@ fn resolved_native_ipv6_scope_and_flow_info_survive_listener_preparation() -> Te
     assert_eq!(prepared.first().map(|listener| listener.addr), Some(scoped));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_link_local_replacement_with_unavailable_destination_keeps_original_reachable()
+-> TestResult {
+    let Some((ip, scope_id, unavailable_scope)) =
+        crate::actor::relay_server::find_bindable_link_local_pair()
+    else {
+        return Ok(());
+    };
+    let (_state, web) = setup_web("scoped-link-local-unavailable").await?;
+    let initial_host = format!("{ip}%{scope_id}");
+    let bound = bound_addr(&web.start(&initial_host, 0).await?)?;
+    assert_eq!(
+        bound,
+        SocketAddr::V6(std::net::SocketAddrV6::new(ip, bound.port(), 0, scope_id))
+    );
+    drop(tokio::net::TcpStream::connect(bound).await?);
+
+    let unavailable_host = format!("{ip}%{unavailable_scope}");
+    let err = web
+        .start(&unavailable_host, bound.port())
+        .await
+        .expect_err("unavailable scoped link-local replacement must fail");
+    assert_eq!(err, ProtocolError::UNAVAILABLE);
+    assert_eq!(bound_addr(&web.status().await)?, bound);
+    drop(tokio::net::TcpStream::connect(bound).await?);
+
+    let _stopped = web.stop().await;
+    Ok(())
+}

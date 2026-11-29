@@ -73,6 +73,13 @@ pub(crate) fn probe_proposed_ipv6_wildcard_mode_with(
     }
 }
 
+const fn ipv6_scope_id(addr: SocketAddr) -> u32 {
+    match addr {
+        SocketAddr::V6(v6) => v6.scope_id(),
+        SocketAddr::V4(_) => 0,
+    }
+}
+
 pub(crate) fn listeners_conflict(bound: ListenerEndpoint, desired: ListenerEndpoint) -> bool {
     use IpAddr::{V4, V6};
     if desired.addr.port() == 0 || bound.addr.port() != desired.addr.port() {
@@ -82,7 +89,13 @@ pub(crate) fn listeners_conflict(bound: ListenerEndpoint, desired: ListenerEndpo
         bound.addr.ip().to_canonical(),
         desired.addr.ip().to_canonical(),
     ) {
-        (a, b) if a == b => true,
+        (V6(a), V6(b)) if a == b => {
+            !a.is_unicast_link_local()
+                || ipv6_scope_id(bound.addr) == 0
+                || ipv6_scope_id(desired.addr) == 0
+                || ipv6_scope_id(bound.addr) == ipv6_scope_id(desired.addr)
+        }
+        (V4(a), V4(b)) if a == b => true,
         (V6(a), V6(b)) => a.is_unspecified() || b.is_unspecified(),
         (V6(v6), V4(_)) => v6.is_unspecified() && bound.is_known_dual_stack(),
         (V4(_), V6(v6)) => v6.is_unspecified() && desired.is_known_dual_stack(),
@@ -90,9 +103,42 @@ pub(crate) fn listeners_conflict(bound: ListenerEndpoint, desired: ListenerEndpo
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn find_bindable_link_local_pair() -> Option<(std::net::Ipv6Addr, u32, u32)> {
+    let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    for line in table.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hex_addr), Some(hex_index)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(bits), Ok(scope_id)) = (
+            u128::from_str_radix(hex_addr, 16),
+            u32::from_str_radix(hex_index, 16),
+        ) else {
+            continue;
+        };
+        let ip = std::net::Ipv6Addr::from(bits);
+        if !ip.is_unicast_link_local() || scope_id == 0 {
+            continue;
+        }
+        if std::net::TcpListener::bind(std::net::SocketAddrV6::new(ip, 0, 0, scope_id)).is_err() {
+            continue;
+        }
+        let Some(other_scope) = (1_u32..=u32::MAX).find(|&candidate| {
+            candidate != scope_id
+                && std::net::TcpListener::bind(std::net::SocketAddrV6::new(ip, 0, 0, candidate))
+                    .is_err()
+        }) else {
+            continue;
+        };
+        return Some((ip, scope_id, other_scope));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
     use super::{
         Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
@@ -191,5 +237,38 @@ mod tests {
             ListenerEndpoint::new(addr("[::]:8443"), None),
             ListenerEndpoint::new(addr("127.0.0.1:8443"), None),
         ));
+    }
+
+    #[test]
+    fn link_local_ipv6_overlap_distinguishes_nonzero_scopes() {
+        let a: Ipv6Addr = "fe80::1234".parse().expect("valid link-local IPv6");
+        let b: Ipv6Addr = "fe80::5678".parse().expect("valid link-local IPv6");
+        let scoped = |ip: Ipv6Addr, scope_id: u32, mode: Ipv6WildcardMode| {
+            ListenerEndpoint::new(
+                SocketAddr::V6(SocketAddrV6::new(ip, 8443, 0, scope_id)),
+                Some(mode),
+            )
+        };
+        for mode in [Ipv6WildcardMode::DualStack, Ipv6WildcardMode::Ipv6Only] {
+            for (bound, desired) in [
+                (scoped(a, 2, mode), scoped(a, 3, mode)),
+                (scoped(a, 2, mode), scoped(b, 2, mode)),
+            ] {
+                assert!(!listeners_conflict(bound, desired));
+            }
+            for (bound, desired) in [
+                (scoped(a, 2, mode), scoped(a, 2, mode)),
+                (scoped(a, 0, mode), scoped(a, 2, mode)),
+                (scoped(a, 2, mode), scoped(a, 0, mode)),
+                (endpoint("[::]:8443", mode), scoped(a, 2, mode)),
+                (scoped(a, 2, mode), endpoint("[::]:8443", mode)),
+                (
+                    scoped(Ipv6Addr::LOCALHOST, 2, mode),
+                    scoped(Ipv6Addr::LOCALHOST, 3, mode),
+                ),
+            ] {
+                assert!(listeners_conflict(bound, desired));
+            }
+        }
     }
 }

@@ -5,6 +5,8 @@ use ma2a_store::{Repository, StoreConfig};
 mod failures;
 mod ipv6_wildcard;
 mod same_port_deactivation;
+#[cfg(target_os = "linux")]
+mod scoped_ipv6;
 mod tls_generation;
 mod tls_retry;
 mod view_sequence;
