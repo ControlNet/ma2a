@@ -238,12 +238,12 @@ fn peer_request(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
     let push_pages = pages::push_pages(
-        shared,
-        &cursors,
+        (shared, &cursors),
         pages::PushContext {
             local_endpoint_id: input.local_endpoint_id,
             now_ms: input.now_ms,
         },
+        input.rotation,
     )?;
     let request = ControlRequestV1::new(cursors)
         .and_then(|request| request.with_push_pages(push_pages))

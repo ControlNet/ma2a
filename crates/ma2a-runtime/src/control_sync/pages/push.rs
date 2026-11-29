@@ -10,15 +10,17 @@ use super::{
 };
 use crate::error::{RuntimeError, RuntimeErrorKind};
 
-/// Builds opportunistic push pages for the shared Spaces in one request, in request order.
+/// Builds opportunistic push pages for the shared Spaces in one request, in canonical Space order.
 ///
-/// Mirrors [`super::pull_pages`]: each Space starts with an equal share of the bytes left after
-/// the request's cursors, then bytes left unused by short or empty pages go, in request order, to
-/// pages that still had more to send. Empty pages are omitted so they take no page headers.
+/// Mirrors [`super::pull_pages`] with rotating redistribution: each Space starts with an equal
+/// share of the bytes left after the request's cursors, then bytes left unused by short or empty
+/// pages go to pages that still had more to send, starting at `rotation % shared.len()` so
+/// repeated rounds do not starve the same trailing Spaces while keeping canonical Space order on
+/// the wire. Empty pages are omitted so they take no page headers.
 pub(in crate::control_sync) fn push_pages(
-    shared: &[&ControlSpaceState],
-    cursors: &[ControlCursorV1],
+    (shared, cursors): (&[&ControlSpaceState], &[ControlCursorV1]),
     context: PushContext,
+    rotation: usize,
 ) -> Result<Vec<ControlPageV1>, RuntimeError> {
     if shared.is_empty() {
         return Ok(Vec::new());
@@ -36,7 +38,14 @@ pub(in crate::control_sync) fn push_pages(
         .collect::<Result<Vec<_>, _>>()?;
     let used = pages.iter().map(push_page_cost).sum::<usize>();
     let mut unused = available.saturating_sub(used);
-    for (state, page) in shared.iter().zip(&mut pages) {
+    let start = rotation % shared.len();
+    let (head_states, tail_states) = shared.split_at(start);
+    let (head_pages, tail_pages) = pages.split_at_mut(start);
+    for (state, page) in tail_states
+        .iter()
+        .zip(tail_pages)
+        .chain(head_states.iter().zip(head_pages))
+    {
         if !page.has_more() || unused == 0 {
             continue;
         }
@@ -198,12 +207,12 @@ mod tests {
 
         // When
         let pages = push_pages(
-            &shared,
-            &cursors,
+            (&shared, &cursors),
             PushContext {
                 local_endpoint_id: local_id,
                 now_ms: 50,
             },
+            0,
         )?;
         let encoded = ControlRequestV1::new(cursors)?
             .with_push_pages(pages.clone())?

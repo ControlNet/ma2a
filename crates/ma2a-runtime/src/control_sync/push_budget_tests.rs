@@ -1,5 +1,7 @@
 //! Request-side push pages redistribute unused batch space instead of holding busy Spaces back.
 
+use std::collections::BTreeSet;
+
 use iroh::SecretKey;
 use ma2a_core::{
     AddressEndpointDataV1, AddressRecordScope, AddressRecordValidity, ControlArtifactKind,
@@ -123,6 +125,31 @@ fn share_four_member_space(
     Ok(created.space_id())
 }
 
+fn prepare_peer_request(
+    repository: &Repository,
+    (local_endpoint_id, peer_id): (EndpointId, EndpointId),
+    rotation: usize,
+) -> TestResult<ControlRequestV1> {
+    let round = prepare_round(
+        repository,
+        &ControlRoundRequest {
+            local_endpoint_id,
+            rotation,
+            now_ms: 50,
+            scope: ControlRoundScope::all(),
+        },
+    )?;
+    let peer_requests: Vec<_> = round
+        .into_iter()
+        .filter(|prepared| prepared.peer == peer_id)
+        .collect();
+    let [prepared] = peer_requests.as_slice() else {
+        return Err(format!("expected 1 request for peer, got {}", peer_requests.len()).into());
+    };
+    assert!(prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
+    Ok(ControlRequestV1::decode(&prepared.request)?)
+}
+
 #[test]
 fn peer_request_redistributes_unused_push_budget_to_a_busy_space() -> TestResult {
     // Given: 63 shared Spaces (62 quiet 4-member Spaces, 1 active Space with a >25 KiB manifest
@@ -151,28 +178,8 @@ fn peer_request_redistributes_unused_push_budget_to_a_busy_space() -> TestResult
     let active_manifest_count = grow_chain_to_bytes(&mut repository, active_space_id, group)?;
 
     // When
-    let round = prepare_round(
-        &repository,
-        &ControlRoundRequest {
-            local_endpoint_id: local_id,
-            rotation: 0,
-            now_ms: 50,
-            scope: ControlRoundScope::all(),
-        },
-    )?;
-
-    // Then: one valid request to `peer` within the 1 MiB limit, carrying the active Space's full
-    // manifest chain and full-sized local address record with `has_more() == false`.
     let peer_id = EndpointId::from(peer.public());
-    let peer_requests: Vec<_> = round
-        .into_iter()
-        .filter(|prepared| prepared.peer == peer_id)
-        .collect();
-    let [prepared] = peer_requests.as_slice() else {
-        return Err(format!("expected 1 request for peer, got {}", peer_requests.len()).into());
-    };
-    assert!(prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
-    let request = ControlRequestV1::decode(&prepared.request)?;
+    let request = prepare_peer_request(&repository, (local_id, peer_id), 0)?;
     assert_eq!(request.cursors().len(), SPACES_PER_REQUEST);
     let active_page = request
         .push_pages()
@@ -219,8 +226,9 @@ fn peer_request_delivers_full_sized_local_records_across_63_spaces() -> TestResu
         SecretKey::from_bytes(&[0x54; 32]),
     ];
     let (full_data, _) = full_record_data(&local)?;
+    let mut expected_spaces = BTreeSet::new();
     for _ in 0..SPACES_PER_REQUEST {
-        share_four_member_space(
+        expected_spaces.insert(share_four_member_space(
             &mut repository,
             FourMembers {
                 local: &local,
@@ -228,41 +236,34 @@ fn peer_request_delivers_full_sized_local_records_across_63_spaces() -> TestResu
                 extras: &extras,
             },
             Some(full_data.clone()),
-        )?;
+        )?);
     }
 
-    // When
-    let round = prepare_round(
-        &repository,
-        &ControlRoundRequest {
-            local_endpoint_id: local_id,
-            rotation: 0,
-            now_ms: 50,
-            scope: ControlRoundScope::all(),
-        },
-    )?;
-
-    // Then: the request to `peer` fits 1 MiB and carries as many full-sized records as fit the
-    // batch instead of dropping every one of them.
+    // When / Then: each round stays within 1 MiB and carries >= 60 full-sized records, and
+    // across three successive rotations every Space receives its current address record.
     let peer_id = EndpointId::from(peer.public());
-    let peer_requests: Vec<_> = round
-        .into_iter()
-        .filter(|prepared| prepared.peer == peer_id)
-        .collect();
-    let [prepared] = peer_requests.as_slice() else {
-        return Err(format!("expected 1 request for peer, got {}", peer_requests.len()).into());
-    };
-    assert!(prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
-    let request = ControlRequestV1::decode(&prepared.request)?;
-    let pushed_records = request
-        .push_pages()
-        .iter()
-        .flat_map(ma2a_core::ControlPageV1::artifacts)
-        .filter(|artifact| artifact.kind() == ControlArtifactKind::ADDRESS_RECORD)
-        .count();
-    assert!(
-        pushed_records >= 60,
-        "expected >= 60 full-sized local address records, got {pushed_records}"
+    let mut delivered = BTreeSet::new();
+    for rotation in 0..3 {
+        let request = prepare_peer_request(&repository, (local_id, peer_id), rotation)?;
+        let mut pushed_records = 0_usize;
+        for page in request.push_pages() {
+            if page
+                .artifacts()
+                .iter()
+                .any(|artifact| artifact.kind() == ControlArtifactKind::ADDRESS_RECORD)
+            {
+                pushed_records += 1;
+                delivered.insert(page.space_id());
+            }
+        }
+        assert!(
+            pushed_records >= 60,
+            "expected >= 60 full-sized local address records on rotation {rotation}, got {pushed_records}"
+        );
+    }
+    assert_eq!(
+        delivered, expected_spaces,
+        "every Space must receive its address record within three rounds"
     );
     Ok(())
 }

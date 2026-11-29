@@ -26,7 +26,7 @@ Each `ControlCursorV1` contains:
 - up to 256 sorted unique address entries `(endpoint_id[32], sequence:u64)`
 - up to 256 sorted unique relay entries `(provider_endpoint_id[32], sequence:u64)`
 
-The cursor section is followed by up to 64 opportunistic push pages. Push pages budget the remaining bytes of the 1 MiB request the same way response pages do: each shared Space starts with an equal share, unused space is handed in request order to pages that still have more, and empty push pages are omitted so they take no page headers. Decoding rejects over-limit counts, unknown artifact kinds, invalid booleans, trailing bytes, noncanonical ordering, duplicates, or any re-encoding mismatch.
+The cursor section is followed by up to 64 opportunistic push pages. Push pages budget the remaining bytes of the 1 MiB request from the same equal initial share: each shared Space starts with an equal share, unused space is handed to pages that still have more in an order that rotates across rounds while keeping canonical Space order on the wire, and empty push pages are omitted so they take no page headers. Decoding rejects over-limit counts, unknown artifact kinds, invalid booleans, trailing bytes, noncanonical ordering, duplicates, or any re-encoding mismatch.
 
 ## Canonical response and pages
 
