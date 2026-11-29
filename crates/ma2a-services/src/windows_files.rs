@@ -266,7 +266,7 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     crate::files::rename_windows::no_clobber_io(from, to)
 }
 
-fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
     let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
     if wide.is_empty() || wide.contains(&0) {
         return Err(io::Error::new(
