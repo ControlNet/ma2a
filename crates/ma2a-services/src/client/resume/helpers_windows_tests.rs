@@ -245,3 +245,18 @@ fn concurrent_open_and_tidy_never_reports_foreign_directory() -> TestResult {
     assert!(!dir.path().join(PRIVATE_DIRECTORY).exists());
     Ok(())
 }
+
+#[test]
+fn failed_open_after_creating_private_directory_tidies_it() -> TestResult {
+    let dir = TempDir::new("failed-open-tidy")?;
+    let too_long = "a".repeat(300);
+    let err = Helpers::open(dir.path(), OsStr::new(&too_long), &|| Ok(()))
+        .err()
+        .ok_or_else(|| io::Error::other("overlong lock name must fail"))?;
+    assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(
+        !dir.path().join(PRIVATE_DIRECTORY).exists(),
+        "newly created .ma2a-downloads must be tidied when open fails"
+    );
+    Ok(())
+}

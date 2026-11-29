@@ -7,9 +7,12 @@
 
 use std::{
     ffi::OsStr,
-    io::{self, Read as _, Write as _},
+    io,
     path::{Path, PathBuf},
 };
+
+#[path = "helpers_tidy.rs"]
+mod tidy;
 
 use super::{
     anchor::{Anchor, Open},
@@ -58,6 +61,7 @@ impl Helpers {
         check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<(Self, Lease)> {
         let private = OsStr::new(PRIVATE_DIRECTORY);
+        let mut created_private = false;
         for attempt in 0..ATTEMPTS {
             let can_retry = attempt + 1 < ATTEMPTS;
             let anchor = Anchor::open(parent)?;
@@ -76,10 +80,14 @@ impl Helpers {
                 }
                 Err(error) => return Err(error),
             };
+            created_private |= created;
             let directory = match anchor.child(private) {
                 Ok(directory) => directory,
                 // Removed by a download that ended meanwhile; make it again.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    created_private = false;
+                    continue;
+                }
                 Err(error) if can_retry && is_retryable_tidy_conflict(&error) => {
                     tidy_backoff(attempt);
                     continue;
@@ -92,9 +100,13 @@ impl Helpers {
             if !directory.is_private()? {
                 return Err(foreign_directory());
             }
-            match Self::inside((anchor, parent), directory, (created, name, can_retry))? {
+            match Self::inside(
+                (anchor, parent),
+                directory,
+                (created, created_private, name, can_retry),
+            )? {
                 Inside::Opened(helpers, lease) => return Ok((helpers, lease)),
-                Inside::Gone => {}
+                Inside::Gone => created_private = false,
                 Inside::Conflict => tidy_backoff(attempt),
             }
         }
@@ -106,23 +118,41 @@ impl Helpers {
     fn inside(
         (parent, path): (Anchor, &Path),
         directory: Anchor,
-        (created, name, can_retry): (bool, &OsStr, bool),
+        (created, owned, name, can_retry): (bool, bool, &OsStr, bool),
     ) -> io::Result<Inside> {
-        if created && let Err(error) = mark(&directory) {
+        if created && let Err(error) = tidy::mark(&directory) {
             return retry_inside(error, can_retry);
         }
         let made_locks = match directory.mkdir_private(OsStr::new(LOCKS)) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(error) => return retry_inside(error, can_retry),
+            Err(error) => {
+                return finish_inside(
+                    error,
+                    can_retry,
+                    owned.then_some((parent, directory, None, false)),
+                );
+            }
         };
         let locks = match directory.child(OsStr::new(LOCKS)) {
             Ok(locks) => locks,
-            Err(error) => return retry_inside(error, can_retry),
+            Err(error) => {
+                return finish_inside(
+                    error,
+                    can_retry,
+                    (owned || made_locks).then_some((parent, directory, None, made_locks)),
+                );
+            }
         };
         let lease = match Lease::acquire(&locks, name) {
             Ok(lease) => lease,
-            Err(error) => return retry_inside(error, can_retry),
+            Err(error) => {
+                return finish_inside(
+                    error,
+                    can_retry,
+                    (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
+                );
+            }
         };
         let helpers = Self {
             parent: (parent, path.to_path_buf()),
@@ -132,11 +162,20 @@ impl Helpers {
         };
         // The private directory, or its lock directory, may have been removed and made again
         // by other downloads between opening and locking; then this lease guards nothing.
-        if !helpers.still_named()? {
-            lease.release(&helpers.locks);
-            return Ok(Inside::Gone);
+        match helpers.still_named() {
+            Ok(true) => Ok(Inside::Opened(helpers, lease)),
+            Ok(false) => {
+                lease.release(&helpers.locks);
+                Ok(Inside::Gone)
+            }
+            Err(error) => {
+                lease.release(&helpers.locks);
+                if owned || made_locks {
+                    helpers.tidy();
+                }
+                Err(error)
+            }
         }
-        Ok(Inside::Opened(helpers, lease))
     }
 
     fn still_named(&self) -> io::Result<bool> {
@@ -173,124 +212,28 @@ impl Helpers {
             made_locks,
         } = self;
         drop(locks);
-        let ours = is_marked(&directory);
-        let locks_left = (ours || made_locks) && remove_locks_dir(&directory);
-        // Another download still holds a lease: the marker stays for its end to tidy, since
-        // taking it away even for a moment can make that end leave everything behind.
-        if !ours || locks_left {
-            return;
-        }
-        let created = OsStr::new(CREATED);
-        if !parent
-            .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let expected_id = directory.id().ok();
-        #[cfg(unix)]
-        {
-            let _ = &after_verify;
-            if directory.remove_file(created).is_err() {
-                return;
-            }
-            before_remove_dir();
-            // POSIX has no handle-based or identity-conditional rmdir/unlinkat(AT_REMOVEDIR).
-            // Keeping `directory` open prevents inode reuse, so re-checking identity right
-            // before `remove_dir` narrows the race to the irreducible statat -> unlinkat
-            // boundary (where any actor able to replace `.ma2a-downloads` already holds write
-            // permission on `parent`, `AT_REMOVEDIR` only removes empty directories, and the
-            // failure branch re-verifies identity and privacy on the held handle before marking).
-            let still_ours = expected_id.is_some_and(|id| {
-                parent
-                    .names(OsStr::new(PRIVATE_DIRECTORY), id)
-                    .unwrap_or(false)
-            });
-            if !still_ours {
-                return;
-            }
-            if parent.remove_dir(OsStr::new(PRIVATE_DIRECTORY)).is_err()
-                && parent
-                    .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
-                    .unwrap_or(false)
-                && directory.is_private().unwrap_or(false)
-            {
-                let _marked = mark(&directory);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // The held directory cannot be removed on Windows while it is pinned; `created` is
-            // removed only after `remove_verified_dir_with` holds the DELETE handle so a
-            // concurrent download never observes a marked directory without its marker.
-            drop(directory);
-            before_remove_dir();
-            if let Some(expected_id) = expected_id {
-                let _removed = parent.remove_verified_dir_with(
-                    (OsStr::new(PRIVATE_DIRECTORY), expected_id),
-                    (
-                        |path| {
-                            after_verify();
-                            std::fs::remove_file(path.join(created))
-                        },
-                        |path| {
-                            let _marked = mark_path(path);
-                        },
-                    ),
-                );
-            }
-        }
+        tidy::directory(
+            (&parent, directory, made_locks),
+            (before_remove_dir, after_verify),
+        );
     }
 }
 
-/// Marks `directory` as made by a download; an existing file of that name is left alone.
-fn mark(directory: &Anchor) -> io::Result<()> {
-    write_marker(directory.open_file(OsStr::new(CREATED), Open::New))
-}
-
-#[cfg(not(unix))]
-fn mark_path(directory: &Path) -> io::Result<()> {
-    write_marker(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(CREATED)),
-    )
-}
-
-fn write_marker(opened: io::Result<std::fs::File>) -> io::Result<()> {
-    let mut file = match opened {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        file => file?,
-    };
-    file.write_all(CREATED_CONTENT)?;
-    file.sync_all()
-}
-
-/// Whether `directory` carries a download's marker, with exactly its content.
-fn is_marked(directory: &Anchor) -> bool {
-    let mut content = Vec::new();
-    directory
-        .open_file(OsStr::new(CREATED), Open::Read)
-        .and_then(|file| {
-            let limit = u64::try_from(CREATED_CONTENT.len()).unwrap_or(u64::MAX) + 1;
-            file.take(limit).read_to_end(&mut content)
-        })
-        .is_ok_and(|_| content == CREATED_CONTENT)
-}
-
-fn remove_locks_dir(directory: &Anchor) -> bool {
-    for attempt in 0..4 {
-        match directory.remove_dir(OsStr::new(LOCKS)) {
-            Ok(()) => return false,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
-            Err(error) if attempt < 3 && is_retryable_tidy_conflict(&error) => {
-                tidy_backoff(attempt);
+fn finish_inside(
+    error: io::Error,
+    can_retry: bool,
+    cleanup: Option<(Anchor, Anchor, Option<Anchor>, bool)>,
+) -> io::Result<Inside> {
+    match retry_inside(error, can_retry) {
+        Ok(inside) => Ok(inside),
+        Err(error) => {
+            if let Some((parent, directory, locks, made_locks)) = cleanup {
+                drop(locks);
+                tidy::directory((&parent, directory, made_locks), (|| {}, || {}));
             }
-            Err(_) => return true,
+            Err(error)
         }
     }
-    true
 }
 
 fn retry_inside(error: io::Error, can_retry: bool) -> io::Result<Inside> {
