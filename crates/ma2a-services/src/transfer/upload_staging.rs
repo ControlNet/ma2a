@@ -197,19 +197,12 @@ pub(super) async fn finalize<J: StagingJournal + Clone + 'static>(
     (destination, mode): (String, WriteMode),
     lease: &mut StagingLease<J>,
 ) -> Result<(), ServiceError> {
-    let staging_path = lease.path.clone();
     #[cfg(test)]
     let hook_root = lease.hook_root.clone();
     let outcome = blocking(move || {
         #[cfg(test)]
         super::hooks::run(super::hooks::Stage::Finalize, &hook_root);
-        let result = temporary.finalize(&destination, mode);
-        let gone = result.is_ok()
-            || matches!(
-                std::fs::symlink_metadata(&staging_path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
-        Ok((result, gone))
+        Ok(temporary.finalize_reporting_cleanup(&destination, mode))
     })
     .await;
     match outcome {
@@ -257,3 +250,7 @@ pub(super) async fn discard<J: StagingJournal + Clone + 'static>(
         Err(_) => lease.forget_when_confirmed(done_rx),
     }
 }
+
+#[cfg(test)]
+#[path = "upload_publish_tests.rs"]
+mod publish_tests;

@@ -64,22 +64,37 @@ impl TempFile {
     }
 
     /// Flushes content to stable storage and moves it to `destination` in the same directory.
-    pub(crate) fn finalize(
+    pub(crate) fn finalize(self, destination: &str, mode: WriteMode) -> Result<(), ServiceError> {
+        self.finalize_reporting_cleanup(destination, mode).0
+    }
+
+    /// Flushes content to stable storage, publishes it to `destination`, and returns both the
+    /// publication result and whether the staging name is confirmed absent in this directory.
+    pub(crate) fn finalize_reporting_cleanup(
         mut self,
         destination: &str,
         mode: WriteMode,
-    ) -> Result<(), ServiceError> {
-        let file = self.file.take().ok_or(ServiceError::Internal)?;
-        fs_error::map(file.sync_all())?;
-        drop(file);
-        let directory = &self.directory;
-        match mode {
-            WriteMode::Replace => replace(directory, (&self.name, destination))?,
-            WriteMode::CreateNew => create_new_checked(directory, (&self.name, destination))?,
+    ) -> (Result<(), ServiceError>, bool) {
+        let Some(file) = self.file.take() else {
+            return (Err(ServiceError::Internal), self.remove());
+        };
+        if let Err(error) = fs_error::map(file.sync_all()) {
+            drop(file);
+            return (Err(error), self.remove());
         }
-        self.finalized = true;
-        directory.sync();
-        Ok(())
+        drop(file);
+        let published = match mode {
+            WriteMode::Replace => replace(&self.directory, (&self.name, destination)),
+            WriteMode::CreateNew => create_new_checked(&self.directory, (&self.name, destination)),
+        };
+        match published {
+            Ok(staging_gone) => {
+                self.finalized = true;
+                self.directory.sync();
+                (Ok(()), staging_gone)
+            }
+            Err(error) => (Err(error), self.remove()),
+        }
     }
 }
 
@@ -96,24 +111,38 @@ impl Drop for TempFile {
 ///
 /// A hard link claims the name atomically; filesystems without hard links fall back to the
 /// platform no-clobber rename.
+fn remove_staging(directory: &Directory, temporary: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::take_fail_unlink(directory.path()) {
+        return Err(std::io::Error::from(ErrorKind::PermissionDenied));
+    }
+    directory.remove_file(temporary)
+}
+
 fn create_new(
     directory: &Directory,
     (temporary, destination): (&str, &str),
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     match directory.hard_link(temporary, destination) {
         Ok(()) => {
-            let _removed = directory.remove_file(temporary);
-            Ok(())
+            let staging_gone = match remove_staging(directory, temporary) {
+                Ok(()) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            Ok(staging_gone)
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(ServiceError::AlreadyExists),
-        Err(_) => directory.rename_no_clobber(temporary, (directory, destination)),
+        Err(_) => directory
+            .rename_no_clobber(temporary, (directory, destination))
+            .map(|()| true),
     }
 }
 
 fn create_new_checked(
     directory: &Directory,
     (temporary, destination): (&str, &str),
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     match create_new(directory, (temporary, destination)) {
         Err(ServiceError::AlreadyExists) => {
             // Re-check a collision so a late Windows 8.3 alias of a reserved entry reports
@@ -130,10 +159,10 @@ fn create_new_checked(
 fn replace(
     directory: &Directory,
     (temporary, destination): (&str, &str),
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     for _ in 0..4 {
         match create_new(directory, (temporary, destination)) {
-            Ok(()) => return Ok(()),
+            Ok(staging_gone) => return Ok(staging_gone),
             Err(ServiceError::AlreadyExists | ServiceError::PermissionDenied) => {}
             Err(error) => return Err(error),
         }
@@ -141,9 +170,61 @@ fn replace(
             continue;
         };
         entry.require(FileKind::File)?;
-        return fs_error::map(directory.rename(temporary, (directory, &resolved)));
+        return fs_error::map(directory.rename(temporary, (directory, &resolved))).map(|()| true);
     }
     Err(ServiceError::AlreadyExists)
+}
+
+#[cfg(test)]
+impl TempFile {
+    /// Causes the next post-hard-link staging unlink in `directory` to fail with permission denied.
+    pub(crate) fn fail_next_staging_unlink(
+        directory: &std::path::Path,
+    ) -> test_hooks::FailUnlinkGuard {
+        test_hooks::fail_next_staging_unlink(directory)
+    }
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::{
+        collections::HashSet,
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+    };
+
+    static FAIL_UNLINK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+    fn fail_unlink_set() -> &'static Mutex<HashSet<PathBuf>> {
+        FAIL_UNLINK.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    /// Causes the next post-hard-link staging unlink in `directory` to fail with permission denied.
+    pub(crate) struct FailUnlinkGuard(PathBuf);
+
+    impl Drop for FailUnlinkGuard {
+        fn drop(&mut self) {
+            fail_unlink_set()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    pub(crate) fn fail_next_staging_unlink(directory: &Path) -> FailUnlinkGuard {
+        fail_unlink_set()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(directory.to_path_buf());
+        FailUnlinkGuard(directory.to_path_buf())
+    }
+
+    pub(super) fn take_fail_unlink(directory: &Path) -> bool {
+        fail_unlink_set()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(directory)
+    }
 }
 
 #[cfg(all(test, windows))]
