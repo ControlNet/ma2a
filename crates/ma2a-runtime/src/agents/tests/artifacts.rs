@@ -117,7 +117,7 @@ fn storeless(dir: &std::path::Path) -> AgentManager {
     );
     AgentManager::new(
         (local, store, Arc::new(SystemClock)),
-        (dir, processes),
+        ((dir, dir), processes),
         shutdown,
     )
 }

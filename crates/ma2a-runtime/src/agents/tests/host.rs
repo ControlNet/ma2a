@@ -66,7 +66,7 @@ async fn discovery_fails_when_an_agent_cannot_be_authorized() -> TestResult {
     );
     let manager = AgentManager::new(
         (local, store.clone(), Arc::new(SystemClock)),
-        (&dir, processes),
+        ((&dir, &dir), processes),
         shutdown,
     );
     let peer = iroh::SecretKey::generate().public().into();

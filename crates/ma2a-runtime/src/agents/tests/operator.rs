@@ -68,7 +68,7 @@ impl Reserved {
         );
         let manager = AgentManager::new(
             (local, store.clone(), Arc::new(SystemClock)),
-            (&dir, processes),
+            ((&dir, &dir), processes),
             shutdown,
         );
         Ok(Self {
@@ -420,7 +420,7 @@ async fn launch_unbound_running_agent(
     );
     let manager = AgentManager::new(
         (local, store.clone(), Arc::new(SystemClock)),
-        (dir, processes.clone()),
+        ((dir, dir), processes.clone()),
         shutdown.clone(),
     );
     let spec = super::AgentSpec {
@@ -512,7 +512,7 @@ async fn stop_before_recovery_terminates_running_unbound_process_after_restart()
     );
     let manager = AgentManager::new(
         (local, store.clone(), Arc::new(SystemClock)),
-        (&dir, processes.clone()),
+        ((&dir, &dir), processes.clone()),
         shutdown.clone(),
     );
 

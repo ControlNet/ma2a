@@ -71,7 +71,7 @@ impl Live {
         );
         let manager = AgentManager::new(
             (local, store.clone(), Arc::new(SystemClock)),
-            (&dir, processes),
+            ((&dir, &dir), processes),
             shutdown.clone(),
         );
         Ok(Self {
@@ -1800,7 +1800,6 @@ async fn complete_result_in_tail_before_unreadable_segment_is_persisted_and_conc
     Ok(())
 }
 
-#[cfg(unix)]
 async fn serve_artifact_frames(
     manager: &AgentManager,
     task: AgentTaskId,
@@ -2071,33 +2070,42 @@ fn mklink_junction(link: &std::path::Path, target: &std::path::Path) -> TestResu
 }
 
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swapped_ancestor_junctions()
--> TestResult {
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _removed = std::fs::remove_dir_all(&self.0);
-        }
-    }
+struct JunctionStateDir {
+    base: PathBuf,
+    state_dir: PathBuf,
+    real_state: PathBuf,
+    agents_dir: PathBuf,
+    blobs: PathBuf,
+    task: AgentTaskId,
+}
 
-    // Given: a Runtime started with a state directory beneath a directory junction, plus one
-    // published artifact.
+#[cfg(windows)]
+impl Drop for JunctionStateDir {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(windows)]
+fn setup_junction_state_dir(prefix: &str, payload: &[u8]) -> TestResult<JunctionStateDir> {
     let mut nonce = [0_u8; 8];
     getrandom::fill(&mut nonce)?;
-    let base = std::env::temp_dir().join(format!("ma2a-read-win-{}", u64::from_le_bytes(nonce)));
+    let base = std::env::temp_dir().join(format!("{prefix}-{}", u64::from_le_bytes(nonce)));
     let real_parent = base.join("real");
     let link_parent = base.join("link");
     std::fs::create_dir_all(&real_parent)?;
-    let _cleanup = Cleanup(base.clone());
     mklink_junction(&link_parent, &real_parent)?;
     let state_dir = link_parent.join("state");
+    assert!(
+        !state_dir.to_string_lossy().starts_with(r"\\?\"),
+        "expected drive-letter state_dir without verbatim prefix, got {}",
+        state_dir.display()
+    );
     std::fs::create_dir(&state_dir)?;
     ma2a_store::protect_private_directory(&state_dir, "test state directory")?;
 
     let config = StoreConfig::new(&state_dir);
     let creator = iroh::SecretKey::generate().public().into();
-    let payload = b"local artifact read across canonical blob root on windows";
     let hash = *blake3::hash(payload).as_bytes();
     let artifact = ma2a_core::service::ArtifactRef::new(
         ("report.txt", "text/plain"),
@@ -2109,8 +2117,25 @@ async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swa
     let blobs = agents_dir.join("blobs");
     std::fs::create_dir_all(&blobs)?;
     std::fs::write(blobs.join(crate::agents::convert::hex(&hash)), payload)?;
+    Ok(JunctionStateDir {
+        base,
+        state_dir,
+        real_state,
+        agents_dir,
+        blobs,
+        task,
+    })
+}
 
-    let runtime = crate::Runtime::start(config).await?;
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swapped_ancestor_junctions()
+-> TestResult {
+    // Given: a Runtime started with a state directory beneath a directory junction, plus one
+    // published artifact.
+    let payload = b"local artifact read across canonical blob root on windows";
+    let setup = setup_junction_state_dir("ma2a-read-win", payload)?;
+    let runtime = crate::Runtime::start(StoreConfig::new(&setup.state_dir)).await?;
     let manager = runtime
         .handle()
         .agents()
@@ -2120,23 +2145,23 @@ async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swa
     // When: reading locally under the junction parent, then after swapping `agents-v1/blobs` for
     // a junction, and then after swapping `agents-v1` itself for a junction.
     let (_, (_, ok_bytes)) = manager
-        .read_artifact((None, None), ((task, "report.txt"), 0))
+        .read_artifact((None, None), ((setup.task, "report.txt"), 0))
         .await?;
 
-    let moved_blobs = agents_dir.join("blobs-moved");
-    std::fs::rename(&blobs, &moved_blobs)?;
-    mklink_junction(&blobs, &moved_blobs)?;
+    let moved_blobs = setup.agents_dir.join("blobs-moved");
+    std::fs::rename(&setup.blobs, &moved_blobs)?;
+    mklink_junction(&setup.blobs, &moved_blobs)?;
     let swapped_blobs = manager
-        .read_artifact((None, None), ((task, "report.txt"), 0))
+        .read_artifact((None, None), ((setup.task, "report.txt"), 0))
         .await;
 
-    std::fs::remove_dir(&blobs)?;
-    std::fs::rename(&moved_blobs, &blobs)?;
-    let moved_agents = real_state.join("agents-v1-moved");
-    std::fs::rename(&agents_dir, &moved_agents)?;
-    mklink_junction(&agents_dir, &moved_agents)?;
+    std::fs::remove_dir(&setup.blobs)?;
+    std::fs::rename(&moved_blobs, &setup.blobs)?;
+    let moved_agents = setup.real_state.join("agents-v1-moved");
+    std::fs::rename(&setup.agents_dir, &moved_agents)?;
+    mklink_junction(&setup.agents_dir, &moved_agents)?;
     let swapped_agents = manager
-        .read_artifact((None, None), ((task, "report.txt"), 0))
+        .read_artifact((None, None), ((setup.task, "report.txt"), 0))
         .await;
     runtime.shutdown().await?;
 
@@ -2144,5 +2169,176 @@ async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swa
     assert_eq!(ok_bytes, payload);
     assert_eq!(swapped_blobs.err(), Some(ServiceError::Internal));
     assert_eq!(swapped_agents.err(), Some(ServiceError::Internal));
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn exec_spec_output(spec: ProcessSpec) -> TestResult<(String, String)> {
+    use ma2a_core::service::{Channel, ExecRequest};
+
+    let exec_request = ExecRequest::new(spec, false, 15_000)?;
+    let (caller, host) = tokio::io::duplex(1 << 16);
+    let (caller_read, _caller_write) = tokio::io::split(caller);
+    let mut caller_reader = FrameReader::new(caller_read);
+    let (host_read, host_write) = tokio::io::split(host);
+    let (mut host_reader, mut host_writer) =
+        (FrameReader::new(host_read), FrameWriter::new(host_write));
+    let stop = CancellationToken::new();
+    let served_exec = async {
+        let report =
+            ma2a_services::serve_exec(exec_request, &stop, (&mut host_reader, &mut host_writer))
+                .await;
+        drop((host_reader, host_writer));
+        report
+    };
+    let read_exec = async {
+        let mut frames = Vec::new();
+        while let Some(frame) = caller_reader.next().await? {
+            frames.push(frame);
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(frames)
+    };
+    let (_exec_report, exec_frames) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(served_exec, read_exec)
+    })
+    .await?;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    for frame in &exec_frames? {
+        if frame.kind() == FrameKind::Data {
+            match frame.data()? {
+                (Channel::Output, chunk) => stdout_bytes.extend_from_slice(chunk),
+                (Channel::Error, chunk) => stderr_bytes.extend_from_slice(chunk),
+                (Channel::Input, _) => {}
+            }
+        }
+    }
+    Ok((
+        String::from_utf8_lossy(&stdout_bytes).trim().to_owned(),
+        String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
+    ))
+}
+
+#[cfg(windows)]
+fn assert_artifact_served(frames: &[ma2a_services::Frame], payload: &[u8]) -> TestResult {
+    use ma2a_core::service::{Channel, TransferResult};
+
+    assert_eq!(
+        frames.first().map(ma2a_services::Frame::kind),
+        Some(FrameKind::Accept),
+        "expected Accept frame, got {frames:?}"
+    );
+    let mut received = Vec::new();
+    for frame in frames
+        .iter()
+        .filter(|frame| frame.kind() == FrameKind::Data)
+    {
+        let (channel, bytes) = frame.data()?;
+        assert_eq!(channel, Channel::Output);
+        received.extend_from_slice(bytes);
+    }
+    assert_eq!(received, payload);
+    let outcome = frames.last().ok_or("no outcome frame")?;
+    assert_eq!(outcome.kind(), FrameKind::Outcome);
+    assert_eq!(
+        TransferResult::decode_outcome(outcome.payload())?.map(|result| result.size),
+        Ok(u64::try_from(payload.len())?)
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_agent_workspace_avoids_verbatim_prefix_while_artifacts_serve_under_junction()
+-> TestResult {
+    // Given: a Runtime started with a drive-letter state directory beneath a directory junction,
+    // plus one published artifact and one Agent that runs `cmd.exe /C cd`.
+    let payload = b"artifact served across junction state dir on windows";
+    let setup = setup_junction_state_dir("ma2a-f01-win", payload)?;
+    let runtime = crate::Runtime::start(StoreConfig::new(&setup.state_dir)).await?;
+    let manager = runtime
+        .handle()
+        .agents()
+        .ok_or("runtime has no AgentManager")?
+        .clone();
+
+    let agent = AgentId::new("cmd-probe")?;
+    let spec = crate::agents::AgentSpec {
+        id: agent.clone(),
+        description: String::new(),
+        command: ("cmd.exe".to_owned(), vec!["/C".to_owned(), "cd".to_owned()]),
+        cwd: None,
+        env: Vec::new(),
+        tools: 0,
+        max_tasks: 1,
+    };
+    let ((defined, _), _) = manager.define(spec).await?;
+    let expected_workspace = setup
+        .state_dir
+        .join("agents-v1")
+        .join(agent.as_str())
+        .join("workspace");
+    let workspace = manager.workspace(&agent);
+    super::private_dir(&workspace)?;
+    let start =
+        crate::agents::instance::instance_start(&defined.definition, &workspace.to_string_lossy())?;
+    let start_cwd = start
+        .spec()
+        .cwd()
+        .ok_or("instance_start omitted cwd")?
+        .to_owned();
+    let start_env_workspace = start
+        .spec()
+        .env()
+        .iter()
+        .find_map(|(name, value)| (name == "MA2A_AGENT_WORKSPACE").then(|| value.clone()))
+        .ok_or("instance_start omitted MA2A_AGENT_WORKSPACE")?;
+
+    // When: spawning the Agent's `cmd.exe /C cd` spec through `ma2a_services::serve_exec` (which
+    // calls `ma2a_services::process::command`), and serving the artifact under the junction parent
+    // (then after swapping `agents-v1/blobs` for a junction).
+    let (reported_cwd, stderr_text) = exec_spec_output(start.spec().clone()).await?;
+    let frames = serve_artifact_frames(&manager, setup.task, "report.txt").await?;
+    let moved_blobs = setup.agents_dir.join("blobs-moved");
+    std::fs::rename(&setup.blobs, &moved_blobs)?;
+    mklink_junction(&setup.blobs, &moved_blobs)?;
+    let refused_frames = serve_artifact_frames(&manager, setup.task, "report.txt").await?;
+    runtime.shutdown().await?;
+
+    // Then: neither cwd nor MA2A_AGENT_WORKSPACE carries a `\\?\` verbatim prefix, `cmd.exe /C cd`
+    // reports the workspace instead of falling back to `C:\Windows`, and artifacts still serve
+    // under the junction parent while refusing a swapped `agents-v1/blobs` junction.
+    assert!(
+        !start_cwd.starts_with(r"\\?\"),
+        "instance_start cwd has verbatim prefix: {start_cwd:?} (env_workspace={start_env_workspace:?}, cmd.exe reported_cwd={reported_cwd:?}, stderr={stderr_text:?})"
+    );
+    assert_eq!(std::path::Path::new(&start_cwd), expected_workspace);
+    assert!(
+        !start_env_workspace.starts_with(r"\\?\"),
+        "MA2A_AGENT_WORKSPACE has verbatim prefix: {start_env_workspace}"
+    );
+    assert_eq!(
+        std::path::Path::new(&start_env_workspace),
+        expected_workspace
+    );
+    assert!(
+        !reported_cwd.starts_with(r"\\?\"),
+        "cmd.exe /C cd reported verbatim path: {reported_cwd} (stderr: {stderr_text})"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&reported_cwd)?,
+        std::fs::canonicalize(&expected_workspace)?,
+        "cmd.exe /C cd reported {reported_cwd:?} instead of workspace {} (stderr: {stderr_text:?})",
+        expected_workspace.display()
+    );
+    assert_artifact_served(&frames, payload)?;
+    assert_eq!(
+        refused_frames.first().map(ma2a_services::Frame::kind),
+        Some(FrameKind::Reject)
+    );
+    assert_eq!(
+        refused_frames.first().ok_or("no reject")?.rejection()?,
+        ServiceError::SymlinkRefused
+    );
     Ok(())
 }

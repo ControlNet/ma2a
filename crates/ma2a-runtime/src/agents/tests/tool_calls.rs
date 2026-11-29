@@ -92,7 +92,7 @@ impl Fixture {
         );
         let manager = AgentManager::new(
             (local, store, Arc::new(SystemClock)),
-            (&state.0, processes),
+            ((&state.0, &state.0), processes),
             shutdown,
         );
         let paths = IpcPaths::new(&state.0)?;

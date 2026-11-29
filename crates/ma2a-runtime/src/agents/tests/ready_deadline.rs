@@ -110,7 +110,7 @@ impl ReadyEnv {
         );
         let manager = AgentManager::new(
             (local, store.clone(), clock_dyn),
-            (&dir, processes.clone()),
+            ((&dir, &dir), processes.clone()),
             shutdown.clone(),
         );
         Ok(Self {

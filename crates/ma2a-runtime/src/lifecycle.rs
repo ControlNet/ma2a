@@ -258,7 +258,7 @@ fn service_host(
     handle.install_hosted(hosted.clone());
     let agents = crate::agents::AgentManager::new(
         (local, store.clone(), clock),
-        (canonical_state_dir, processes.clone()),
+        ((state_dir, canonical_state_dir), processes.clone()),
         cancellation.child_token(),
     );
     handle.install_agents(agents.clone());

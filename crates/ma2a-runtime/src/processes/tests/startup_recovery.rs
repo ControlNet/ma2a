@@ -162,7 +162,7 @@ async fn seed_unbound_agent_and_full_capacity(
             harness.store.clone(),
             std::sync::Arc::new(crate::clock::SystemClock),
         ),
-        (&harness.state.0, prior_manager),
+        ((&harness.state.0, &harness.state.0), prior_manager),
         prior_shutdown.clone(),
     );
     let spec = crate::agents::AgentSpec {
@@ -239,7 +239,7 @@ async fn startup_recovery_retries_created_row_after_transient_store_error() -> T
             harness.store.clone(),
             std::sync::Arc::new(crate::clock::SystemClock),
         ),
-        (&harness.state.0, manager.clone()),
+        ((&harness.state.0, &harness.state.0), manager.clone()),
         shutdown.clone(),
     );
 

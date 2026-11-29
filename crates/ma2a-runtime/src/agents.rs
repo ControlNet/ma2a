@@ -92,6 +92,7 @@ struct Inner {
     clock: Arc<dyn RuntimeClock>,
     processes: ProcessManager,
     dir: PathBuf,
+    blobs_dir: PathBuf,
     loopback: OnceLock<IpcPaths>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -109,10 +110,14 @@ struct Inner {
 pub(crate) struct AgentManager(Arc<Inner>);
 
 impl AgentManager {
-    /// Creates the manager for one canonical state directory.
+    /// Creates the manager for one state directory and its canonical path.
+    ///
+    /// Agent workspaces stay on `state_dir` so Windows processes do not receive a `\\?\`
+    /// verbatim prefix, while artifact blobs use `canonical_state_dir` so strict no-follow
+    /// walks succeed beneath a symlinked or junctioned parent directory.
     pub(crate) fn new(
         (local, store, clock): (EndpointId, StoreClient, Arc<dyn RuntimeClock>),
-        (state_dir, processes): (&Path, ProcessManager),
+        ((state_dir, canonical_state_dir), processes): ((&Path, &Path), ProcessManager),
         shutdown: CancellationToken,
     ) -> Self {
         Self(Arc::new(Inner {
@@ -121,6 +126,7 @@ impl AgentManager {
             clock,
             processes,
             dir: state_dir.join(AGENTS_DIR),
+            blobs_dir: canonical_state_dir.join(AGENTS_DIR).join("blobs"),
             loopback: OnceLock::new(),
             shutdown,
             tasks: TaskTracker::new(),
@@ -270,7 +276,7 @@ impl AgentManager {
 
     /// Returns the content-addressed artifact store.
     fn blobs(&self) -> PathBuf {
-        self.0.dir.join("blobs")
+        self.0.blobs_dir.clone()
     }
 }
 

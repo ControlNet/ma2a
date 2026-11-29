@@ -198,7 +198,7 @@ async fn slow_agent_startups_do_not_delay_cancellation_expiry() -> TestResult {
     );
     let manager = AgentManager::new(
         (local, store.clone(), clock),
-        (&dir, processes),
+        ((&dir, &dir), processes),
         shutdown.clone(),
     );
 
@@ -375,7 +375,7 @@ async fn eight_failing_predecessor_recoveries_do_not_starve_ninth_healthy_agent(
     );
     let manager = AgentManager::new(
         (local, store.clone(), clock),
-        (&dir, processes),
+        ((&dir, &dir), processes),
         shutdown.clone(),
     );
 
@@ -540,7 +540,7 @@ async fn ninth_healthy_agent_claims_slot_when_failing_supervisor_releases_permit
     );
     let manager = AgentManager::new(
         (local, store.clone(), clock),
-        (&dir, processes),
+        ((&dir, &dir), processes),
         shutdown.clone(),
     );
 
@@ -688,7 +688,7 @@ impl MaintainEnv {
         );
         let manager = AgentManager::new(
             (local, store.clone(), clock),
-            (&dir, processes.clone()),
+            ((&dir, &dir), processes.clone()),
             shutdown.clone(),
         );
         Ok(Self {
@@ -1440,7 +1440,7 @@ async fn ready_agent_closing_stdin_while_attached_is_terminated_and_replaced() -
             env.store.clone(),
             Arc::new(crate::clock::SystemClock),
         ),
-        (&env.dir, hosted_processes.clone()),
+        ((&env.dir, &env.dir), hosted_processes.clone()),
         env.shutdown.clone(),
     );
     let script = concat!(
