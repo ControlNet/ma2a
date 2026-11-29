@@ -18,7 +18,7 @@ const DEFAULT_PAGE: usize = 50;
 /// Largest page.
 const MAX_PAGE: usize = 100;
 /// Maximum serialized response bytes per page; at least one task is always returned.
-const MAX_RESPONSE_BYTES: usize = 1_048_576;
+pub(super) const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 /// What a listing keeps.
 struct Filter<'a> {
@@ -72,7 +72,8 @@ async fn all(served: Served<'_>) -> Result<Vec<Value>, Refusal> {
     Err(Refusal::named("internal"))
 }
 
-pub(super) async fn list(served: Served<'_>, params: &Value) -> Result<Value, RpcError> {
+#[cfg(test)]
+async fn list(served: Served<'_>, params: &Value) -> Result<Value, RpcError> {
     list_with_budget(served, params, (&Value::Null, MAX_RESPONSE_BYTES)).await
 }
 

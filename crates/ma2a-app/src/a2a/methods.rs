@@ -178,7 +178,7 @@ pub(super) async fn call(served: Served<'_>, request: &rpc::Request) -> Result<V
             }
             view::task(served, id, detail).await.map_err(refused)
         }
-        "ListTasks" => super::list::list(served, params).await,
+        "ListTasks" => super::list::list_for_request(served, &request.id, params).await,
         method if method.contains("PushNotificationConfig") => Err(RpcError::push_not_supported()),
         "GetExtendedAgentCard" => Err(RpcError::no_extended_card()),
         _ => Err(RpcError::method_not_found()),
