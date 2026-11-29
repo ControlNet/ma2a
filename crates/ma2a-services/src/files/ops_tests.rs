@@ -9,6 +9,7 @@ fn a_stopped_listing_ends_without_a_page() -> Result<(), Box<dyn std::error::Err
     let root = std::env::temp_dir().join(format!("ma2a-list-stop-{}", std::process::id()));
     let _stale = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("dir"))?;
+    let root = std::fs::canonicalize(&root)?;
     std::fs::write(root.join("dir/a"), b"a")?;
     let path = RemotePath::parse("docs:/dir")?;
 
@@ -29,6 +30,7 @@ fn a_stopped_recursive_removal_changes_nothing_more() -> Result<(), Box<dyn std:
     let root = std::env::temp_dir().join(format!("ma2a-stop-{}", std::process::id()));
     let _stale = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("tree/inner"))?;
+    let root = std::fs::canonicalize(&root)?;
     std::fs::write(root.join("tree/a"), b"a")?;
     std::fs::write(root.join("tree/inner/b"), b"b")?;
     let path = RemotePath::parse("docs:/tree")?;
@@ -62,6 +64,8 @@ fn a_recursive_removal_keeps_what_lies_too_deep() -> Result<(), Box<dyn std::err
     // and one at the bottom.
     let root = std::env::temp_dir().join(format!("ma2a-deep-{}", std::process::id()));
     let _stale = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+    let root = std::fs::canonicalize(&root)?;
     let deepest = (0..70).fold(root.join("tree"), |path, level| {
         path.join(level.to_string())
     });

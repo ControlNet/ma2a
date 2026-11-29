@@ -199,6 +199,8 @@ mod tests {
     #[test]
     fn a_root_inside_a_download_directory_is_refused() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = std::env::temp_dir().join(format!("ma2a-helper-root-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let scratch = std::fs::canonicalize(&scratch)?;
         let helpers = scratch.join(".MA2A-downloads");
         std::fs::create_dir_all(helpers.join("nested"))?;
         for root in [helpers.clone(), helpers.join("nested")] {
@@ -219,6 +221,8 @@ mod tests {
     fn a_swapped_ancestor_never_redirects_a_held_operation()
     -> Result<(), Box<dyn std::error::Error>> {
         let scratch = std::env::temp_dir().join(format!("ma2a-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let scratch = std::fs::canonicalize(&scratch)?;
         let (root, outside) = (scratch.join("root"), scratch.join("outside"));
         std::fs::create_dir_all(root.join("docs"))?;
         std::fs::create_dir_all(&outside)?;

@@ -30,6 +30,7 @@ mod unix {
         let root =
             std::env::temp_dir().join(format!("ma2a-commit-ro-{:016x}", u64::from_le_bytes(nonce)));
         fs::create_dir(&root)?;
+        let root = fs::canonicalize(&root)?;
         let _guard = DirGuard(root.clone());
 
         for (index, mode) in [WriteMode::Replace, WriteMode::CreateNew]
