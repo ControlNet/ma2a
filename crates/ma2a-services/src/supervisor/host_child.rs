@@ -84,25 +84,40 @@ async fn await_go(
 
 async fn spawn(shared: &Arc<Shared>) -> Option<(Spawned, LogPumps)> {
     let spec = shared.start.spec();
-    let spawned = spec
+    let command = spec
         .program()
         .ok_or(ServiceError::SpawnFailed)
-        .and_then(|program| process::command(program, spec))
-        .and_then(|mut command| {
-            command
-                .stdin(if shared.start.stdin() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            command.spawn().map_err(|_| ServiceError::SpawnFailed)
-        });
-    let Ok(mut child) = spawned else {
+        .and_then(|program| process::command(program, spec));
+    let Ok(mut command) = command else {
         shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
         return None;
     };
+    command.stdin(if shared.start.stdin() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    #[cfg(windows)]
+    let (stdout, stderr) = {
+        let Ok((out_read, out_write)) = pipe_windows::output_pipe().await else {
+            shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
+            return None;
+        };
+        let Ok((err_read, err_write)) = pipe_windows::output_pipe().await else {
+            shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
+            return None;
+        };
+        command.stdout(out_write).stderr(err_write);
+        (Some(out_read), Some(err_read))
+    };
+    #[cfg(not(windows))]
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let Ok(mut child) = command.spawn() else {
+        shared.record(SupervisorStatus::SpawnFailed(now_ms())).await;
+        return None;
+    };
+    drop(command);
+    #[cfg(not(windows))]
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     if let Some(stdin) = child.stdin.take()
         && let Ok(mut slot) = shared.stdin.try_lock()
@@ -250,6 +265,9 @@ mod incomplete_tests;
 #[cfg(all(test, unix))]
 #[path = "host_child_log_tests.rs"]
 mod log_tests;
+#[cfg(windows)]
+#[path = "host_child_pipe_windows.rs"]
+mod pipe_windows;
 #[cfg(test)]
 #[path = "host_child_pump_tests.rs"]
 mod pump_tests;

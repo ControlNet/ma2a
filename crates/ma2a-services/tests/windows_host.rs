@@ -4,14 +4,19 @@
 #[path = "support/host.rs"]
 mod support;
 
-use std::time::Duration;
+use std::{
+    process::Command,
+    sync::mpsc as std_mpsc,
+    time::{Duration, Instant},
+};
 
 use ma2a_core::service::{
     Channel as DataChannel, FrameKind, LogFrom, ProcessId, ProcessSpec, ProcessStart, ServiceError,
+    Termination,
 };
 use ma2a_services::supervisor::{
-    Channel, Credentials, GO_DEADLINE, Launch, SupervisorAddress, SupervisorRequest, launch::ready,
-    supervise,
+    Channel, Credentials, EndCause, GO_DEADLINE, Launch, SupervisorAddress, SupervisorRequest,
+    SupervisorStatus, launch::ready, log, log_directory, status, supervise,
 };
 use support::{TempRoot, TestResult};
 
@@ -88,5 +93,167 @@ async fn stdin_the_child_closed_is_refused_not_reported_written() -> TestResult 
     let (mut ended, _ended) = open(&launch, SupervisorRequest::Terminate(0)).await?;
     assert_eq!(ended.expect().await?.kind(), FrameKind::Outcome);
     tokio::time::timeout(GO_DEADLINE + Duration::from_secs(20), task).await???;
+    Ok(())
+}
+
+struct KillPidOnDrop(Option<u32>);
+
+impl Drop for KillPidOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _killed = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> TestResult<bool> {
+    let status = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "exit ([int](-not [bool](Get-Process -Id {pid} -ErrorAction SilentlyContinue)))"
+            ),
+        ])
+        .status()?;
+    Ok(status.success())
+}
+
+fn parse_descendant_pid(bytes: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("DESC="))
+        .and_then(|pid| pid.parse().ok())
+}
+
+async fn attach_until_ended(launch: &Launch) -> TestResult<(u32, SupervisorStatus)> {
+    let (mut go, go_writer) = open(launch, SupervisorRequest::Go).await?;
+    assert_eq!(go.expect().await?.kind(), FrameKind::Outcome);
+    drop((go, go_writer));
+    let (mut attach, attach_writer) =
+        open(launch, SupervisorRequest::Attach(LogFrom::Start, false)).await?;
+    assert_eq!(attach.expect().await?.kind(), FrameKind::Accept);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let final_status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = attach.expect().await?;
+            match frame.kind() {
+                FrameKind::Data => match frame.data()? {
+                    (DataChannel::Output, bytes) => stdout.extend_from_slice(bytes),
+                    (DataChannel::Error, bytes) => stderr.extend_from_slice(bytes),
+                    _ => {}
+                },
+                FrameKind::Outcome => {
+                    return TestResult::Ok(SupervisorStatus::from_bytes(frame.payload())?);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    drop((attach, attach_writer));
+    let pid = parse_descendant_pid(&stdout)
+        .ok_or_else(|| format!("missing descendant pid in stdout: {stdout:?}"))?;
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("err-before-exit"),
+        "missing stderr output: {stderr:?}"
+    );
+    Ok((pid, final_status))
+}
+
+#[test]
+fn supervisor_exits_within_drain_and_linger_while_descendant_holds_output_pipes() -> TestResult {
+    // Given: a short-lived child that starts an idle background descendant inheriting stdout and
+    // stderr, writes to both, and exits 0.
+    let script = "$psi = New-Object System.Diagnostics.ProcessStartInfo; \
+        $psi.FileName = 'powershell.exe'; \
+        $psi.Arguments = '-NoProfile -Command Start-Sleep 60'; \
+        $psi.UseShellExecute = $false; \
+        $p = [System.Diagnostics.Process]::Start($psi); \
+        [Console]::Out.WriteLine(\"DESC=$($p.Id)\"); [Console]::Out.Flush(); \
+        [Console]::Error.WriteLine('err-before-exit'); [Console]::Error.Flush()";
+    let root = TempRoot::new("win-descendant-pipes")?;
+    let spec = ProcessSpec::new(
+        Some("powershell".to_owned()),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ],
+        None,
+    )?;
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret)?;
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)?;
+    let launch = Launch {
+        credentials: Credentials::new(ProcessId::random()?, secret),
+        directory: root.path().join("process"),
+        address: SupervisorAddress::new(format!("ma2a-test-{:016x}", u64::from_le_bytes(nonce))),
+        start: ProcessStart::new(spec, false, 1_048_576)?,
+    };
+
+    // Run supervise inside its own Tokio runtime on a dedicated thread, mirroring the real
+    // `ma2a __process-supervisor` process whose runtime Drop waits for blocking-pool tasks.
+    let supervisor_launch = launch.clone();
+    let (done_tx, done_rx) = std_mpsc::channel::<std::io::Result<()>>();
+    let supervisor_thread = std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                let outcome = runtime.block_on(supervise(supervisor_launch));
+                drop(runtime);
+                outcome
+            });
+        let _sent = done_tx.send(result);
+    });
+
+    // When: the daemon starts the child, reads the descendant PID, and disconnects once the
+    // child's terminal status is reported.
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut guard = KillPidOnDrop(None);
+    let (descendant_pid, recorded_after_attach) =
+        client_rt.block_on(attach_until_ended(&launch))?;
+    guard.0 = Some(descendant_pid);
+    drop(client_rt);
+
+    // Then: terminal status was recorded and the supervisor runtime shuts down within the drain
+    // and linger bounds while the idle descendant is still alive.
+    assert!(
+        matches!(
+            recorded_after_attach,
+            SupervisorStatus::Ended(Termination::Exited(0), EndCause::Exited, _)
+        ),
+        "unexpected final status: {recorded_after_attach:?}"
+    );
+    assert_eq!(
+        status::read(&launch.directory)?,
+        Some(recorded_after_attach)
+    );
+    let shutdown_start = Instant::now();
+    let shutdown_result = done_rx.recv_timeout(Duration::from_secs(15)).map_err(|_| {
+        format!(
+            "supervisor runtime hung for {:?} while descendant {descendant_pid} held output pipes",
+            shutdown_start.elapsed()
+        )
+    })?;
+    shutdown_result?;
+    assert!(
+        process_alive(descendant_pid)?,
+        "descendant {descendant_pid} should still be alive when supervisor exits"
+    );
+    let logged = log::read(&log_directory(&launch.directory), 0, 4_096)?;
+    assert!(!logged.records.is_empty());
+    drop(guard);
+    supervisor_thread
+        .join()
+        .map_err(|_| "supervisor thread panicked")?;
     Ok(())
 }
