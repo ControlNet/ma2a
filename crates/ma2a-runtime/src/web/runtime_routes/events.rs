@@ -3,7 +3,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse as _, Response, Sse, sse::Event, sse::KeepAlive},
+    response::{IntoResponse as _, Response, Sse, sse::Event},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -96,14 +96,13 @@ pub(crate) async fn events(
     } else {
         let _result = sender.try_send(Ok(resync_event(baseline.revision)));
     }
-    Sse::new(ReceiverStream::new(receiver))
-        .keep_alive(KeepAlive::new().interval(HEARTBEAT_INTERVAL))
-        .into_response()
+    Sse::new(ReceiverStream::new(receiver)).into_response()
 }
 
 impl EventProducer {
     async fn run(mut self) {
         let mut interval = poll_interval();
+        let mut last_frame = tokio::time::Instant::now();
         loop {
             if !wait_for_poll(&self.sender, &mut interval).await {
                 return;
@@ -118,7 +117,13 @@ impl EventProducer {
                     return;
                 }
             };
+            let changed = self.cursor.classify(&current) != SnapshotChange::Unchanged;
             if !self.cursor.emit(&self.sender, &current) {
+                return;
+            }
+            if changed {
+                last_frame = tokio::time::Instant::now();
+            } else if !emit_heartbeat_if_due(&self.sender, &mut last_frame) {
                 return;
             }
         }
@@ -188,6 +193,24 @@ pub(super) async fn wait_for_poll(
     }
 }
 
+pub(super) fn emit_heartbeat_if_due(
+    sender: &mpsc::Sender<Result<Event, Infallible>>,
+    last_frame: &mut tokio::time::Instant,
+) -> bool {
+    if last_frame.elapsed() < HEARTBEAT_INTERVAL || sender.capacity() < EVENT_CHANNEL_CAPACITY {
+        return true;
+    }
+    if sender.try_send(Ok(heartbeat_event())).is_err() {
+        return false;
+    }
+    *last_frame = tokio::time::Instant::now();
+    true
+}
+
+fn heartbeat_event() -> Event {
+    Event::default().event("heartbeat").data("{}")
+}
+
 fn resync_event(revision: u64) -> Event {
     Event::default()
         .event("resync-required")
@@ -245,6 +268,9 @@ mod control_round_tests;
 #[cfg(test)]
 #[path = "events_control_test.rs"]
 mod control_tests;
+#[cfg(test)]
+#[path = "events_heartbeat_test.rs"]
+mod heartbeat_tests;
 #[cfg(test)]
 #[path = "events_periodic_test.rs"]
 mod periodic_tests;

@@ -89,12 +89,13 @@ describe("runtime controller subscription opening deadline", () => {
     await openController.start()
     openScheduler.advance(STREAM_OPEN_DEADLINE_MS - 1)
     openGiven.callbacks[0]?.onOpen()
-    expect(openScheduler.pending()).toBe(0)
+    expect(openScheduler.pending()).toBe(1)
     openScheduler.advance(STREAM_OPEN_DEADLINE_MS * 2)
     await flushRecovery()
     expect(openReads).toBe(1)
     expect(openGiven.closed()).toBe(0)
     openController.stop()
+    expect(openScheduler.pending()).toBe(0)
 
     // Replacement resets the deadline for the new subscription.
     const replaceScheduler = new ManualScheduler()

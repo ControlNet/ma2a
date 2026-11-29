@@ -36,6 +36,7 @@ export type { RuntimeRetryScheduler }
  */
 export const UNCERTAIN_GRACE_MS = 400
 export const STREAM_OPEN_DEADLINE_MS = 10_000
+export const STREAM_LIVENESS_DEADLINE_MS = 45_000
 
 export class RuntimeController {
   private readonly coordinator: RuntimeStateCoordinator
@@ -182,6 +183,13 @@ export class RuntimeController {
       this.scheduleRetry()
       this.retries.armGrace(UNCERTAIN_GRACE_MS)
     }
+    const armLiveness = (): void => {
+      if (isActive()) {
+        this.retries.armDeadline(STREAM_LIVENESS_DEADLINE_MS, () => {
+          if (opened && isActive()) resync()
+        })
+      }
+    }
     this.closeEvents = this.client.subscribe(
       snapshot.revision,
       stamped.bootId,
@@ -189,6 +197,15 @@ export class RuntimeController {
         onOpen: guard(() => {
           opened = true
           this.retries.markStreamOpen()
+          armLiveness()
+        }),
+        onHeartbeat: guard(() => {
+          if (!opened) {
+            opened = true
+            this.retries.markStreamOpen()
+          }
+          this.retries.markStreamUsable()
+          armLiveness()
         }),
         onEvent: guard(() => {
           this.retries.markStreamUsable()
@@ -203,7 +220,7 @@ export class RuntimeController {
       snapshot.view_sequence,
     )
     if (!opened && isActive()) {
-      this.retries.armOpen(STREAM_OPEN_DEADLINE_MS, () => {
+      this.retries.armDeadline(STREAM_OPEN_DEADLINE_MS, () => {
         if (!opened && isActive()) refuse()
       })
     }

@@ -2,10 +2,7 @@ use std::{convert::Infallible, fmt::Write as _};
 
 use axum::{
     body::to_bytes,
-    response::{
-        IntoResponse as _, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse as _, Sse, sse::Event},
 };
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
@@ -121,22 +118,36 @@ async fn queue_overflow_reserves_terminal_resync_event() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn heartbeat_is_an_unrevisioned_sse_comment() {
+async fn heartbeat_is_an_unrevisioned_named_sse_event_and_does_not_pile_up() {
     // Given
-    let (_sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(1);
-    let response = Sse::new(ReceiverStream::new(receiver))
-        .keep_alive(KeepAlive::new().interval(HEARTBEAT_INTERVAL))
-        .into_response();
+    let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(EVENT_CHANNEL_CAPACITY);
+    let mut last_frame = tokio::time::Instant::now();
+    let response = Sse::new(ReceiverStream::new(receiver)).into_response();
     let mut body = response.into_body().into_data_stream();
 
-    // When
+    // When: before the interval nothing is queued; at the interval one heartbeat is queued,
+    // and further ticks do not pile up while that frame is still unread.
+    tokio::time::advance(HEARTBEAT_INTERVAL - std::time::Duration::from_secs(1)).await;
+    assert!(emit_heartbeat_if_due(&sender, &mut last_frame));
+    assert_eq!(sender.capacity(), EVENT_CHANNEL_CAPACITY);
+
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(emit_heartbeat_if_due(&sender, &mut last_frame));
+    assert_eq!(sender.capacity(), EVENT_CHANNEL_CAPACITY - 1);
+
     tokio::time::advance(HEARTBEAT_INTERVAL).await;
+    assert!(emit_heartbeat_if_due(&sender, &mut last_frame));
+    assert_eq!(sender.capacity(), EVENT_CHANNEL_CAPACITY - 1);
+
     let frame = body.next().await;
 
     // Then
     let frame = frame.transpose();
     assert!(frame.is_ok(), "heartbeat body must serialize");
-    assert_eq!(frame.unwrap_or(None), Some(":\n\n".into()));
+    assert_eq!(
+        frame.unwrap_or(None),
+        Some("event: heartbeat\ndata: {}\n\n".into())
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -19,7 +19,7 @@ pub(super) use hosted::hosted_services;
 #[cfg(test)]
 use events::{
     EVENT_CHANNEL_CAPACITY, EventCursor, HEARTBEAT_INTERVAL, POLL_INTERVAL, SnapshotChange,
-    wait_for_poll,
+    emit_heartbeat_if_due, wait_for_poll,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

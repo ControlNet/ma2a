@@ -5,6 +5,7 @@ import type { SpaceDetails } from "./api/codec"
 import { DEFAULT_BOOT_ID, stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
 import {
   RuntimeController,
+  STREAM_LIVENESS_DEADLINE_MS,
   STREAM_OPEN_DEADLINE_MS,
   UNCERTAIN_GRACE_MS,
 } from "./runtime-controller"
@@ -18,7 +19,10 @@ import {
 
 function retryDelays(scheduler: ManualScheduler): number[] {
   return scheduler.delays.filter(
-    (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+    (delay) =>
+      delay !== UNCERTAIN_GRACE_MS &&
+      delay !== STREAM_OPEN_DEADLINE_MS &&
+      delay !== STREAM_LIVENESS_DEADLINE_MS,
   )
 }
 

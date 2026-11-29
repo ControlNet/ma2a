@@ -71,6 +71,8 @@ export type RuntimeApiPaths = {
 export type RuntimeEventCallbacks = {
   /** The stream is open: the Runtime accepted it. */
   readonly onOpen: () => void
+  /** The Runtime confirmed the idle stream is still authenticated and current. */
+  readonly onHeartbeat?: () => void
   readonly onEvent: (event: RuntimeEvent) => void
   readonly onResyncRequired: () => void
   readonly onDisconnect: () => void
@@ -148,6 +150,10 @@ export function createRuntimeApiClient(
       source.addEventListener("open", () => {
         if (closed) return
         callbacks.onOpen()
+      })
+      source.addEventListener("heartbeat", () => {
+        if (closed) return
+        callbacks.onHeartbeat?.()
       })
       source.addEventListener("message", (message) => {
         if (closed) return

@@ -5,6 +5,7 @@ import type { SpaceDetails } from "./api/codec"
 import { DEFAULT_BOOT_ID, stampedRuntimeSnapshot as runtimeSnapshot } from "./api/test-fixtures"
 import {
   RuntimeController,
+  STREAM_LIVENESS_DEADLINE_MS,
   STREAM_OPEN_DEADLINE_MS,
   UNCERTAIN_GRACE_MS,
 } from "./runtime-controller"
@@ -12,7 +13,10 @@ import { fakeClient, flushRecovery, ManualScheduler } from "./test/runtime-contr
 
 function retryDelays(scheduler: ManualScheduler): number[] {
   return scheduler.delays.filter(
-    (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+    (delay) =>
+      delay !== UNCERTAIN_GRACE_MS &&
+      delay !== STREAM_OPEN_DEADLINE_MS &&
+      delay !== STREAM_LIVENESS_DEADLINE_MS,
   )
 }
 
@@ -140,7 +144,7 @@ describe("runtime controller resync backoff", () => {
     expect(scheduler.pending()).toBe(1)
 
     given.callbacks.at(-1)?.onOpen()
-    expect(scheduler.pending()).toBe(0)
+    expect(scheduler.pending()).toBe(1)
     given.callbacks.at(-1)?.onResyncRequired()
     await flushRecovery()
     expect(retryDelays(scheduler).at(-1)).toBe(250)

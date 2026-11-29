@@ -19,7 +19,7 @@ export const browserRetryScheduler: RuntimeRetryScheduler = {
 export class RetryBackoff {
   private cancelTimer: (() => void) | undefined
   private cancelGrace: (() => void) | undefined
-  private cancelOpen: (() => void) | undefined
+  private cancelDeadline: (() => void) | undefined
   private graceArmed = false
   private graceExpired = false
   private retryAttempt = 0
@@ -60,35 +60,35 @@ export class RetryBackoff {
   cancelAll(): void {
     this.cancel()
     this.clearGrace()
-    this.clearOpen()
+    this.clearDeadline()
   }
 
-  armOpen(delayMs: number, task: () => void): void {
-    this.clearOpen()
-    this.cancelOpen = this.scheduler.schedule(delayMs, () => {
-      this.cancelOpen = undefined
+  armDeadline(delayMs: number, task: () => void): void {
+    this.clearDeadline()
+    this.cancelDeadline = this.scheduler.schedule(delayMs, () => {
+      this.cancelDeadline = undefined
       task()
     })
   }
 
-  clearOpen(): void {
-    this.cancelOpen?.()
-    this.cancelOpen = undefined
+  clearDeadline(): void {
+    this.cancelDeadline?.()
+    this.cancelDeadline = undefined
   }
 
   markStreamOpen(): void {
-    this.clearOpen()
+    this.clearDeadline()
     this.retryAttempt = 0
     this.streamOpenedAt = this.scheduler.now()
   }
 
   markStreamUsable(): void {
-    this.clearOpen()
+    this.clearDeadline()
     this.resyncStreak = 0
   }
 
   markStreamClosed(): void {
-    this.clearOpen()
+    this.clearDeadline()
     if (
       this.streamOpenedAt !== undefined &&
       this.scheduler.now() - this.streamOpenedAt >= STREAM_STABLE_MS

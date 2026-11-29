@@ -13,6 +13,7 @@ import {
 } from "./api/test-fixtures"
 import {
   RuntimeController,
+  STREAM_LIVENESS_DEADLINE_MS,
   STREAM_OPEN_DEADLINE_MS,
   UNCERTAIN_GRACE_MS,
 } from "./runtime-controller"
@@ -92,7 +93,10 @@ test("ignores late callbacks from a closed subscription while in offline backoff
   expect(reads).toBe(3)
   expect(
     scheduler.delays.filter(
-      (delay) => delay !== UNCERTAIN_GRACE_MS && delay !== STREAM_OPEN_DEADLINE_MS,
+      (delay) =>
+        delay !== UNCERTAIN_GRACE_MS &&
+        delay !== STREAM_OPEN_DEADLINE_MS &&
+        delay !== STREAM_LIVENESS_DEADLINE_MS,
     ),
   ).toEqual([250, 1_000])
   expect(errors).toHaveLength(2)
