@@ -6,6 +6,7 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
 archive_directory=$(cd "$(dirname "$1")" && pwd)
 archive="$archive_directory/$(basename "$1")"
 target=$2
@@ -21,7 +22,7 @@ wrong_login_body="$workspace/wrong-login.json"
 login_response="$workspace/login-response.json"
 csrf_config="$workspace/csrf.curl"
 cleanup() {
-  if [[ -n "${binary:-}" && -x "${binary:-}" ]]; then
+  if [[ -n "${binary:-}" && ( "$target" == *-pc-windows-msvc || -x "${binary:-}" ) ]]; then
     "$binary" --state-dir "$state_dir" stop >/dev/null 2>&1 || true
   fi
   rm -rf "$workspace"
@@ -127,10 +128,10 @@ while [[ ${#asset_queue[@]} -gt 0 ]]; do
   references="$workspace/references"
   : > "$references"
   case "$current" in
-    *.html) ./scripts/extract-runtime-references.pl html "$local_asset" > "$references" ;;
-    *.svg) ./scripts/extract-runtime-references.pl svg "$local_asset" > "$references" ;;
-    *.css) ./scripts/extract-runtime-references.pl css "$local_asset" > "$references" ;;
-    *.js) ./scripts/extract-runtime-references.pl js "$local_asset" > "$references" ;;
+    *.html) "$script_dir/extract-runtime-references.pl" html "$local_asset" > "$references" ;;
+    *.svg) "$script_dir/extract-runtime-references.pl" svg "$local_asset" > "$references" ;;
+    *.css) "$script_dir/extract-runtime-references.pl" css "$local_asset" > "$references" ;;
+    *.js) "$script_dir/extract-runtime-references.pl" js "$local_asset" > "$references" ;;
   esac
   while IFS=$'\t' read -r reference_kind reference; do
     reference=${reference%$'\r'}

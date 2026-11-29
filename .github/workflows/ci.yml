@@ -129,6 +129,8 @@ jobs:
         run: ./scripts/test-license-report.sh
       - name: Check architecture probe script
         run: ./scripts/test-probe-targets.sh
+      - name: Check release smoke script
+        run: ./scripts/test-smoke-release.sh
 
   architecture-probe:
     timeout-minutes: 60
