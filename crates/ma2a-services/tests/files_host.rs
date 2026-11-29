@@ -413,6 +413,29 @@ async fn a_recursive_removal_keeps_a_downloads_progress() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_recursive_removal_deletes_hundreds_of_files() -> TestResult {
+    let root = TempRoot::new("files-many-entries")?;
+    let tree = root.path().join("many");
+    fs::create_dir_all(tree.join("nested"))?;
+    for index in 0..600 {
+        fs::write(tree.join(format!("entry-{index:04}")), b"")?;
+    }
+    for index in 0..200 {
+        fs::write(tree.join("nested").join(format!("sub-{index:04}")), b"")?;
+    }
+
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/many")?, true),
+        None,
+    )
+    .await?;
+    assert_eq!(outcome(&frames)?, Ok(FilesResult::Done));
+    assert!(!tree.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_listing_leaves_out_children_deeper_than_a_path_can_reach() -> TestResult {
     // Given: a directory at the deepest level a path names, holding one file.
     let root = TempRoot::new("deepest")?;

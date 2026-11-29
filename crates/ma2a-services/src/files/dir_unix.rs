@@ -28,6 +28,9 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
+type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
+
 /// One open directory inside an exported root, and its logical path for journaling.
 #[derive(Clone, Debug)]
 pub(crate) struct Directory {
@@ -134,43 +137,80 @@ impl Directory {
         name: &str,
         (stop, depth): (&Stop, usize),
     ) -> Result<(), ServiceError> {
+        self.remove_tree_with(
+            name,
+            ((stop, depth), &|dir, visit| dir.for_each_name(visit)),
+        )
+    }
+
+    fn remove_tree_with(
+        &self,
+        name: &str,
+        ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
+    ) -> Result<(), ServiceError> {
         let directory = self.child(name)?;
-        // Entries are removed while the directory is read, so memory stays bounded.
-        for child in fs_error::map(at::Dir::read_from(&*directory.fd).map_err(io))? {
+        // Repeat passes while a pass removes at least one entry: filesystems whose directory
+        // cookies shift on unlink (APFS, FAT, some FUSE mounts) can skip entries in a single pass.
+        loop {
             if stop.is_set() {
                 return Err(ServiceError::Cancelled);
             }
-            let child = fs_error::map(child.map_err(io))?;
-            let bytes = child.file_name().to_bytes();
-            // A non-UTF-8 name cannot be addressed remotely; it keeps the directory non-empty.
-            let Some(child) = OsStr::from_bytes(bytes).to_str() else {
-                continue;
-            };
-            if child == "." || child == ".." || is_private_directory(OsStr::new(child)) {
-                continue;
-            }
-            match directory.entry(child)? {
-                // A subdirectory left non-empty by a kept download does not stop its siblings.
-                Some(entry) if entry.kind == FileKind::Directory => {
-                    let Some(below) = depth.checked_sub(1) else {
-                        continue;
-                    };
-                    match directory.remove_tree(child, (stop, below)) {
-                        Err(ServiceError::NotEmpty) => {}
-                        removed => removed?,
+            let mut removed_any = false;
+            let mut outcome = Ok(());
+            // Entries are removed while the directory is read, so memory stays bounded.
+            fs_error::map(list(&directory, &mut |child| {
+                if stop.is_set() {
+                    outcome = Err(ServiceError::Cancelled);
+                    return ControlFlow::Break(());
+                }
+                // A non-UTF-8 name cannot be addressed remotely; it keeps the directory non-empty.
+                let Some(child) = child else {
+                    return ControlFlow::Continue(());
+                };
+                if child == "." || child == ".." || is_private_directory(OsStr::new(child)) {
+                    return ControlFlow::Continue(());
+                }
+                let entry_result = match directory.entry(child) {
+                    // A subdirectory left non-empty by a kept download does not stop its siblings.
+                    Ok(Some(entry)) if entry.kind == FileKind::Directory => {
+                        let Some(below) = depth.checked_sub(1) else {
+                            return ControlFlow::Continue(());
+                        };
+                        match directory.remove_tree_with(child, ((stop, below), list)) {
+                            Ok(()) => {
+                                removed_any = true;
+                                Ok(())
+                            }
+                            Err(ServiceError::NotEmpty) => Ok(()),
+                            Err(error) => Err(error),
+                        }
                     }
+                    Ok(Some(_)) => {
+                        let removed = fs_error::map(directory.remove_file(child));
+                        if removed.is_ok() {
+                            removed_any = true;
+                            stop.step(child);
+                        }
+                        removed
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = entry_result {
+                    outcome = Err(error);
+                    return ControlFlow::Break(());
                 }
-                Some(_) => {
-                    fs_error::map(directory.remove_file(child))?;
-                    stop.step(child);
-                }
-                None => {}
+                ControlFlow::Continue(())
+            }))?;
+            outcome?;
+            if stop.is_set() {
+                return Err(ServiceError::Cancelled);
+            }
+            match fs_error::map(self.remove_dir(name)) {
+                Err(ServiceError::NotEmpty) if removed_any => {}
+                result => return result,
             }
         }
-        if stop.is_set() {
-            return Err(ServiceError::Cancelled);
-        }
-        fs_error::map(self.remove_dir(name))
     }
 
     /// Renames `from` in this directory to `to`, replacing an existing destination.
@@ -234,6 +274,10 @@ impl Directory {
         let _synced = at::fsync(&*self.fd);
     }
 }
+
+#[cfg(test)]
+#[path = "dir_unix_tests.rs"]
+mod tests;
 
 /// Converts `stat` fields whose widths differ between Unix targets.
 fn entry(stat: &at::Stat) -> Entry {

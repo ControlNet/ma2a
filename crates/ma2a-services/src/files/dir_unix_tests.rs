@@ -1,0 +1,137 @@
+//! Tests for the Files service's directory handles on Unix.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+};
+
+use ma2a_core::service::ServiceError;
+
+use super::Directory;
+use crate::files::stop::Stop;
+
+fn skip_odd_on_first_pass(
+    passes: &RefCell<HashMap<PathBuf, usize>>,
+    dir: &Directory,
+    visit: &mut dyn FnMut(Option<&str>) -> ControlFlow<()>,
+) -> std::io::Result<()> {
+    let pass = {
+        let mut passes = passes.borrow_mut();
+        let entry = passes.entry(dir.path().to_path_buf()).or_insert(0);
+        let current = *entry;
+        *entry += 1;
+        current
+    };
+    let mut names = Vec::new();
+    dir.for_each_name(|name| {
+        names.push(name.map(str::to_owned));
+        ControlFlow::Continue(())
+    })?;
+    names.sort();
+    for (index, name) in names.iter().enumerate() {
+        if pass == 0 && index % 2 == 1 {
+            continue;
+        }
+        if visit(name.as_deref()).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn temp_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("ma2a-files-{label}-{}", std::process::id()));
+    let _stale = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    Ok(base)
+}
+
+type SkipRun = (Result<(), ServiceError>, HashMap<PathBuf, usize>);
+
+fn remove_with_skips(
+    root: &Path,
+    name: &str,
+    depth: usize,
+) -> Result<SkipRun, Box<dyn std::error::Error>> {
+    let dir = Directory::open_root(root)?;
+    let passes = RefCell::new(HashMap::new());
+    let result = dir.remove_tree_with(
+        name,
+        ((&Stop::default(), depth), &|d, visit| {
+            skip_odd_on_first_pass(&passes, d, visit)
+        }),
+    );
+    Ok((result, passes.into_inner()))
+}
+
+#[test]
+fn remove_tree_clears_entries_skipped_during_enumeration() -> Result<(), Box<dyn std::error::Error>>
+{
+    let base = temp_root("unix-skip")?;
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("sub"))?;
+    for name in ["a", "b", "c", "d"] {
+        fs::write(tree.join(name), b"x")?;
+    }
+    for name in ["s0", "s1", "s2", "s3"] {
+        fs::write(tree.join("sub").join(name), b"y")?;
+    }
+
+    let (result, passes) = remove_with_skips(&base, "tree", 8)?;
+    assert_eq!(result, Ok(()));
+    assert!(!tree.exists());
+    let key = Directory::open_root(&base)?.path().join("tree");
+    assert_eq!(passes.get(&key), Some(&2));
+    assert_eq!(passes.get(&key.join("sub")), Some(&2));
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn remove_tree_terminates_when_kept_entries_remain_after_skips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = temp_root("unix-skip-kept")?;
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join(".ma2a-downloads"))?;
+    fs::write(tree.join(".ma2a-downloads/part"), b"p")?;
+    for name in ["f0", "f1", "f2", "f3"] {
+        fs::write(tree.join(name), b"x")?;
+    }
+
+    let (result, passes) = remove_with_skips(&base, "tree", 8)?;
+    assert_eq!(result, Err(ServiceError::NotEmpty));
+    let key = Directory::open_root(&base)?.path().join("tree");
+    assert_eq!(passes.get(&key), Some(&3));
+    for name in ["f0", "f1", "f2", "f3"] {
+        assert!(!tree.join(name).exists(), "{name} should be removed");
+    }
+    assert!(tree.join(".ma2a-downloads/part").exists());
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[test]
+fn remove_tree_terminates_at_depth_limit_after_skips() -> Result<(), Box<dyn std::error::Error>> {
+    let base = temp_root("unix-skip-depth")?;
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("deep"))?;
+    fs::write(tree.join("deep/far"), b"d")?;
+    fs::write(tree.join("f0"), b"0")?;
+    fs::write(tree.join("f1"), b"1")?;
+
+    let (result, passes) = remove_with_skips(&base, "tree", 0)?;
+    assert_eq!(result, Err(ServiceError::NotEmpty));
+    let key = Directory::open_root(&base)?.path().join("tree");
+    assert_eq!(passes.get(&key), Some(&3));
+    assert!(!tree.join("f0").exists());
+    assert!(!tree.join("f1").exists());
+    assert!(tree.join("deep/far").exists());
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}

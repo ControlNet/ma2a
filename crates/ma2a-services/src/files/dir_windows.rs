@@ -24,6 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use super::{entry::Entry, stop::Stop};
 use crate::{client::resume::is_private_directory, fs_error};
 
+type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
+type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
+
 /// One pinned directory inside an exported root.
 #[derive(Clone, Debug)]
 pub(crate) struct Directory {
@@ -156,45 +159,86 @@ impl Directory {
         name: &str,
         (stop, depth): (&Stop, usize),
     ) -> Result<(), ServiceError> {
-        // Refuses a reparse point, and pins the directory while its entries are removed.
-        let directory = self.child(name)?;
-        for child in fs_error::map(fs::read_dir(&directory.path))? {
+        self.remove_tree_with(
+            name,
+            ((stop, depth), &|dir, visit| dir.for_each_name(visit)),
+        )
+    }
+
+    fn remove_tree_with(
+        &self,
+        name: &str,
+        ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
+    ) -> Result<(), ServiceError> {
+        // Repeat passes while a pass removes at least one entry: non-NTFS volumes whose
+        // enumeration cookies shift on unlink can skip entries in a single pass.
+        loop {
             if stop.is_set() {
                 return Err(ServiceError::Cancelled);
             }
-            let child = fs_error::map(child)?.file_name();
-            // A name that is not valid Unicode cannot be addressed remotely; it keeps the
-            // directory non-empty, as on Unix.
-            let Some(child) = child.to_str() else {
-                continue;
-            };
-            if is_private_directory(std::ffi::OsStr::new(child)) {
-                continue;
-            }
-            match directory.entry(child)? {
-                // A subdirectory left non-empty by a kept download does not stop its siblings.
-                Some(entry) if entry.kind == FileKind::Directory => {
-                    let Some(below) = depth.checked_sub(1) else {
-                        continue;
-                    };
-                    match directory.remove_tree(child, (stop, below)) {
-                        Err(ServiceError::NotEmpty) => {}
-                        removed => removed?,
+            // Refuses a reparse point, and pins the directory while its entries are removed.
+            let directory = self.child(name)?;
+            let mut removed_any = false;
+            let mut outcome = Ok(());
+            fs_error::map(list(&directory, &mut |child| {
+                if stop.is_set() {
+                    outcome = Err(ServiceError::Cancelled);
+                    return ControlFlow::Break(());
+                }
+                // A name that is not valid Unicode cannot be addressed remotely; it keeps the
+                // directory non-empty, as on Unix.
+                let Some(child) = child else {
+                    return ControlFlow::Continue(());
+                };
+                if child == "."
+                    || child == ".."
+                    || is_private_directory(std::ffi::OsStr::new(child))
+                {
+                    return ControlFlow::Continue(());
+                }
+                let entry_result = match directory.entry(child) {
+                    // A subdirectory left non-empty by a kept download does not stop its siblings.
+                    Ok(Some(entry)) if entry.kind == FileKind::Directory => {
+                        let Some(below) = depth.checked_sub(1) else {
+                            return ControlFlow::Continue(());
+                        };
+                        match directory.remove_tree_with(child, ((stop, below), list)) {
+                            Ok(()) => {
+                                removed_any = true;
+                                Ok(())
+                            }
+                            Err(ServiceError::NotEmpty) => Ok(()),
+                            Err(error) => Err(error),
+                        }
                     }
+                    Ok(Some(_)) => {
+                        let removed = fs_error::map(directory.remove_entry(child));
+                        if removed.is_ok() {
+                            removed_any = true;
+                            stop.step(child);
+                        }
+                        removed
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = entry_result {
+                    outcome = Err(error);
+                    return ControlFlow::Break(());
                 }
-                Some(_) => {
-                    fs_error::map(directory.remove_entry(child))?;
-                    stop.step(child);
-                }
-                None => {}
+                ControlFlow::Continue(())
+            }))?;
+            outcome?;
+            // The pin denies deletion, so it is released before the directory itself goes.
+            drop(directory);
+            if stop.is_set() {
+                return Err(ServiceError::Cancelled);
+            }
+            match fs_error::map(self.remove_dir(name)) {
+                Err(ServiceError::NotEmpty) if removed_any => {}
+                result => return result,
             }
         }
-        // The pin denies deletion, so it is released before the directory itself goes.
-        drop(directory);
-        if stop.is_set() {
-            return Err(ServiceError::Cancelled);
-        }
-        fs_error::map(self.remove_dir(name))
     }
 
     /// Renames `from` in this directory to `to`, replacing an existing destination.
