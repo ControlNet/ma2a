@@ -1,31 +1,17 @@
 //! Stream opening and multi-turn elided-prompt parity with `GetTask`.
 
 use ma2a_core::service::{
-    AgentEvent, AgentEventBody, AgentId, AgentMessage, AgentTaskDetails, AgentTaskId,
-    AgentTaskState, MessagePart, MessageRole,
+    AgentEvent, AgentEventBody, AgentMessage, AgentTaskDetails, AgentTaskId, AgentTaskState,
+    MessagePart, MessageRole,
 };
 use ma2a_runtime::api::{agent_event_value, agent_task_details_value};
 use serde_json::{Value, json};
 
-use super::LocalStandIn;
+use super::standin::stream_and_snapshot;
 use crate::{
-    a2a::{
-        backend::{Backend, Route},
-        mapping::Detail,
-        stream::{Lifecycle, Owned, respond},
-        view::{Served, task},
-    },
+    a2a::stream::Lifecycle,
     test_daemon::{TestResult, summary},
 };
-
-fn parse_sse_frames(bytes: &[u8]) -> TestResult<Vec<Value>> {
-    String::from_utf8(bytes.to_vec())?
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()
-        .map_err(Into::into)
-}
 
 fn details_at(
     (id, input): (AgentTaskId, &AgentMessage),
@@ -77,23 +63,10 @@ async fn opening_running_snapshot_after_elided_message_carries_prompt_elided() -
     let waiting_details = details_at((id, &input), (AgentTaskState::Waiting, 3, 3_000))?;
 
     for history in [None, Some(0)] {
-        let daemon = LocalStandIn::start_with(
+        // When: opening the stream at seq 2 and comparing its Waiting update with GetTask.
+        let (frames, snapshot) = stream_and_snapshot(
             vec![running_details.clone(), waiting_details.clone()],
             events.clone(),
-        )?;
-        let backend = Backend {
-            state_dir: daemon.state_dir.clone(),
-            paths: daemon.paths.clone(),
-        };
-        let route = Route::Local(AgentId::new("lead")?);
-
-        // When: opening the stream at seq 2 and comparing its Waiting update with GetTask.
-        let body = respond(
-            Owned {
-                backend: backend.clone(),
-                route: route.clone(),
-                base: "http://127.0.0.1".to_owned(),
-            },
             Lifecycle {
                 id: json!(1),
                 method: "SendStreamingMessage",
@@ -103,22 +76,7 @@ async fn opening_running_snapshot_after_elided_message_carries_prompt_elided() -
                 sent_at: None,
             },
         )
-        .into_body();
-        let frames = parse_sse_frames(&axum::body::to_bytes(body, 1 << 20).await?)?;
-        let snapshot = task(
-            Served {
-                backend: &backend,
-                route: &route,
-                base: "http://127.0.0.1",
-            },
-            &id.to_string(),
-            Detail {
-                history,
-                artifacts: true,
-            },
-        )
-        .await
-        .map_err(|refusal| refusal.0)?;
+        .await?;
 
         // Then: the stream's Waiting update matches GetTask with promptElided=true.
         let first = frames.first().ok_or("missing opening frame")?;
@@ -155,6 +113,92 @@ async fn opening_running_snapshot_after_elided_message_carries_prompt_elided() -
 }
 
 #[tokio::test]
+async fn opening_running_snapshot_after_agent_message_delivers_question_on_wait() -> TestResult {
+    // Given: a task whose opening Running snapshot at seq 2 already includes a short non-elided
+    // Agent question, followed only by a standalone Waiting state event at seq 3.
+    let id = AgentTaskId::from_bytes([16; 16]);
+    let input = AgentMessage::new(MessageRole::User, vec![MessagePart::Text("start".into())])?;
+    let question = AgentMessage::new(
+        MessageRole::Agent,
+        vec![MessagePart::Text("Which format?".into())],
+    )?;
+    let events = vec![
+        state_ev(1, 1_000, AgentTaskState::Running),
+        msg_ev(2, 2_000, question),
+        state_ev(3, 3_000, AgentTaskState::Waiting),
+    ];
+    let running_details = details_at((id, &input), (AgentTaskState::Running, 2, 1_000))?;
+    let waiting_details = details_at((id, &input), (AgentTaskState::Waiting, 3, 3_000))?;
+
+    // When: opening a zero-history stream at seq 2 and waiting for INPUT_REQUIRED.
+    let (frames, snapshot) = stream_and_snapshot(
+        vec![running_details.clone(), waiting_details.clone()],
+        events.clone(),
+        Lifecycle {
+            id: json!(1),
+            method: "SendStreamingMessage",
+            task: id.to_string(),
+            history: Some(0),
+            until_waiting: true,
+            sent_at: None,
+        },
+    )
+    .await?;
+
+    // Then: the stream's Waiting update delivers the question matching GetTask.
+    let first = frames.first().ok_or("missing opening frame")?;
+    let last = frames.last().ok_or("missing final frame")?;
+    assert_eq!(
+        first.pointer("/result/task/status/state"),
+        Some(&json!("TASK_STATE_WORKING"))
+    );
+    assert_eq!(first.pointer("/result/task/history"), Some(&json!([])));
+    assert_eq!(
+        last.pointer("/result/statusUpdate/status/state"),
+        Some(&json!("TASK_STATE_INPUT_REQUIRED"))
+    );
+    assert_eq!(
+        last.pointer("/result/statusUpdate/status/message/parts/0/text"),
+        Some(&json!("Which format?")),
+        "zero-history stream closed on INPUT_REQUIRED without delivering question: {last}"
+    );
+    assert_eq!(
+        last.pointer("/result/statusUpdate/status/message"),
+        snapshot.pointer("/status/message")
+    );
+    assert_eq!(
+        last.pointer("/result/statusUpdate/metadata/ma2a/promptElided"),
+        None
+    );
+
+    // And with full history, the opening frame already delivered it and the update does not repeat it.
+    let (full_frames, _) = stream_and_snapshot(
+        vec![running_details, waiting_details],
+        events,
+        Lifecycle {
+            id: json!(1),
+            method: "SendStreamingMessage",
+            task: id.to_string(),
+            history: None,
+            until_waiting: true,
+            sent_at: None,
+        },
+    )
+    .await?;
+    let full_first = full_frames.first().ok_or("missing full opening frame")?;
+    let full_last = full_frames.last().ok_or("missing full final frame")?;
+    assert_eq!(
+        full_first.pointer("/result/task/history/1/parts/0/text"),
+        Some(&json!("Which format?"))
+    );
+    assert_eq!(
+        full_last.pointer("/result/statusUpdate/status/message"),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn running_transition_without_new_agent_message_matches_get_task_prompt_elided() -> TestResult
 {
     // Given: a task that waited after an elided Agent message at seq 2, resumed Running at seq 5,
@@ -175,27 +219,14 @@ async fn running_transition_without_new_agent_message_matches_get_task_prompt_el
         state_ev(6, 6_000, AgentTaskState::Waiting),
         state_ev(7, 7_000, AgentTaskState::Completed),
     ];
-    let daemon = LocalStandIn::start_with(
+    // When: subscribing at seq 3 and reading GetTask at seq 6.
+    let (frames, snapshot) = stream_and_snapshot(
         vec![
             details_at((id, &input), (AgentTaskState::Waiting, 3, 3_000))?,
             details_at((id, &input), (AgentTaskState::Completed, 7, 7_000))?,
             details_at((id, &input), (AgentTaskState::Waiting, 6, 6_000))?,
         ],
         events,
-    )?;
-    let backend = Backend {
-        state_dir: daemon.state_dir.clone(),
-        paths: daemon.paths.clone(),
-    };
-    let route = Route::Local(AgentId::new("lead")?);
-
-    // When: subscribing at seq 3 and reading GetTask at seq 6.
-    let body = respond(
-        Owned {
-            backend: backend.clone(),
-            route: route.clone(),
-            base: "http://127.0.0.1".to_owned(),
-        },
         Lifecycle {
             id: json!(1),
             method: "SubscribeToTask",
@@ -205,22 +236,7 @@ async fn running_transition_without_new_agent_message_matches_get_task_prompt_el
             sent_at: None,
         },
     )
-    .into_body();
-    let frames = parse_sse_frames(&axum::body::to_bytes(body, 1 << 20).await?)?;
-    let snapshot = task(
-        Served {
-            backend: &backend,
-            route: &route,
-            base: "http://127.0.0.1",
-        },
-        &id.to_string(),
-        Detail {
-            history: None,
-            artifacts: true,
-        },
-    )
-    .await
-    .map_err(|refusal| refusal.0)?;
+    .await?;
 
     // Then: the second INPUT_REQUIRED statusUpdate agrees with GetTask on promptElided.
     let waiting_update = frames

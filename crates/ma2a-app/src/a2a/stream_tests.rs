@@ -7,16 +7,27 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::{Next, Position, next, while_connected};
-use crate::a2a::{backend::ended, view::settled};
+use crate::a2a::{
+    backend::ended,
+    view::{WaitingPrompt, settled},
+};
 
 #[test]
 fn a_continued_stream_closes_on_a_terminal_first_frame() {
     // Given: a message sent at event 2 to a task that completed before the first frame.
-    let position = Position::new(("completed".to_owned(), 1_000), settled, (5, false));
+    let position = Position::new(
+        ("completed".to_owned(), 1_000),
+        settled,
+        (5, WaitingPrompt::Absent),
+    );
 
     // Then: nothing can follow the end.
     assert!(position.closes_at_once(Some(2)));
-    let waiting = Position::new(("waiting".to_owned(), 1_000), settled, (5, false));
+    let waiting = Position::new(
+        ("waiting".to_owned(), 1_000),
+        settled,
+        (5, WaitingPrompt::Absent),
+    );
     assert!(!waiting.closes_at_once(Some(2)));
     assert!(waiting.closes_at_once(None));
 }
@@ -25,7 +36,11 @@ fn a_continued_stream_closes_on_a_terminal_first_frame() {
 fn events_the_first_frame_showed_are_not_sent_again() {
     // Given: a message sent at event 2; by the first frame, at event 4, the task took it
     // and waits again.
-    let mut position = Position::new(("waiting".to_owned(), 1_000), settled, (4, false));
+    let mut position = Position::new(
+        ("waiting".to_owned(), 1_000),
+        settled,
+        (4, WaitingPrompt::Absent),
+    );
     let state = |seq: u64, state: &str| json!({"seq": seq, "kind": "state", "state": state});
 
     // When: the follow replays from the message.
@@ -35,7 +50,11 @@ fn events_the_first_frame_showed_are_not_sent_again() {
     // Then: neither is sent, and the stream closes on the wait the frame showed.
     assert_eq!(running, (None, false));
     assert_eq!(waiting, (None, true));
-    let mut subscribed = Position::new(("running".to_owned(), 1_000), ended, (4, false));
+    let mut subscribed = Position::new(
+        ("running".to_owned(), 1_000),
+        ended,
+        (4, WaitingPrompt::Absent),
+    );
     let live = subscribed.forward(&state(5, "completed"), ("t", "b"));
     assert!(live.0.is_some() && live.1);
 }
@@ -44,7 +63,11 @@ fn events_the_first_frame_showed_are_not_sent_again() {
 fn a_wait_the_first_frame_no_longer_showed_does_not_close_the_stream() {
     // Given: a message sent at event 5; by the first frame, at event 10, the task waited at
     // event 8, took another message, and runs again.
-    let mut position = Position::new(("running".to_owned(), 1_000), settled, (10, false));
+    let mut position = Position::new(
+        ("running".to_owned(), 1_000),
+        settled,
+        (10, WaitingPrompt::Absent),
+    );
     let state = |seq: u64, state: &str| json!({"seq": seq, "kind": "state", "state": state});
 
     // When: the follow replays from the message.
@@ -61,7 +84,11 @@ fn a_wait_the_first_frame_no_longer_showed_does_not_close_the_stream() {
 #[test]
 fn progress_and_agent_messages_keep_the_last_state_timestamp_across_replay() {
     // Given: a task whose last state change before `shown` was at 1_500 ms.
-    let mut position = Position::new(("running".to_owned(), 1_500), ended, (4, false));
+    let mut position = Position::new(
+        ("running".to_owned(), 1_500),
+        ended,
+        (4, WaitingPrompt::Absent),
+    );
     let stamp = |update: Option<serde_json::Value>| {
         update
             .and_then(|value| value.pointer("/statusUpdate/status/timestamp").cloned())
@@ -135,7 +162,11 @@ async fn a_disconnected_client_ends_a_stream_still_reading_its_task() {
 
 #[test]
 fn elided_agent_message_sets_prompt_elided_for_waiting_and_resets_on_new_agent_message() {
-    let mut position = Position::new(("running".to_owned(), 1_000), settled, (1, false));
+    let mut position = Position::new(
+        ("running".to_owned(), 1_000),
+        settled,
+        (1, WaitingPrompt::Absent),
+    );
     let elided_agent = json!({
         "seq": 2, "kind": "message", "message": null, "message_role": "agent", "message_elided": true,
     });
@@ -186,7 +217,11 @@ fn elided_agent_message_sets_prompt_elided_for_waiting_and_resets_on_new_agent_m
     );
 
     // Starting from an already-elided opening snapshot carries promptElided into waiting.
-    let mut from_elided = Position::new(("running".to_owned(), 1_000), settled, (2, true));
+    let mut from_elided = Position::new(
+        ("running".to_owned(), 1_000),
+        settled,
+        (2, WaitingPrompt::Elided),
+    );
     let (live_wait, closes) = from_elided.forward(&waiting, ("t", "b"));
     assert!(closes);
     assert_eq!(
@@ -194,5 +229,30 @@ fn elided_agent_message_sets_prompt_elided_for_waiting_and_resets_on_new_agent_m
             .as_ref()
             .and_then(|v| v.pointer("/statusUpdate/metadata/ma2a/promptElided")),
         Some(&json!(true))
+    );
+
+    // Starting with an undelivered prompt delivers it once on waiting and clears it afterwards.
+    let pending = json!({"messageId": "t-m2", "role": "ROLE_AGENT", "parts": [{"text": "Which?"}]});
+    let mut from_pending = Position::new(
+        ("running".to_owned(), 1_000),
+        ended,
+        (2, WaitingPrompt::Message(pending.clone())),
+    );
+    let (delivered, closes) = from_pending.forward(&waiting, ("t", "b"));
+    assert!(!closes);
+    assert_eq!(
+        delivered
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/status/message")),
+        Some(&pending)
+    );
+    assert!(!from_pending.forward(&running, ("t", "b")).1);
+    let (re_waited, closes) = from_pending.forward(&waiting_without_message, ("t", "b"));
+    assert!(!closes);
+    assert_eq!(
+        re_waited
+            .as_ref()
+            .and_then(|v| v.pointer("/statusUpdate/status/message")),
+        None
     );
 }

@@ -12,18 +12,28 @@ use crate::a2a::{
 
 /// Newest Agent prompt tracked separately from rendered history.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum WaitingPrompt {
+pub(in crate::a2a) enum WaitingPrompt {
     Absent,
     Message(Value),
     Elided,
 }
 
 impl WaitingPrompt {
-    pub(super) const fn as_ref(&self) -> mapping::Prompt<'_> {
+    pub(in crate::a2a) const fn as_ref(&self) -> mapping::Prompt<'_> {
         match self {
             Self::Absent => mapping::Prompt::Absent,
             Self::Message(message) => mapping::Prompt::Message(message),
             Self::Elided => mapping::Prompt::Elided,
+        }
+    }
+
+    pub(in crate::a2a) fn take_message(&mut self) -> Option<Value> {
+        match self {
+            Self::Message(_) => match std::mem::replace(self, Self::Absent) {
+                Self::Message(message) => Some(message),
+                _ => None,
+            },
+            Self::Absent | Self::Elided => None,
         }
     }
 }
@@ -97,12 +107,12 @@ impl EventScan {
 
 /// Reads retained message events of a local task up to `last_seq`, keeping only the requested
 /// history tail raw until conversion and tracking the newest Agent prompt (or its elision)
-/// separately. Also answers whether that newest Agent message was elided.
+/// separately.
 pub(super) async fn local_events(
     served: Served<'_>,
     details: &Value,
     (history_limit, need_prompt): (Option<usize>, bool),
-) -> Result<(Vec<Value>, WaitingPrompt, bool), Refusal> {
+) -> Result<(Vec<Value>, WaitingPrompt), Refusal> {
     let task = text(details, "/task/task_id");
     let mut scan = EventScan::new(history_limit, details.get("input"));
     // Only the events the details counted, so the history agrees with the state beside it.
@@ -113,9 +123,7 @@ pub(super) async fn local_events(
         let page = served.backend.local("agent_task_events", fields).await?;
         after = add_page(&mut scan, &page, (from, last));
     }
-    let prompt_elided = matches!(scan.prompt, RawPrompt::Elided);
-    let (history, prompt) = scan.finish(task, need_prompt);
-    Ok((history, prompt, prompt_elided))
+    Ok(scan.finish(task, need_prompt))
 }
 
 /// Scans one page of a task's events after `after`, up to `last`, retaining the bounded raw

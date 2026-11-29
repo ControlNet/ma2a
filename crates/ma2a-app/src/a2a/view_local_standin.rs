@@ -19,7 +19,64 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::test_daemon::TestResult;
+use crate::{
+    a2a::{
+        backend::{Backend, Route},
+        mapping::Detail,
+        stream::{Lifecycle, Owned, respond},
+        view::{Served, task},
+    },
+    test_daemon::TestResult,
+};
+
+pub(super) fn parse_sse_frames(bytes: &[u8]) -> TestResult<Vec<Value>> {
+    String::from_utf8(bytes.to_vec())?
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(Into::into)
+}
+
+pub(super) async fn stream_and_snapshot(
+    details_sequence: Vec<Value>,
+    events: Vec<Value>,
+    lifecycle: Lifecycle,
+) -> TestResult<(Vec<Value>, Value)> {
+    let daemon = LocalStandIn::start_with(details_sequence, events)?;
+    let backend = Backend {
+        state_dir: daemon.state_dir.clone(),
+        paths: daemon.paths.clone(),
+    };
+    let route = Route::Local(ma2a_core::service::AgentId::new("lead")?);
+    let task_id = lifecycle.task.clone();
+    let history = lifecycle.history;
+    let body = respond(
+        Owned {
+            backend: backend.clone(),
+            route: route.clone(),
+            base: "http://127.0.0.1".to_owned(),
+        },
+        lifecycle,
+    )
+    .into_body();
+    let frames = parse_sse_frames(&axum::body::to_bytes(body, 1 << 20).await?)?;
+    let snapshot = task(
+        Served {
+            backend: &backend,
+            route: &route,
+            base: "http://127.0.0.1",
+        },
+        &task_id,
+        Detail {
+            history,
+            artifacts: true,
+        },
+    )
+    .await
+    .map_err(|refusal| refusal.0)?;
+    Ok((frames, snapshot))
+}
 
 pub(crate) struct LocalStandIn {
     pub(crate) state_dir: std::path::PathBuf,

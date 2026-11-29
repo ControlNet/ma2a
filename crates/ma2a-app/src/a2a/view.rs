@@ -10,7 +10,8 @@ use super::{
 
 #[path = "view_scan.rs"]
 mod scan;
-use scan::{WaitingPrompt, local_events};
+pub(super) use scan::WaitingPrompt;
+use scan::local_events;
 
 /// One route's Agent as the adapter serves it: where it lives and its public base URL.
 #[derive(Clone, Copy, Debug)]
@@ -60,31 +61,55 @@ pub(super) async fn of(
         .map(|(task, _)| task)
 }
 
-/// The opening A2A `Task` for a stream and, when `track_elision` is set, whether the newest
-/// Agent message up to `last_seq` was elided by the local API view.
+/// The opening A2A `Task` for a stream and, when `track_stream_prompt` is set, any newest Agent
+/// prompt (or elision) up to `last_seq` that the opening frame did not already deliver.
 pub(super) async fn for_stream(
     served: Served<'_>,
     details: &Value,
-    (detail, track_elision): (Detail, bool),
-) -> Result<(Value, bool), Refusal> {
-    build(served, details, (detail, track_elision)).await
+    (detail, track_stream_prompt): (Detail, bool),
+) -> Result<(Value, WaitingPrompt), Refusal> {
+    build(served, details, (detail, track_stream_prompt)).await
 }
 
 async fn build(
     served: Served<'_>,
     details: &Value,
-    (detail, track_elision): (Detail, bool),
-) -> Result<(Value, bool), Refusal> {
+    (detail, track_stream_prompt): (Detail, bool),
+) -> Result<(Value, WaitingPrompt), Refusal> {
     let waiting = text(details, "/task/state") == "waiting";
     // A waiting task's status shows its newest Agent message, read from its events even when
-    // the caller asked for no history. A live local stream also needs its elision state up to
-    // `last_seq` so a subsequent `waiting` event reports `promptElided`.
-    let (history, prompt, prompt_elided) = match served.route {
+    // the caller asked for no history. A live local stream also needs the newest Agent prompt (or
+    // its elision) up to `last_seq` if the opening frame did not show it, so entering `waiting`
+    // delivers the question or `promptElided`.
+    let (history, prompt, stream_prompt) = match served.route {
         Route::Local(_) => {
-            if detail.history == Some(0) && !waiting && !track_elision {
-                (Vec::new(), WaitingPrompt::Absent, false)
+            if detail.history == Some(0) && !waiting && !track_stream_prompt {
+                (Vec::new(), WaitingPrompt::Absent, WaitingPrompt::Absent)
             } else {
-                local_events(served, details, (detail.history, waiting)).await?
+                let (history, scanned) = local_events(
+                    served,
+                    details,
+                    (detail.history, waiting || track_stream_prompt),
+                )
+                .await?;
+                let in_history = matches!(
+                    &scanned,
+                    WaitingPrompt::Message(message)
+                        if message.get("messageId").is_some_and(|id| {
+                            history.iter().any(|entry| entry.get("messageId") == Some(id))
+                        })
+                );
+                let stream_prompt = match &scanned {
+                    WaitingPrompt::Elided => WaitingPrompt::Elided,
+                    WaitingPrompt::Message(_) if !waiting && !in_history => scanned.clone(),
+                    _ => WaitingPrompt::Absent,
+                };
+                let prompt = if waiting {
+                    scanned
+                } else {
+                    WaitingPrompt::Absent
+                };
+                (history, prompt, stream_prompt)
             }
         }
         Route::Remote(..) => {
@@ -111,12 +136,12 @@ async fn build(
             } else {
                 WaitingPrompt::Absent
             };
-            (history, prompt, false)
+            (history, prompt, WaitingPrompt::Absent)
         }
     };
     Ok((
         mapping::task(details, (&history, prompt.as_ref(), served.base), detail),
-        prompt_elided,
+        stream_prompt,
     ))
 }
 

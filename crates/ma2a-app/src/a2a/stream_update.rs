@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::super::{backend::ended, mapping, time};
+use super::super::{backend::ended, mapping, time, view::WaitingPrompt};
 
 pub(super) fn text<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value
@@ -25,7 +25,7 @@ fn message_role(event: &Value) -> &str {
 fn update(
     event: &Value,
     (task, current, changed_ms, base): (&str, &str, u64, &str),
-    prompt_elided: bool,
+    prompt: &mut WaitingPrompt,
 ) -> Option<Value> {
     let status = |message: Option<Value>, elided: bool| {
         let mut status = json!({
@@ -46,7 +46,17 @@ fn update(
     };
     let seq = event.get("seq").and_then(Value::as_u64).unwrap_or_default();
     match text(event, "/kind") {
-        "state" => Some(status(None, current == "waiting" && prompt_elided)),
+        "state" => {
+            let (message, elided) = if current == "waiting" {
+                (
+                    prompt.take_message(),
+                    matches!(prompt, WaitingPrompt::Elided),
+                )
+            } else {
+                (None, false)
+            };
+            Some(status(message, elided))
+        }
         // The creator's own messages are already in the task's history.
         "message" if message_role(event) == "agent" => {
             if event.get("message_elided") == Some(&Value::Bool(true)) {
@@ -93,8 +103,8 @@ pub(super) struct Position {
     shown: u64,
     /// Whether the first frame showed a state the stream closes on.
     shown_finished: bool,
-    /// Whether the newest Agent message was elided by the local API view.
-    prompt_elided: bool,
+    /// Pending Agent prompt or elision carried from the opening snapshot or earlier events.
+    prompt: WaitingPrompt,
 }
 
 impl Position {
@@ -102,7 +112,7 @@ impl Position {
     pub(super) fn new(
         (current, changed_ms): (String, u64),
         finishes: fn(&str) -> bool,
-        (shown, prompt_elided): (u64, bool),
+        (shown, prompt): (u64, WaitingPrompt),
     ) -> Self {
         Self {
             shown_finished: finishes(&current),
@@ -110,7 +120,7 @@ impl Position {
             changed_ms,
             finishes,
             shown,
-            prompt_elided,
+            prompt,
         }
     }
 
@@ -131,21 +141,25 @@ impl Position {
     ) -> (Option<Value>, bool) {
         let kind = text(event, "/kind");
         let state = kind == "state";
+        let seq = event.get("seq").and_then(Value::as_u64).unwrap_or_default();
         if state {
             text(event, "/state").clone_into(&mut self.current);
             self.changed_ms = event
                 .get("at_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(self.changed_ms);
-        } else if kind == "message" && message_role(event) == "agent" {
-            self.prompt_elided = event.get("message_elided") == Some(&Value::Bool(true));
+        } else if seq > self.shown && kind == "message" && message_role(event) == "agent" {
+            self.prompt = if event.get("message_elided") == Some(&Value::Bool(true)) {
+                WaitingPrompt::Elided
+            } else {
+                WaitingPrompt::Absent
+            };
         }
-        let seq = event.get("seq").and_then(Value::as_u64).unwrap_or_default();
         let update = if seq > self.shown {
             update(
                 event,
                 (task, &self.current, self.changed_ms, base),
-                self.prompt_elided,
+                &mut self.prompt,
             )
         } else {
             None
