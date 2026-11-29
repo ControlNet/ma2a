@@ -703,8 +703,8 @@ async fn sixth_event_stream_is_refused_while_snapshot_and_mutation_complete() ->
     // When: five persistent HTTP/1.1 event streams occupy five of a browser's six connections.
     let events_uri = format!("/api/v1/events?since={revision}&boot_id={boot_id}");
     let events_req = http1_request((port, "GET", &events_uri), &[("Cookie", &cookie)], b"");
-    let mut streams = Vec::with_capacity(WebServerConfig::MAX_EVENT_STREAMS);
-    for _ in 0..WebServerConfig::MAX_EVENT_STREAMS {
+    let mut streams = Vec::with_capacity(5);
+    for _ in 0..5 {
         let mut conn = Http1Conn::connect(addr).await?;
         let (stream_status, _) =
             tokio::time::timeout(Duration::from_secs(2), conn.send_head(&events_req)).await??;
