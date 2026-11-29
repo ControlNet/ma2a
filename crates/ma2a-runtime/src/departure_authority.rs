@@ -86,9 +86,14 @@ impl Actor {
             .await;
         let removed = match removed {
             Ok(removed) => removed,
-            // Neither a member now nor removed by any earlier answer, or this Endpoint created
-            // the Space but does not hold its authority key: nothing to say.
-            Err(error) if error.is_space_not_found() || error.is_not_space_owner() => {
+            // Neither a member now nor removed by any earlier answer, this Endpoint created the
+            // Space without holding its authority key, or the Space/receipt bound refused the
+            // request before anything changed: nothing committed, so reject cleanly.
+            Err(error)
+                if error.is_space_not_found()
+                    || error.is_not_space_owner()
+                    || error.is_request_refusal() =>
+            {
                 return Ok(None);
             }
             Err(error) => return Err(self.retain_membership_error(error)),
