@@ -58,7 +58,7 @@ jobs:
         run: cargo test --locked -p ma2a-app --bin ma2a commands::remote::stdio::tests
       - name: Check Space invite and retry hints natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-app --bin ma2a commands::workflows::space::space_invite::tests
+        run: cargo test --locked -p ma2a-app --bin ma2a -- commands::workflows::space::space_invite::tests commands::workflows::space::space_windows::tests
       - name: Check the invitation file natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib invite_file
@@ -78,7 +78,7 @@ jobs:
         run: cargo test --locked -p ma2a-runtime --test ipc_lifecycle
       - name: Check the local IPC server natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-runtime --lib -- ipc::server ipc::windows
+        run: cargo test --locked -p ma2a-runtime --lib -- ipc::server ipc::windows ipc::lifecycle::process::tests
       - name: Check Process supervisor pipe names natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib processes::windows_tests
@@ -93,7 +93,7 @@ jobs:
         run: cargo test --locked -p ma2a-runtime --lib -- actor::relay_server::overlap actor::private_server_test::ipv6_wildcard web::lifecycle::tests
       - name: Check private relay listener binding natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-net --lib private_relay::tests
+        run: cargo test --locked -p ma2a-net --lib -- private_relay::tests relay_tls_windows::tests
 
   quality:
     runs-on: ubuntu-latest
