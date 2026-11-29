@@ -237,11 +237,7 @@ impl Anchor {
             let skip_noreplace = false;
             if !skip_noreplace {
                 match at::renameat_with(&self.fd, from, &to.fd, name, at::RenameFlags::NOREPLACE) {
-                    Err(
-                        rustix::io::Errno::INVAL
-                        | rustix::io::Errno::NOSYS
-                        | rustix::io::Errno::OPNOTSUPP,
-                    ) => {}
+                    Err(errno) if crate::files::is_noreplace_unsupported(errno) => {}
                     renamed => {
                         renamed?;
                         return Ok(NoClobber::Moved);

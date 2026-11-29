@@ -30,6 +30,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) use commit::TempFile;
 pub(crate) use content::open_regular;
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(crate) use platform::is_noreplace_unsupported;
 pub(crate) use resolve::destination;
 pub use resolve::is_windows_reserved;
 

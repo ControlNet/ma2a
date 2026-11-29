@@ -50,6 +50,20 @@ pub(crate) struct Directory {
     path: PathBuf,
 }
 
+/// Whether `errno` from `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` means the
+/// kernel or filesystem does not support no-clobber rename, so a hard-link fallback applies.
+///
+/// Compares raw errno values rather than matching enum constants in one pattern arm so Linux
+/// (where `ENOTSUP == EOPNOTSUPP`) avoids `unreachable_patterns` while macOS (where `ENOTSUP`
+/// and `EOPNOTSUPP` are distinct) matches both.
+pub(crate) const fn is_noreplace_unsupported(errno: Errno) -> bool {
+    let raw = errno.raw_os_error();
+    raw == Errno::INVAL.raw_os_error()
+        || raw == Errno::NOSYS.raw_os_error()
+        || raw == Errno::OPNOTSUPP.raw_os_error()
+        || raw == Errno::NOTSUP.raw_os_error()
+}
+
 fn io(errno: Errno) -> io::Error {
     io::Error::from(errno)
 }
@@ -175,24 +189,43 @@ impl Directory {
     }
 
     /// Renames `from` to `to`, failing with `already_exists` instead of replacing it.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    ///
+    /// Where the host or filesystem lacks a no-clobber rename, a hard link reserves the name
+    /// atomically for non-directories, and directories are refused rather than raced.
     pub(crate) fn rename_no_clobber(
         &self,
         from: &str,
         (to, name): (&Self, &str),
     ) -> Result<(), ServiceError> {
-        let flags = at::RenameFlags::NOREPLACE;
-        fs_error::map(at::renameat_with(&*self.fd, from, &*to.fd, name, flags).map_err(io))
+        self.rename_no_clobber_with((from, to, name), |from_dir, from_name, to_dir, to_name| {
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            {
+                at::renameat_with(
+                    from_dir,
+                    from_name,
+                    to_dir,
+                    to_name,
+                    at::RenameFlags::NOREPLACE,
+                )
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            {
+                let _ = (from_dir, from_name, to_dir, to_name);
+                Err(Errno::NOSYS)
+            }
+        })
     }
 
-    /// Other Unix hosts lack a no-clobber rename; a hard link reserves the name atomically
-    /// for files, and directories are refused rather than raced.
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    pub(crate) fn rename_no_clobber(
+    fn rename_no_clobber_with(
         &self,
-        from: &str,
-        (to, name): (&Self, &str),
+        (from, to, name): (&str, &Self, &str),
+        noreplace: impl FnOnce(&OwnedFd, &str, &OwnedFd, &str) -> Result<(), Errno>,
     ) -> Result<(), ServiceError> {
+        match noreplace(&self.fd, from, &to.fd, name) {
+            Ok(()) => return Ok(()),
+            Err(errno) if is_noreplace_unsupported(errno) => {}
+            Err(errno) => return Err(fs_error::service_error(&io(errno))),
+        }
         if self
             .entry(from)?
             .is_some_and(|entry| entry.kind == FileKind::Directory)
