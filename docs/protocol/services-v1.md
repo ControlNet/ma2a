@@ -132,7 +132,7 @@ refused.
 | mkdir | 2 | write | `parents`: missing ancestors are created and an existing directory succeeds; otherwise `already_exists` |
 | read | 3 | read | at most 64 KiB from an offset: `accept`, one `data` (output), then `outcome {length, eof}` |
 | write | 4 | write | at most 64 KiB: `accept`, then the client sends `data` (input) and `end`; both modes fsync a temporary sibling and claim an absent destination by hard link (falling back to the platform no-clobber rename), and on collision `replace` revalidates the existing regular file (binding the replacement to the verified entry on Windows) before replacing it |
-| rename | 5 | write | same root only; no-replace uses `renameat2(RENAME_NOREPLACE)` (Linux), `renamex_np(RENAME_EXCL)` (macOS), or `MoveFileExW` without the replace flag (Windows) |
+| rename | 5 | write | same root only; on Unix, no-replace uses `renameat2(RENAME_NOREPLACE)` (Linux/Android) or `renameatx_np(RENAME_EXCL)` (macOS), falling back to a hard link plus source unlink for non-directories (rolling back the new link if unlinking the source fails, and refusing directories rather than racing them) where no-clobber rename is unavailable; on Windows, `rename` binds the verified source handle and uses `SetFileInformationByHandle(FileRenameInfo)` without replacement (on `replace`, moving a verified colliding destination aside before moving the bound source handle into place) |
 | remove | 6 | write | file, link, or empty directory; `recursive` removes a tree without following links |
 
 Content-free operations reply with `reject` (nothing happened) or `outcome`. A recursive
