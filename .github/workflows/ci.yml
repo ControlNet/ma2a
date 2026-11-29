@@ -59,6 +59,9 @@ jobs:
       - name: Check Space invite, retry hints, and download paths natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-app --bin ma2a -- commands::workflows::space::space_invite::tests commands::workflows::space::space_windows::tests commands::workflows::space::space_windows_policy::tests commands::remote::transfer
+      - name: Check Space accept retry CLI hints natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-app --test cli_space_accept_retry
       - name: Check daemon control files and runtime directory ACLs natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-app --bin ma2a daemon_control
