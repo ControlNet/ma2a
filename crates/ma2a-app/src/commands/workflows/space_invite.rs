@@ -179,7 +179,8 @@ fn quote_state_dir(state_dir: &Path) -> Option<String> {
 
 #[cfg(windows)]
 const fn is_safe_windows_state_dir_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'\\' | b':' | b'.' | b'_' | b'-')
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b' ' | b'\\' | b'/' | b':' | b'.' | b'_' | b'-' | b'~')
 }
 
 fn read_invitation() -> Result<String, AppError> {

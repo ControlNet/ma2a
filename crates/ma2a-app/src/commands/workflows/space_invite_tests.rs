@@ -50,7 +50,12 @@ fn retry_hint_quotes_state_dir_and_falls_back_on_control_chars() {
     );
     #[cfg(windows)]
     {
-        for safe_dir in [r"C:\ma2a\my state", r"C:\ma2a\lab-01_a.b\my state"] {
+        for safe_dir in [
+            r"C:\ma2a\my state",
+            r"C:\ma2a\lab-01_a.b\my state",
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\ma2a-state",
+            "C:/ma2a/lab~1/my state",
+        ] {
             assert_eq!(
                 retry_hint(Path::new(safe_dir), id),
                 format!(
@@ -118,8 +123,7 @@ fn retry_request_id_is_shown_only_when_exact_retry_can_work() {
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_retry_hint_preserves_safe_state_dir_across_shells() -> Result<(), Box<dyn Error>> {
+fn build_argv_recorder(base: &Path) -> Result<(), Box<dyn Error>> {
     const RECORDER_CS: &str = r#"
 using System;
 using System.IO;
@@ -134,17 +138,6 @@ public static class Program {
     }
 }
 "#;
-    let id = "0123456789abcdef0123456789abcdef";
-    let safe_dir = r"C:\ma2a\lab-01_a.b\my state";
-    let hint = retry_hint(Path::new(safe_dir), id);
-    let command = hint
-        .strip_prefix("Retry the exact same ticket with: ")
-        .ok_or("expected quoted retry hint")?;
-
-    let base = std::env::temp_dir().join(format!("ma2a-retry-hint-{}", std::process::id()));
-    let _stale = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base)?;
-
     let recorder_exe = base.join("ma2a.exe");
     let build_ps1 = base.join("build.ps1");
     let recorder_cs_path = base.join("recorder.cs");
@@ -171,6 +164,23 @@ public static class Program {
         build_status.success(),
         "building argv recorder failed: {build_status}"
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_retry_hint_preserves_safe_state_dir_across_shells() -> Result<(), Box<dyn Error>> {
+    let id = "0123456789abcdef0123456789abcdef";
+    let safe_dirs = [
+        r"C:\ma2a\lab-01_a.b\my state",
+        r"C:\Users\RUNNER~1\AppData\Local\Temp\ma2a state",
+        "C:/ma2a/lab~1/my state",
+    ];
+
+    let base = std::env::temp_dir().join(format!("ma2a-retry-hint-{}", std::process::id()));
+    let _stale = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    build_argv_recorder(&base)?;
 
     let mut path_entries = vec![base.clone()];
     if let Some(existing) = std::env::var_os("PATH") {
@@ -180,49 +190,56 @@ public static class Program {
 
     let ps1 = base.join("run.ps1");
     let ps_log = base.join("ps.argv");
-    fs::write(&ps1, format!("{command}\n"))?;
-    let ps_status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&ps1)
-        .env("PATH", &path_env)
-        .env("MA2A_ARGV_LOG", &ps_log)
-        .status()?;
-    assert!(
-        ps_status.success(),
-        "PowerShell hint execution failed: {ps_status}"
-    );
-    let ps_args = fs::read_to_string(&ps_log)?;
-    let expected = [
-        "--state-dir",
-        safe_dir,
-        "space",
-        "accept",
-        "--request-id",
-        id,
-    ];
-    assert_eq!(ps_args.split('\0').collect::<Vec<_>>(), expected);
-
     let cmd_file = base.join("run.cmd");
     let cmd_log = base.join("cmd.argv");
-    fs::write(&cmd_file, format!("@echo off\r\n{command}\r\n"))?;
-    let cmd_status = Command::new("cmd.exe")
-        .args(["/D", "/V:ON", "/C"])
-        .arg(&cmd_file)
-        .env("PATH", &path_env)
-        .env("MA2A_ARGV_LOG", &cmd_log)
-        .status()?;
-    assert!(
-        cmd_status.success(),
-        "cmd.exe hint execution failed: {cmd_status}"
-    );
-    let cmd_args = fs::read_to_string(&cmd_log)?;
-    assert_eq!(cmd_args.split('\0').collect::<Vec<_>>(), expected);
+    for safe_dir in safe_dirs {
+        let hint = retry_hint(Path::new(safe_dir), id);
+        let command = hint
+            .strip_prefix("Retry the exact same ticket with: ")
+            .ok_or("expected quoted retry hint")?;
+        let expected = [
+            "--state-dir",
+            safe_dir,
+            "space",
+            "accept",
+            "--request-id",
+            id,
+        ];
+
+        fs::write(&ps1, format!("{command}\n"))?;
+        let ps_status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1)
+            .env("PATH", &path_env)
+            .env("MA2A_ARGV_LOG", &ps_log)
+            .status()?;
+        assert!(
+            ps_status.success(),
+            "PowerShell hint execution failed for {safe_dir}: {ps_status}"
+        );
+        let ps_args = fs::read_to_string(&ps_log)?;
+        assert_eq!(ps_args.split('\0').collect::<Vec<_>>(), expected);
+
+        fs::write(&cmd_file, format!("@echo off\r\n{command}\r\n"))?;
+        let cmd_status = Command::new("cmd.exe")
+            .args(["/D", "/V:ON", "/C"])
+            .arg(&cmd_file)
+            .env("PATH", &path_env)
+            .env("MA2A_ARGV_LOG", &cmd_log)
+            .status()?;
+        assert!(
+            cmd_status.success(),
+            "cmd.exe hint execution failed for {safe_dir}: {cmd_status}"
+        );
+        let cmd_args = fs::read_to_string(&cmd_log)?;
+        assert_eq!(cmd_args.split('\0').collect::<Vec<_>>(), expected);
+    }
 
     fs::remove_dir_all(&base)?;
     Ok(())
