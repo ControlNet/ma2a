@@ -68,6 +68,13 @@ pub(crate) fn is_runtime_reserved(component: &str) -> bool {
     })
 }
 
+/// Returns whether a Windows resolved entry name is reserved by Windows or by the Runtime.
+#[cfg(windows)]
+pub(crate) fn is_reserved_os_name(name: &std::ffi::OsStr) -> bool {
+    let lossy = name.to_string_lossy();
+    is_runtime_reserved(&lossy) || is_windows_reserved(&lossy)
+}
+
 /// Rejects every component this host cannot name or the Runtime reserves.
 pub(crate) fn check(path: &RemotePath) -> Result<(), ServiceError> {
     if path
@@ -85,13 +92,17 @@ pub(crate) fn check(path: &RemotePath) -> Result<(), ServiceError> {
 /// A root inside a download's private directory is refused outright: everything below it is
 /// a helper file a caller must not reach.
 pub(crate) fn walk(root: &Path, components: &[String]) -> Result<Directory, ServiceError> {
-    if root
-        .components()
-        .any(|part| crate::client::resume::is_private_directory(part.as_os_str()))
-    {
+    let is_private_path = |path: &Path| {
+        path.components()
+            .any(|part| crate::client::resume::is_private_directory(part.as_os_str()))
+    };
+    if is_private_path(root) {
         return Err(ServiceError::InvalidPath);
     }
     let mut current = Directory::open_root(root)?;
+    if is_private_path(current.path()) {
+        return Err(ServiceError::InvalidPath);
+    }
     for component in components {
         current = current.child(component)?;
     }
@@ -258,3 +269,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "resolve_windows_tests.rs"]
+mod windows_tests;

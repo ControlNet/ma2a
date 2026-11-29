@@ -130,6 +130,7 @@ fn addressable(name: &str, (components, bytes): (usize, usize)) -> bool {
 pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<FilesResult, Failure> {
     if !parents {
         let (parent, name) = resolve::parent(root, path)?.ok_or(ServiceError::AlreadyExists)?;
+        parent.entry(name)?;
         fs_error::map(parent.mkdir(name))?;
         return Ok(FilesResult::Done);
     }
@@ -142,6 +143,9 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
         partial: created,
     };
     for component in path.components() {
+        current
+            .entry(component)
+            .map_err(|error| fail(error, created))?;
         match current.mkdir(component) {
             Ok(()) => created = true,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -171,6 +175,7 @@ pub(crate) fn rename(
     let (source, source_name) = entry_parent(root, from)?;
     let (destination, destination_name) = entry_parent(root, to)?;
     source.entry(source_name)?.ok_or(ServiceError::NotFound)?;
+    destination.entry(destination_name)?;
     let to = (&destination, destination_name);
     if replace {
         fs_error::map(source.rename(source_name, to))?;

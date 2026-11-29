@@ -18,10 +18,12 @@ use std::{
 
 use ma2a_core::service::ServiceError;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 
-use super::entry::Entry;
+use super::{entry::Entry, resolve::is_reserved_os_name};
 use crate::{fs_error, windows_files::FileId};
 
 type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
@@ -53,6 +55,14 @@ fn pin(path: &Path) -> Result<File, ServiceError> {
     Ok(handle)
 }
 
+fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceError> {
+    let resolved = fs_error::map(crate::windows_files::final_path(handle))?;
+    if resolved.file_name().is_some_and(is_reserved_os_name) {
+        return Err(ServiceError::InvalidPath);
+    }
+    Ok(resolved)
+}
+
 impl Directory {
     /// Opens the canonical root directory recorded at exposure time.
     pub(crate) fn open_root(path: &Path) -> Result<Self, ServiceError> {
@@ -71,10 +81,10 @@ impl Directory {
         })
     }
 
-    /// Opens and pins a child directory, refusing a reparse point.
+    /// Opens and pins a child directory, refusing a reparse point or reserved resolved name.
     pub(crate) fn child(&self, name: &str) -> Result<Self, ServiceError> {
-        let path = self.path.join(name);
-        let handle = pin(&path)?;
+        let handle = pin(&self.at(name))?;
+        let path = reject_reserved_handle(&handle)?;
         let mut held = self.held.clone();
         held.push(Arc::new(handle));
         Ok(Self { path, held })
@@ -102,8 +112,23 @@ impl Directory {
     }
 
     /// Returns metadata of one child without following it, or `None` when absent.
+    ///
+    /// Refuses entries whose actual resolved name on disk is reserved (such as an 8.3 alias).
     pub(crate) fn entry(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
-        self.entry_raw(name)
+        let opened = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.at(name));
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fs_error::service_error(&error)),
+        };
+        reject_reserved_handle(&handle)?;
+        Ok(Some(Entry::from_metadata(&fs_error::map(
+            handle.metadata(),
+        )?)))
     }
 
     fn entry_raw(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
@@ -176,13 +201,15 @@ impl Directory {
         fs::hard_link(self.at(from), self.at(to))
     }
 
-    /// Opens an existing child for reading without following a reparse point.
+    /// Opens an existing child for reading without following a reparse point or reserved name.
     pub(crate) fn open_file(&self, name: &str) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(self.at(name))?;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || reject_reserved_handle(&file).is_err()
+        {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         Ok(file)
