@@ -92,6 +92,8 @@ pub(super) async fn leave(
         .ok_or_else(|| without_effects(ProtocolError::NOT_FOUND))?;
     let identity = crate::api::SpaceIdentityView::new(space.space_id(), space.name())
         .map_err(|_| without_effects(ProtocolError::INTERNAL))?;
+    #[cfg(test)]
+    crate::departure_actor::leave_test_hook::pause(space_id).await;
     let revision = context
         .handle
         .leave_space(space_id, request_id)
@@ -107,7 +109,7 @@ pub(super) async fn leave(
 
 fn departure_api_error(error: &crate::SpaceDepartureError) -> ApiError {
     let code = error.code();
-    if code == SpaceDepartureErrorCode::OWNER_CANNOT_LEAVE {
+    let api = if code == SpaceDepartureErrorCode::OWNER_CANNOT_LEAVE {
         ApiError::with_remediation(
             ProtocolError::UNAUTHORIZED,
             "Space owner cannot leave its own Space",
@@ -125,14 +127,14 @@ fn departure_api_error(error: &crate::SpaceDepartureError) -> ApiError {
     } else if code == SpaceDepartureErrorCode::BUSY {
         ApiError::new(ProtocolError::UNAVAILABLE).without_effects()
     } else if code == SpaceDepartureErrorCode::REJECTED {
-        let api = ApiError::new(ProtocolError::CONFLICT);
-        if error.is_no_effect() {
-            api.without_effects()
-        } else {
-            api
-        }
+        ApiError::new(ProtocolError::CONFLICT)
     } else {
         ApiError::new(ProtocolError::INTERNAL)
+    };
+    if error.is_no_effect() {
+        api.without_effects()
+    } else {
+        api
     }
 }
 

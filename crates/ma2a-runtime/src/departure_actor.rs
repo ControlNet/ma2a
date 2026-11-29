@@ -52,7 +52,7 @@ impl RuntimeHandle {
                 reply,
             })
             .await
-            .map_err(|_| SpaceDepartureError::internal())?;
+            .map_err(|_| SpaceDepartureError::internal().without_effects())?;
         response
             .await
             .map_err(|_| SpaceDepartureError::internal())?
@@ -80,7 +80,7 @@ impl Actor {
                 });
             }
             Err(error) => {
-                let _unsent = reply.send(Err(error));
+                let _unsent = reply.send(Err(error.without_effects()));
             }
         }
     }
@@ -156,7 +156,7 @@ impl Actor {
         let (status, pages) = exchanged.map_err(|error| {
             if error.is_enrollment_busy() {
                 // The authority read nothing, so the same departure can be retried.
-                SpaceDepartureError::busy()
+                SpaceDepartureError::busy().without_effects()
             } else {
                 SpaceDepartureError::unreachable()
             }
@@ -209,5 +209,37 @@ impl Actor {
             .await
             .map_err(|_| SpaceDepartureError::internal().after_commit(revision))?;
         Ok(revision)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod leave_test_hook {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    use ma2a_core::SpaceId;
+    use tokio::sync::oneshot;
+
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    static GATES: LazyLock<Mutex<HashMap<SpaceId, Gate>>> = LazyLock::new(Default::default);
+
+    pub(crate) fn pause_once(space_id: SpaceId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        if let Ok(mut map) = GATES.lock() {
+            map.insert(space_id, (arrived_tx, resume_rx));
+        }
+        (arrived_rx, resume_tx)
+    }
+
+    pub(crate) async fn pause(space_id: SpaceId) {
+        let gate = GATES.lock().ok().and_then(|mut map| map.remove(&space_id));
+        if let Some((arrived, resume)) = gate {
+            let _sent = arrived.send(());
+            let _resumed = resume.await;
+        }
     }
 }

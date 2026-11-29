@@ -9,6 +9,8 @@ use tokio::time::timeout;
 use super::*;
 use crate::{EnrollmentAttempt, EnrollmentCreation};
 
+#[path = "space_leave_not_a_member.rs"]
+mod not_a_member;
 #[path = "space_leave_outcomes_scripted.rs"]
 mod scripted;
 
