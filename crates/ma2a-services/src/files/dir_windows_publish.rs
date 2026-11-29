@@ -1,6 +1,7 @@
 //! Bound Windows publication, rename, and removal helpers.
 
 use std::{
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt as _,
@@ -15,8 +16,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{Directory, reject_reserved_handle};
 use crate::{
-    files::{entry::Entry, rename_windows::rename_handle_no_clobber},
+    files::{
+        entry::Entry,
+        rename_windows::{no_clobber_io, rename_handle_no_clobber},
+        resolve::is_reserved_os_name,
+    },
     fs_error,
+    windows_files::{replace_verified, unique_backup_path},
 };
 
 fn open_for_delete(path: &Path) -> io::Result<File> {
@@ -25,19 +31,6 @@ fn open_for_delete(path: &Path) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-}
-
-fn restore_or_discard(target: File, restore_path: &Path) {
-    if rename_handle_no_clobber(&target, restore_path).is_err() {
-        let _marked = crate::windows_files::mark_delete_on_close(&target);
-    }
-    drop(target);
-}
-
-fn backup_name() -> Result<String, ServiceError> {
-    let mut nonce = [0_u8; 12];
-    getrandom::fill(&mut nonce).map_err(|_| ServiceError::Internal)?;
-    Ok(format!(".ma2a-write-{}.bak", crate::report::hex(&nonce)))
 }
 
 const fn check_rename_replace_kinds(source: Entry, dest: Entry) -> Result<(), ServiceError> {
@@ -52,57 +45,34 @@ const fn check_rename_replace_kinds(source: Entry, dest: Entry) -> Result<(), Se
 fn replace_with_mover(
     (to, destination): (&Directory, &str),
     validate: impl FnOnce(Entry) -> Result<(), ServiceError>,
-    move_to: impl FnOnce(&str) -> Result<(), ServiceError>,
+    move_to: impl FnOnce(&str) -> io::Result<()>,
 ) -> Result<bool, ServiceError> {
-    let target = match open_for_delete(&to.at(destination)) {
-        Ok(handle) => handle,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            let Some((entry, _)) = to.entry_resolved(destination)? else {
-                return Ok(false);
-            };
-            validate(entry)?;
-            return Err(fs_error::service_error(&error));
-        }
-    };
-    let resolved_path = reject_reserved_handle(&target)?;
-    let entry = Entry::from_metadata(&fs_error::map(target.metadata())?);
-    validate(entry)?;
-    if entry.read_only {
-        return Err(ServiceError::PermissionDenied);
-    }
-    let resolved = resolved_path
-        .file_name()
-        .and_then(|file| file.to_str())
-        .ok_or(ServiceError::InvalidPath)?
-        .to_owned();
-    #[cfg(test)]
-    crate::files::commit::test_hooks::run_after_validation(to.path());
-
-    let backup = backup_name()?;
-    fs_error::map(rename_handle_no_clobber(&target, &to.at(&backup)))?;
-    #[cfg(test)]
-    crate::files::commit::test_hooks::run_after_target_moved(to.path());
-
-    let restore_path = to.at(&resolved);
-    match move_to(&resolved) {
-        Ok(()) => {
-            let _marked = crate::windows_files::mark_delete_on_close(&target);
-            drop(target);
-            Ok(true)
-        }
-        Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
-            restore_or_discard(target, &restore_path);
-            if error == ServiceError::PermissionDenied && to.entry(destination)?.is_none() {
-                return Err(ServiceError::PermissionDenied);
+    let replaced = replace_verified(
+        (to.path(), OsStr::new(destination)),
+        |resolved, metadata| {
+            if is_reserved_os_name(resolved) || resolved.to_str().is_none() {
+                return Err(ServiceError::InvalidPath);
             }
-            Ok(false)
-        }
-        Err(error) => {
-            restore_or_discard(target, &restore_path);
-            Err(error)
-        }
-    }
+            validate(Entry::from_metadata(metadata))
+        },
+        (
+            |_resolved| {
+                #[cfg(test)]
+                crate::files::commit::test_hooks::run_after_validation(to.path());
+                unique_backup_path(to.path(), ".ma2a-write-")
+            },
+            |resolved| {
+                #[cfg(test)]
+                crate::files::commit::test_hooks::run_after_target_moved(to.path());
+                let resolved = resolved
+                    .to_str()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+                move_to(resolved)
+            },
+        ),
+    )
+    .map_err(|error| error.map_io(|io_error| fs_error::service_error(&io_error)))?;
+    Ok(replaced.is_some())
 }
 
 impl Directory {
@@ -120,7 +90,7 @@ impl Directory {
         validate: impl FnOnce(Entry) -> Result<(), ServiceError>,
     ) -> Result<bool, ServiceError> {
         replace_with_mover((to, destination), validate, |target_resolved| {
-            self.rename_no_clobber(from, (to, target_resolved))
+            no_clobber_io(&self.at(from), &to.at(target_resolved))
         })
     }
 
@@ -180,9 +150,7 @@ impl Directory {
             if replace_with_mover(
                 (to, destination),
                 |dest_entry| check_rename_replace_kinds(source_entry, dest_entry),
-                |target_resolved| {
-                    fs_error::map(rename_handle_no_clobber(&source, &to.at(target_resolved)))
-                },
+                |target_resolved| rename_handle_no_clobber(&source, &to.at(target_resolved)),
             )? {
                 return Ok(());
             }
@@ -219,5 +187,39 @@ impl Directory {
             return Err(ServiceError::IsADirectory);
         }
         fs_error::map(crate::windows_files::mark_delete_on_close(&handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io};
+
+    use ma2a_core::service::ServiceError;
+
+    use super::{Directory, replace_with_mover};
+
+    #[test]
+    fn replace_with_mover_reports_permission_denied_before_restoring_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("ma2a-f02-mover-{}", std::process::id()));
+        let _stale = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        let canon = fs::canonicalize(&base)?;
+        let dst = canon.join("dst.txt");
+        fs::write(&dst, b"original")?;
+
+        let dir = Directory::open_root(&canon)?;
+        let result = replace_with_mover(
+            (&dir, "dst.txt"),
+            |_| Ok(()),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
+        drop(dir);
+
+        let content = fs::read(&dst)?;
+        let _cleanup = fs::remove_dir_all(&canon);
+        assert_eq!(result, Err(ServiceError::PermissionDenied));
+        assert_eq!(content, b"original");
+        Ok(())
     }
 }
