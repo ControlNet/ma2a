@@ -588,3 +588,170 @@ async fn overlapped_stdin_delivers_input_until_close_on_windows() -> TestResult 
     tokio::time::timeout(GO_DEADLINE + Duration::from_secs(20), task).await???;
     Ok(())
 }
+
+async fn wait_for_stdout_marker(
+    output: &mut ma2a_services::FrameReader<interprocess::local_socket::tokio::RecvHalf>,
+    marker: &str,
+) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(marker) {
+            let frame = output.expect().await?;
+            if frame.kind() == FrameKind::Data {
+                seen.extend_from_slice(frame.data()?.1);
+            }
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_stdin_before_child_closes_stdin_is_refused_not_reported_written() -> TestResult {
+    // Given: a child that says it is ready, sleeps 500 ms without reading stdin, then closes its
+    // stdin handle and keeps running.
+    let script = "$k = Add-Type -Name K -PassThru -MemberDefinition '\
+        [DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetStdHandle(int n); \
+        [DllImport(\"kernel32.dll\")] public static extern bool CloseHandle(System.IntPtr h);'; \
+        [Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); \
+        Start-Sleep -Milliseconds 500; \
+        [void]$k::CloseHandle($k::GetStdHandle(-10)); \
+        Start-Sleep 60";
+    let root = TempRoot::new("win-stdin-close-pending")?;
+    let (launch, task) = supervised(&root, ("powershell", &["-NoProfile", "-Command", script]))?;
+    let (mut go, _go) = open(&launch, SupervisorRequest::Go).await?;
+    assert_eq!(go.expect().await?.kind(), FrameKind::Outcome);
+    let (mut output, _output) =
+        open(&launch, SupervisorRequest::Attach(LogFrom::Start, false)).await?;
+    assert_eq!(output.expect().await?.kind(), FrameKind::Accept);
+    wait_for_stdout_marker(&mut output, "ready").await?;
+
+    // When: two 64 KiB chunks (exceeding the 64 KiB pipe buffer) + End are sent before the child
+    // closes stdin.
+    let (mut reader, mut writer) = open(&launch, SupervisorRequest::Stdin(false)).await?;
+    assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
+    let chunk = vec![b'x'; MAX_DATA_CHUNK_LEN];
+    for _ in 0..2 {
+        writer.data(DataChannel::Input, &chunk).await?;
+    }
+    writer.end(DataChannel::Input).await?;
+    writer.flush().await?;
+
+    // Then: the write fails with StdinClosed once the child closes stdin instead of reporting
+    // Written before the kernel accepts the bytes.
+    let answer = tokio::time::timeout(Duration::from_secs(10), reader.expect()).await??;
+    assert_eq!(
+        answer.rejection().ok(),
+        Some(ServiceError::StdinClosed),
+        "{answer:?}"
+    );
+    drop((output, reader, writer));
+    let (mut ended, _ended) = open(&launch, SupervisorRequest::Terminate(0)).await?;
+    assert_eq!(ended.expect().await?.kind(), FrameKind::Outcome);
+    tokio::time::timeout(GO_DEADLINE + Duration::from_secs(20), task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_stdin_to_child_that_never_reads_waits_until_cancelled() -> TestResult {
+    // Given: a child that stays alive without ever reading stdin.
+    let script = "[Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); Start-Sleep 60";
+    let root = TempRoot::new("win-stdin-never-reads")?;
+    let (launch, task) = supervised(&root, ("powershell", &["-NoProfile", "-Command", script]))?;
+    let (mut go, _go) = open(&launch, SupervisorRequest::Go).await?;
+    assert_eq!(go.expect().await?.kind(), FrameKind::Outcome);
+    let (mut output, _output) =
+        open(&launch, SupervisorRequest::Attach(LogFrom::Start, false)).await?;
+    assert_eq!(output.expect().await?.kind(), FrameKind::Accept);
+    wait_for_stdout_marker(&mut output, "ready").await?;
+
+    // When: two 64 KiB chunks (exceeding the 64 KiB pipe buffer) + End are sent to the child.
+    let (mut reader, mut writer) = open(&launch, SupervisorRequest::Stdin(false)).await?;
+    assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
+    let chunk = vec![b'x'; MAX_DATA_CHUNK_LEN];
+    for _ in 0..2 {
+        writer.data(DataChannel::Input, &chunk).await?;
+    }
+    writer.end(DataChannel::Input).await?;
+    writer.flush().await?;
+
+    // Then: it must not report Written immediately; it waits until cancelled and frees the lease.
+    let immediate = tokio::time::timeout(Duration::from_millis(500), reader.expect()).await;
+    assert!(
+        immediate.is_err(),
+        "expected pending stdin write to wait rather than return {immediate:?}"
+    );
+
+    writer.frame(FrameKind::Cancel, &[]).await?;
+    writer.flush().await?;
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), reader.expect()).await??;
+    assert_eq!(
+        cancelled.rejection().ok(),
+        Some(ServiceError::Cancelled),
+        "{cancelled:?}"
+    );
+
+    let (mut next_reader, _next_writer) = open(&launch, SupervisorRequest::Stdin(false)).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), next_reader.expect())
+            .await??
+            .kind(),
+        FrameKind::Accept
+    );
+    drop((output, reader, writer, next_reader));
+    let (mut ended, _ended) = open(&launch, SupervisorRequest::Terminate(0)).await?;
+    assert_eq!(ended.expect().await?.kind(), FrameKind::Outcome);
+    tokio::time::timeout(GO_DEADLINE + Duration::from_secs(20), task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_flushes_pending_stdin_before_end_closes_the_pipe() -> TestResult {
+    // Given: an Exec child that waits 300 ms before reading stdin to EOF.
+    let script = "Start-Sleep -Milliseconds 300; \
+        $all = [Console]::In.ReadToEnd(); \
+        [Console]::Out.WriteLine(\"LEN=$($all.Length)\"); [Console]::Out.Flush()";
+    let spec = ProcessSpec::new(
+        Some("powershell".to_owned()),
+        vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ],
+        None,
+    )?;
+    let request = ExecRequest::new(spec, true, 30_000)?;
+    let ((mut client_reader, mut client_writer), (mut server_reader, mut server_writer)) =
+        pipe_with(1 << 20);
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(async move {
+        serve_exec(request, &shutdown, (&mut server_reader, &mut server_writer)).await
+    });
+
+    assert_eq!(client_reader.expect().await?.kind(), FrameKind::Accept);
+    let chunk = vec![b'x'; MAX_DATA_CHUNK_LEN];
+    for _ in 0..2 {
+        client_writer.data(DataChannel::Input, &chunk).await?;
+    }
+    client_writer.end(DataChannel::Input).await?;
+    client_writer.flush().await?;
+
+    let frames = tokio::time::timeout(Duration::from_secs(30), drain(&mut client_reader)).await??;
+    let report = server.await?;
+    assert_eq!(report.end, OperationEnd::Completed);
+    let mut stdout = Vec::new();
+    for frame in frames
+        .iter()
+        .filter(|frame| frame.kind() == FrameKind::Data)
+    {
+        if let (DataChannel::Output, bytes) = frame.data()? {
+            stdout.extend_from_slice(bytes);
+        }
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&stdout).trim(),
+        format!("LEN={}", 2 * MAX_DATA_CHUNK_LEN)
+    );
+    Ok(())
+}

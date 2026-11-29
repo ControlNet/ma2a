@@ -123,7 +123,11 @@ async fn inbound<R: AsyncRead + Unpin>(
                     break ServiceError::InvalidInput;
                 };
                 input_bytes += len64(bytes.len());
-                let written = match reader.write(pipe.write_all(bytes), &mut finished).await {
+                let write = async {
+                    pipe.write_all(bytes).await?;
+                    pipe.flush().await
+                };
+                let written = match reader.write(write, &mut finished).await {
                     Wrote::Done(written) => written,
                     Wrote::Stopped(error) => break error,
                     Wrote::Finished => return input_bytes,

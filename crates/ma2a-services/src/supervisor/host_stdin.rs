@@ -187,8 +187,8 @@ pub(super) async fn stdin(
 async fn write(shared: &Shared, bytes: &[u8]) -> Result<(), ServiceError> {
     let mut slot = shared.stdin.lock().await;
     let pipe = slot.as_mut().ok_or(ServiceError::StdinClosed)?;
-    // On Windows `InputWriter` reports closed stdin synchronously on write and skips blocking
-    // `FlushFileBuffers`; on Unix flush is a no-op.
+    // Flush waits for any overlapped Windows write to finish (and surfaces closure) without
+    // calling blocking `FlushFileBuffers`; on Unix flush is a no-op.
     if pipe.write_all(bytes).await.is_err() || pipe.flush().await.is_err() {
         // The child no longer reads its stdin; it stays closed.
         slot.take();

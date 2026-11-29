@@ -46,7 +46,7 @@ jobs:
         run: cargo test --locked -p ma2a-store --test key_permissions
       - name: Check Windows file identity and private ACLs natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers resume::place files::platform files::rename_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
+        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers resume::place files::platform files::rename_windows::tests process::pipe_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
       - name: Check Process and Exec pipes on Windows natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-services --test windows_host
