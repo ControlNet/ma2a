@@ -51,6 +51,11 @@ impl WebServerConfig {
     pub const MAX_BODY_BYTES: usize = 16_384;
     /// Login attempts accepted per fixed rolling window.
     pub const LOGIN_ATTEMPTS: usize = 5;
+    /// Concurrent SSE event streams admitted per HTTP/1.1 listener.
+    ///
+    /// Browsers open at most six HTTP/1.1 connections per origin; capping persistent
+    /// streams at five leaves at least one connection free for snapshot reads and mutations.
+    pub const MAX_EVENT_STREAMS: usize = 5;
     const LOGIN_WINDOW_MS: i64 = 60_000;
 
     /// Overrides the per-request deadline.
@@ -99,7 +104,9 @@ impl WebState {
                 WebServerConfig::LOGIN_WINDOW_MS,
             )),
             runtime: dependencies.runtime,
-            event_connections: Arc::new(tokio::sync::Semaphore::new(8)),
+            event_connections: Arc::new(tokio::sync::Semaphore::new(
+                WebServerConfig::MAX_EVENT_STREAMS,
+            )),
         }
     }
 }

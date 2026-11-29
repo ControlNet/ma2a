@@ -63,7 +63,7 @@ async fn sse_queue_overflow_resyncs_and_dropped_receiver_releases_permit() -> Te
     );
     let revision = current_revision(&router, &cookie).await?;
     let mut streams = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..WebServerConfig::MAX_EVENT_STREAMS {
         streams.push(open_stream(&router, revision, &cookie).await?);
     }
     assert_eq!(

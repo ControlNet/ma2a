@@ -133,7 +133,7 @@ async fn authenticated_snapshot_and_stale_sse_use_the_daemon_projection() -> Tes
     );
 
     let mut streams = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..WebServerConfig::MAX_EVENT_STREAMS {
         let response = router
             .clone()
             .oneshot(
@@ -507,4 +507,268 @@ fn seed_full_spaces(
         ids.push(created.space_id());
     }
     Ok(ids)
+}
+
+struct Http1Conn {
+    stream: tokio::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Http1Conn {
+    async fn connect(addr: SocketAddr) -> TestResult<Self> {
+        Ok(Self {
+            stream: tokio::net::TcpStream::connect(addr).await?,
+            buf: Vec::new(),
+        })
+    }
+
+    async fn read_head(&mut self) -> TestResult<(u16, Vec<(String, String)>)> {
+        use tokio::io::AsyncReadExt as _;
+
+        let split = loop {
+            if let Some(pos) = self.buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos;
+            }
+            let mut chunk = [0_u8; 4096];
+            let read = self.stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Err("HTTP/1.1 connection closed before headers completed".into());
+            }
+            self.buf
+                .extend_from_slice(chunk.get(..read).unwrap_or_default());
+        };
+        let head_bytes: Vec<u8> = self.buf.drain(..split + 4).collect();
+        let head = std::str::from_utf8(head_bytes.get(..split).ok_or("header split invalid")?)?;
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .ok_or("HTTP response missing status")?
+            .parse::<u16>()?;
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
+        Ok((status, headers))
+    }
+
+    async fn send_head(&mut self, request: &[u8]) -> TestResult<(u16, Vec<(String, String)>)> {
+        use tokio::io::AsyncWriteExt as _;
+
+        self.stream.write_all(request).await?;
+        self.read_head().await
+    }
+
+    async fn read_exact_body(&mut self, len: usize) -> TestResult<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+
+        while self.buf.len() < len {
+            let mut chunk = [0_u8; 4096];
+            let read = self.stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Err("HTTP/1.1 connection closed mid-body".into());
+            }
+            self.buf
+                .extend_from_slice(chunk.get(..read).unwrap_or_default());
+        }
+        Ok(self.buf.drain(..len).collect())
+    }
+
+    async fn discard_body(&mut self, len: usize) -> TestResult {
+        let _body = self.read_exact_body(len).await?;
+        Ok(())
+    }
+
+    async fn send_read(
+        &mut self,
+        request: &[u8],
+    ) -> TestResult<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let (status, headers) = self.send_head(request).await?;
+        let content_length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .ok_or("HTTP/1.1 response missing content-length")?
+            .1
+            .parse::<usize>()?;
+        let body = self.read_exact_body(content_length).await?;
+        Ok((status, headers, body))
+    }
+}
+
+fn http1_request(
+    (port, method, path): (u16, &str, &str),
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    use std::fmt::Write as _;
+
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n");
+    if !body.is_empty() {
+        let _written = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    for (name, value) in headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end HTTP/1.1 six-connection pool test covers five open streams, sixth refusal, snapshot, and mutation"
+)]
+async fn sixth_event_stream_is_refused_while_snapshot_and_mutation_complete() -> TestResult {
+    use std::time::Duration;
+
+    // Given: a real HTTP/1.1 Web listener backed by a live daemon Runtime.
+    let state = TempState::new("six-tabs")?;
+    let runtime = Runtime::start(StoreConfig::new(state.path())).await?;
+    let control = CurrentUserRuntime::open_at(
+        state.path(),
+        clock(1_000) as Arc<dyn ma2a_runtime::web::Clock>,
+        WebAuthConfig::default(),
+    )
+    .await?;
+    control
+        .web_auth()
+        .change_password(
+            ma2a_runtime::web::PasswordAction::Set,
+            Zeroizing::new("web-six-tabs-passphrase-9!".to_owned()),
+        )
+        .await?;
+    let session = control
+        .web_auth()
+        .login(Zeroizing::new("web-six-tabs-passphrase-9!".to_owned()))
+        .await?;
+    let paths = IpcPaths::new(state.path())?;
+    let api_server =
+        LocalApiServer::bind_for_launch(paths.clone(), runtime.handle(), control.clone(), None)
+            .await?;
+    let cancellation = CancellationToken::new();
+    let api_task = tokio::spawn(api_server.serve(cancellation.child_token()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
+    let router = build_runtime_router(
+        WebRuntimeDependencies::new(
+            control.web_auth().clone(),
+            WebAssets::new(&[("index.html", b"ok")]),
+            LocalApiClient::new(paths),
+        ),
+        WebServerConfig::default(),
+        port,
+    );
+    let web_stop = CancellationToken::new();
+    let web_task = tokio::spawn(ma2a_runtime::web::serve_connections(
+        listener,
+        router,
+        (web_stop.clone(), Duration::from_secs(2)),
+    ));
+    let cookie = format!(
+        "{}={}",
+        control.web_auth().session_cookie_name(),
+        session.bearer()
+    );
+
+    // Fetch initial snapshot on the sixth pool slot to get revision and boot_id.
+    let mut spare = Http1Conn::connect(addr).await?;
+    let snapshot_req = http1_request(
+        (port, "GET", "/api/v1/snapshot"),
+        &[("Cookie", &cookie)],
+        b"",
+    );
+    let (status, headers, body) =
+        tokio::time::timeout(Duration::from_secs(2), spare.send_read(&snapshot_req)).await??;
+    assert_eq!(status, 200);
+    let boot_id = headers
+        .iter()
+        .find(|(name, _)| name == "x-ma2a-runtime-boot-id")
+        .ok_or("missing x-ma2a-runtime-boot-id")?
+        .1
+        .clone();
+    let snapshot: serde_json::Value = serde_json::from_slice(&body)?;
+    let revision = snapshot
+        .get("revision")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("missing snapshot revision")?;
+
+    // When: five persistent HTTP/1.1 event streams occupy five of a browser's six connections.
+    let events_uri = format!("/api/v1/events?since={revision}&boot_id={boot_id}");
+    let events_req = http1_request((port, "GET", &events_uri), &[("Cookie", &cookie)], b"");
+    let mut streams = Vec::with_capacity(WebServerConfig::MAX_EVENT_STREAMS);
+    for _ in 0..WebServerConfig::MAX_EVENT_STREAMS {
+        let mut conn = Http1Conn::connect(addr).await?;
+        let (stream_status, _) =
+            tokio::time::timeout(Duration::from_secs(2), conn.send_head(&events_req)).await??;
+        assert_eq!(stream_status, 200);
+        streams.push(conn);
+    }
+
+    // Then: a sixth event stream is refused with 429, leaving the sixth HTTP/1.1 connection free
+    // to complete both a snapshot read and an authenticated mutation while all five stay open.
+    let (sixth_status, sixth_headers) =
+        tokio::time::timeout(Duration::from_secs(2), spare.send_head(&events_req)).await??;
+    assert_eq!(
+        sixth_status, 429,
+        "sixth event stream must be refused to keep a browser HTTP/1.1 connection free"
+    );
+    let sixth_len = sixth_headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .ok_or("429 response missing content-length")?
+        .1
+        .parse::<usize>()?;
+    spare.discard_body(sixth_len).await?;
+
+    let (snap_status, _, snap_body) =
+        tokio::time::timeout(Duration::from_secs(2), spare.send_read(&snapshot_req)).await??;
+    assert_eq!(snap_status, 200);
+    let snap_json: serde_json::Value = serde_json::from_slice(&snap_body)?;
+    assert_eq!(
+        snap_json
+            .get("revision")
+            .and_then(serde_json::Value::as_u64),
+        Some(revision)
+    );
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let mutation_body = br#"{"version":1,"operation":"space_create","request_id":"a00102030405060708090a0b0c0d0e0f","name":"sixth-tab"}"#;
+    let mutation_req = http1_request(
+        (port, "POST", "/api/v1/spaces/create"),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-CSRF-Token", session.csrf_token()),
+            ("Content-Type", "application/json"),
+        ],
+        mutation_body,
+    );
+    let (mut_status, _, mut_body) =
+        tokio::time::timeout(Duration::from_secs(2), spare.send_read(&mutation_req)).await??;
+    assert_eq!(mut_status, 200);
+    let mut_json: serde_json::Value = serde_json::from_slice(&mut_body)?;
+    assert_eq!(
+        mut_json
+            .pointer("/result/type")
+            .and_then(serde_json::Value::as_str),
+        Some("space_created")
+    );
+
+    drop(spare);
+    drop(streams);
+    web_stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), web_task).await??;
+    cancellation.cancel();
+    api_task.await??;
+    runtime.shutdown().await?;
+    Ok(())
 }
