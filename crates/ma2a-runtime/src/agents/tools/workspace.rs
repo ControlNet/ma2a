@@ -112,7 +112,11 @@ pub(super) fn destination(workspace: &Path, relative: &str) -> Result<PathBuf, T
     {
         destination_with_sync(workspace, relative, &mut |_, fd| Ok(rustix::fs::fsync(fd)?))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::destination_with_hook(workspace, relative, &mut |_| Ok(()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         destination_plain(workspace, relative)
     }
@@ -179,7 +183,11 @@ fn destination_with_sync(
     Ok(target)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "workspace_windows.rs"]
+mod windows;
+
+#[cfg(not(any(unix, windows)))]
 fn destination_plain(workspace: &Path, relative: &str) -> Result<PathBuf, ToolError> {
     let parts = components(relative)?;
     let (name, parents) = parts.split_last().ok_or_else(outside)?;

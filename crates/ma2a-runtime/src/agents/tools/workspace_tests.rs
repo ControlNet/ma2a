@@ -147,3 +147,57 @@ async fn prepare_destination_creates_nested_parents_on_blocking_worker()
     std::fs::remove_dir_all(&workspace)?;
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn destination_refuses_junction_parent_and_pins_ancestors() -> Result<(), Box<dyn std::error::Error>>
+{
+    use super::windows::destination_with_hook;
+
+    let base = std::env::temp_dir().join(format!("ma2a-ws-win-{}", std::process::id()));
+    let _removed = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::create_dir_all(&outside)?;
+
+    let junction = workspace.join("junction");
+    let mklink = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&junction, &outside])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    assert!(mklink.success(), "mklink /J failed: {mklink}");
+    assert!(destination(&workspace, "junction/sub/out.bin").is_err());
+    assert!(!outside.join("sub").exists());
+
+    let mut rename_result = None;
+    let resolved = destination_with_hook(&workspace, "a/b/out.bin", &mut |parent| {
+        if parent.file_name() == Some(std::ffi::OsStr::new("a")) {
+            let moved = workspace.join("a-moved");
+            let attempt = std::fs::rename(parent, &moved);
+            if attempt.is_ok() {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .args([parent, &outside])
+                    .stdout(std::process::Stdio::null())
+                    .status();
+            }
+            rename_result = Some(attempt);
+        }
+        Ok(())
+    });
+
+    let escaped = outside.join("b").exists();
+    let _ = std::fs::remove_dir(&junction);
+    let _ = std::fs::remove_dir(workspace.join("a"));
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        rename_result.is_some_and(|res| res.is_err()),
+        "parent directory was not pinned during destination traversal"
+    );
+    assert!(resolved.is_ok(), "destination failed: {resolved:?}");
+    assert!(!escaped, "destination created directory outside workspace");
+    Ok(())
+}
