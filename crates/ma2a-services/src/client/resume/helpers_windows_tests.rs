@@ -260,3 +260,28 @@ fn failed_open_after_creating_private_directory_tidies_it() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn directory_made_non_private_before_remove_is_not_marked_by_tidy() -> TestResult {
+    let dir = TempDir::new("made-non-private")?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+    lease.release(&helpers.locks);
+    let private = dir.path().join(PRIVATE_DIRECTORY);
+
+    helpers.tidy_with(|| {
+        let status = std::process::Command::new("icacls")
+            .arg(&private)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+        let _written = std::fs::write(private.join("sentinel"), b"keep");
+    });
+
+    assert!(
+        !private.join(CREATED).exists(),
+        "tidy must not restore created marker into a directory that is no longer private"
+    );
+    assert_eq!(std::fs::read(private.join("sentinel"))?, b"keep");
+    Ok(())
+}

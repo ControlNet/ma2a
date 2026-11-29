@@ -15,7 +15,7 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
+    FILE_SHARE_WRITE, READ_CONTROL,
 };
 
 use super::NoClobber;
@@ -101,8 +101,14 @@ impl Anchor {
     /// Whether this account, SYSTEM, or the Administrators group owns this directory and its
     /// protected ACL lets no other account in.
     pub(super) fn is_private(&self) -> io::Result<bool> {
+        Self::handle_is_private(&self.pin)
+    }
+
+    /// Whether the held directory handle `file` is private to this account, SYSTEM, or
+    /// Administrators.
+    pub(super) fn handle_is_private(file: &File) -> io::Result<bool> {
         let is_user = crate::windows_acl::current_user_matcher()?;
-        let sddl = crate::windows_acl::owner_and_dacl(&self.pin)?;
+        let sddl = crate::windows_acl::owner_and_dacl(file)?;
         Ok(crate::sddl::is_private(&sddl, is_user))
     }
 
@@ -227,17 +233,20 @@ impl Anchor {
         name: &OsStr,
         expected_id: FileId,
     ) -> io::Result<bool> {
-        self.remove_verified_dir_with((name, expected_id), (|_| Ok(()), |_| {}))
+        self.remove_verified_dir_with((name, expected_id), (|_| Ok(()), |_, _| {}))
     }
 
     pub(super) fn remove_verified_dir_with(
         &self,
         (name, expected_id): (&OsStr, FileId),
-        (prepare, restore): (impl FnOnce(&Path) -> io::Result<()>, impl FnOnce(&Path)),
+        (prepare, restore): (
+            impl FnOnce(&Path) -> io::Result<()>,
+            impl FnOnce(&Path, &File),
+        ),
     ) -> io::Result<bool> {
         let path = self.path.join(name);
         let opened = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path);
@@ -255,7 +264,7 @@ impl Anchor {
         }
         prepare(&path)?;
         if let Err(error) = windows_files::mark_delete_on_close(&file) {
-            restore(&path);
+            restore(&path, &file);
             return Err(error);
         }
         drop(file);

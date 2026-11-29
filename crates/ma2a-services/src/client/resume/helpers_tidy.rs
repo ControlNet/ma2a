@@ -73,8 +73,10 @@ pub(super) fn directory(
                         after_verify();
                         std::fs::remove_file(path.join(created))
                     },
-                    |path| {
-                        let _marked = mark_path(path);
+                    |path, handle| {
+                        if Anchor::handle_is_private(handle).unwrap_or(false) {
+                            let _marked = mark_path(path);
+                        }
                     },
                 ),
             );
