@@ -1686,3 +1686,115 @@ async fn partial_stdout_before_unreadable_segment_bounds_terminal_drain_retries(
     )
     .await
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_result_in_tail_before_unreadable_segment_is_persisted_and_concludes() -> TestResult
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ma2a_core::service::Channel;
+    use ma2a_services::supervisor::{
+        log::{LogWriter, MAX_RECORD_LEN, SEGMENT_BYTES},
+        log_directory,
+    };
+
+    if rustix::process::getuid().is_root() {
+        return Ok(());
+    }
+
+    // Given: an ended instance whose cursor starts within one batch of the end of segment 0,
+    // with a complete task result in that tail followed by an unreadable segment 1.
+    let live = Live::new().await?;
+    let process = ProcessId::from_bytes([4; 16]);
+    record_ended_process(&live, process)?;
+
+    let dir = live.dir.join("processes-v1").join(process.to_string());
+    let log_dir = log_directory(&dir);
+    let mut log = LogWriter::create(&log_dir, u64::from(MAX_LOG_LIMIT))?;
+    let mut cursor = log.append(Channel::Output, b"\n")?;
+    let chunk = vec![b'e'; usize::try_from(MAX_RECORD_LEN)?];
+    let mut segment0_file_bytes = 5_u64 + 1;
+    let record_file_bytes = u64::try_from(5 + chunk.len())?;
+    while segment0_file_bytes + record_file_bytes < SEGMENT_BYTES {
+        cursor = log.append(Channel::Error, &chunk)?;
+        segment0_file_bytes += record_file_bytes;
+    }
+
+    let tail_start = cursor;
+    let mut repository = Repository::open(&live.config)?;
+    repository.apply_agent_output(
+        &AgentOutput {
+            agent: live.agent.clone(),
+            generation: live.generation,
+            cursor: tail_start,
+            at_ms: 6,
+        },
+        AgentOutputEffect::Ignore,
+    )?;
+    drop(repository);
+
+    let completed = serde_json::json!({
+        "t": "state",
+        "task": live.task.to_string(),
+        "state": "completed",
+        "message": {
+            "role": "agent",
+            "parts": [{"kind": "text", "text": "tail result before unreadable segment"}],
+        },
+    });
+    let mut payload = serde_json::to_vec(&completed)?;
+    payload.push(b'\n');
+    cursor = log.append(Channel::Output, &payload)?;
+    segment0_file_bytes += u64::try_from(5 + payload.len())?;
+    if segment0_file_bytes < SEGMENT_BYTES {
+        cursor = log.append(Channel::Error, &chunk)?;
+    }
+    let second = cursor;
+    assert!(
+        second - tail_start < 262_144,
+        "tail {tail_start}..{second} must fit in one terminal drain batch"
+    );
+    log.append(Channel::Output, b"unreadable")?;
+    log.sync()?;
+    let segment1 = log_dir.join(format!("{second:020}.seg"));
+    assert!(segment1.exists(), "expected rotation at {second}");
+    std::fs::set_permissions(&segment1, std::fs::Permissions::from_mode(0o000))?;
+    let restore = RestorePermissions(segment1);
+
+    // When: the link follows the ended instance.
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        live.manager.follow_instance(&live.agent, live.generation),
+    )
+    .await?;
+    drop(restore);
+
+    // Then: the result is persisted, the dead instance concludes within its retry bound, and a
+    // replacement generation can start.
+    let mut repository = Repository::open(&live.config)?;
+    let record = repository.agent_task(live.task)?.ok_or("missing task")?;
+    let instance = repository
+        .agent(&live.agent)?
+        .and_then(|agent| agent.instance)
+        .ok_or("missing instance")?;
+    let next = repository
+        .begin_agent_instance(&live.agent, 100)?
+        .into_value()
+        .and_then(|agent| agent.instance)
+        .ok_or("missing next generation")?;
+    let generation = live.generation;
+    live.finish().await?;
+    assert_eq!(record.summary.state, AgentTaskState::Completed);
+    assert_eq!(
+        record.result,
+        Some(AgentMessage::text(
+            MessageRole::Agent,
+            "tail result before unreadable segment"
+        )?)
+    );
+    assert!(!instance.is_live());
+    assert_eq!(next.generation, generation + 1);
+    assert!(next.is_live());
+    Ok(())
+}

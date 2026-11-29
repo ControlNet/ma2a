@@ -129,7 +129,16 @@ fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
             output.truncated = true;
         }
         let mut bytes = Vec::new();
-        File::open(directory.join(name(*first)))?.read_to_end(&mut bytes)?;
+        // A read that already collected a contiguous prefix returns it instead of discarding it
+        // on a later segment's error; the next read starting at that boundary surfaces the error.
+        let segment = File::open(directory.join(name(*first)))
+            .and_then(|mut file| file.read_to_end(&mut bytes));
+        if let Err(error) = segment {
+            if !output.records.is_empty() {
+                return Ok(output);
+            }
+            return Err(error);
+        }
         let mut cursor = *first;
         for (channel, content) in parse(&bytes) {
             let length = u64::try_from(content.len()).unwrap_or(u64::MAX);

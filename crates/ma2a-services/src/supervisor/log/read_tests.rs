@@ -56,3 +56,57 @@ fn zero_budget_read_does_not_advance_past_trailing_gap_without_scanning() -> Tes
     assert!(gap.records.is_empty());
     Ok(())
 }
+
+#[cfg(unix)]
+struct RestorePermissions(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _restored = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_next_segment_returns_collected_prefix_and_fails_at_boundary() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::getuid().is_root() {
+        return Ok(());
+    }
+
+    // Given: two rotated segments where the second segment has no read permission.
+    let root = TempDirectory::new("unreadable-next-segment")?;
+    std::fs::create_dir_all(&root.0)?;
+    let log_dir = root.0.join("log");
+    let mut writer = LogWriter::create(&log_dir, 16 * MIB)?;
+    let chunk = vec![b'a'; usize::try_from(super::super::MAX_RECORD_LEN)?];
+    let second = loop {
+        let before = writer.window().end;
+        writer.append(Channel::Output, &chunk)?;
+        if before > 0 && log_dir.join(super::super::name(before)).exists() {
+            break before;
+        }
+    };
+    writer.sync()?;
+    let segment1 = log_dir.join(super::super::name(second));
+    std::fs::set_permissions(&segment1, std::fs::Permissions::from_mode(0o000))?;
+    let _restore = RestorePermissions(segment1);
+
+    // When: reading within one batch of the end of segment 0.
+    let prefix = read(&log_dir, second - 16, 262_144)?;
+
+    // Then: the collected prefix from segment 0 is returned up to the segment boundary.
+    assert_eq!(
+        (prefix.start, prefix.truncated, prefix.next),
+        (second - 16, false, second)
+    );
+    assert_eq!(prefix.records, vec![(Channel::Output, vec![b'a'; 16])]);
+
+    // And: starting a read at the unreadable segment boundary surfaces the I/O error.
+    let boundary_err = read(&log_dir, second, 262_144).unwrap_err();
+    assert_eq!(boundary_err.kind(), std::io::ErrorKind::PermissionDenied);
+    Ok(())
+}
