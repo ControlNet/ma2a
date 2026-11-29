@@ -74,9 +74,10 @@ fn start(
     let root = root.to_path_buf();
     let request_id = request_id()?;
     let server = tokio::spawn(async move {
+        let stop = tokio_util::sync::CancellationToken::new();
         serve_transfer(
             (root, request_id),
-            (request, journal.as_ref()),
+            (request, journal.as_ref(), &stop),
             (&mut reader, &mut writer),
         )
         .await

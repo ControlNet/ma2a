@@ -62,9 +62,10 @@ fn transfer(root: &TempRoot, request: TransferRequest) -> TestResult<ClientIo> {
     let root = root.path().to_path_buf();
     let request_id = RequestId::try_from([0x5a; 16].as_slice())?;
     tokio::spawn(async move {
+        let stop = tokio_util::sync::CancellationToken::new();
         serve_transfer(
             (root, request_id),
-            (request, &NoJournal),
+            (request, &NoJournal, &stop),
             (&mut reader, &mut writer),
         )
         .await

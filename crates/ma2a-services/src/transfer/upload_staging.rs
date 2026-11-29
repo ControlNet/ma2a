@@ -9,8 +9,9 @@ use tokio::{
     sync::{SemaphorePermit, oneshot},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 
-use super::{BLOCKING_JOBS, StagingJournal, blocking};
+use super::{BLOCKING_JOBS, StagedFile, StagingJournal, blocking};
 use crate::{
     FrameReader,
     files::TempFile,
@@ -77,9 +78,9 @@ pub(super) async fn acquire_permit(
 /// Creates a staging file under `BLOCKING_JOBS`, keeping `lease` until cleanup is confirmed.
 pub(super) async fn create<R, J>(
     lease: &mut StagingLease<J>,
-    reader: &mut FrameReader<R>,
+    (reader, stop): (&mut FrameReader<R>, &CancellationToken),
     work: impl FnOnce() -> Result<TempFile, ServiceError> + Send + 'static,
-) -> Result<TempFile, ServiceError>
+) -> Result<StagedFile, ServiceError>
 where
     R: AsyncRead + Unpin,
     J: StagingJournal + Clone + 'static,
@@ -88,11 +89,13 @@ where
     let hook_root = lease.hook_root.clone();
     let deadline = Instant::now() + STALL_DEADLINE;
     match tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(ServiceError::Unavailable),
         permit = acquire_permit(deadline) => permit,
         error = reply::client_cancelled(reader) => Err(error),
     } {
         Ok(permit) => {
-            run_staged_with((lease, permit, deadline), Some(reader), move || {
+            run_staged_with((lease, permit, deadline), (Some(reader), stop), move || {
                 #[cfg(test)]
                 super::hooks::run(super::hooks::Stage::Create, &hook_root);
                 work().map_err(|error| (error, true))
@@ -108,17 +111,17 @@ where
 
 /// Runs a blocking staging operation under `permit`, keeping `lease` until cleanup is confirmed.
 pub(super) async fn run_staged<J, F>(
-    lease: &mut StagingLease<J>,
-    (permit, deadline): (SemaphorePermit<'static>, Instant),
+    (lease, permit, deadline): (&mut StagingLease<J>, SemaphorePermit<'static>, Instant),
+    stop: &CancellationToken,
     work: F,
-) -> Result<TempFile, ServiceError>
+) -> Result<StagedFile, ServiceError>
 where
     J: StagingJournal + Clone + 'static,
     F: FnOnce() -> Result<TempFile, (ServiceError, bool)> + Send + 'static,
 {
     run_staged_with(
         (lease, permit, deadline),
-        None::<&mut FrameReader<tokio::io::Empty>>,
+        (None::<&mut FrameReader<tokio::io::Empty>>, stop),
         work,
     )
     .await
@@ -126,9 +129,9 @@ where
 
 async fn run_staged_with<R, J, F>(
     (lease, permit, deadline): (&mut StagingLease<J>, SemaphorePermit<'static>, Instant),
-    reader: Option<&mut FrameReader<R>>,
+    (reader, stop): (Option<&mut FrameReader<R>>, &CancellationToken),
     work: F,
-) -> Result<TempFile, ServiceError>
+) -> Result<StagedFile, ServiceError>
 where
     R: AsyncRead + Unpin,
     J: StagingJournal + Clone + 'static,
@@ -140,8 +143,8 @@ where
         let _held = permit;
         match work() {
             Ok(temporary) => {
-                if let Err(Ok(temporary)) = tx.send(Ok(temporary)) {
-                    let removed = temporary.remove();
+                if let Err(Ok(staged)) = tx.send(Ok(StagedFile::new(temporary))) {
+                    let removed = staged.into_inner().is_some_and(TempFile::remove);
                     let _sent = done_tx.send(removed);
                 }
             }
@@ -152,16 +155,18 @@ where
             }
         }
     });
-    let outcome = match reader {
-        Some(reader) => tokio::select! {
-            outcome = tokio::time::timeout_at(deadline, &mut rx) => {
-                outcome.map_err(|_| ServiceError::TimedOut)
+    let outcome = tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(ServiceError::Unavailable),
+        outcome = tokio::time::timeout_at(deadline, &mut rx) => {
+            outcome.map_err(|_| ServiceError::TimedOut)
+        }
+        error = async {
+            match reader {
+                Some(reader) => reply::client_cancelled(reader).await,
+                None => std::future::pending().await,
             }
-            error = reply::client_cancelled(reader) => Err(error),
-        },
-        None => tokio::time::timeout_at(deadline, &mut rx)
-            .await
-            .map_err(|_| ServiceError::TimedOut),
+        } => Err(error),
     };
     match outcome {
         Ok(Ok(Ok(temporary))) => Ok(temporary),
@@ -227,7 +232,7 @@ pub(super) async fn finalize<J: StagingJournal + Clone + 'static>(
 
 /// Removes an unpublished staging file under `BLOCKING_JOBS`, keeping the journal if cleanup fails.
 pub(super) async fn discard<J: StagingJournal + Clone + 'static>(
-    temporary: Option<TempFile>,
+    temporary: Option<StagedFile>,
     lease: &mut StagingLease<J>,
 ) {
     let Some(temporary) = temporary else {
@@ -235,7 +240,7 @@ pub(super) async fn discard<J: StagingJournal + Clone + 'static>(
     };
     let deadline = Instant::now() + STALL_DEADLINE;
     let Ok(permit) = acquire_permit(deadline).await else {
-        temporary.abandon();
+        drop(temporary);
         lease.disarm();
         return;
     };
@@ -246,7 +251,7 @@ pub(super) async fn discard<J: StagingJournal + Clone + 'static>(
         let _held = permit;
         #[cfg(test)]
         super::hooks::run(super::hooks::Stage::Discard, &hook_root);
-        let removed = temporary.remove();
+        let removed = temporary.into_inner().is_some_and(TempFile::remove);
         let _sent = done_tx.send(removed);
     });
     match tokio::time::timeout_at(deadline, &mut done_rx).await {

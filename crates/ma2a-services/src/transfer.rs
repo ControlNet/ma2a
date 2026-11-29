@@ -11,8 +11,31 @@ use ma2a_core::{
     service::{ContentIdentity, RemotePath, ServiceError, TransferRequest, TransferResource},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
-use crate::{FrameReader, FrameWriter, reply, report::OperationReport};
+use crate::{FrameReader, FrameWriter, files::TempFile, reply, report::OperationReport};
+
+/// Holds a `TempFile` across awaits so a dropped future leaves the stage for journal recovery
+/// instead of unlinking synchronously on a Tokio worker.
+struct StagedFile(Option<TempFile>);
+
+impl StagedFile {
+    const fn new(file: TempFile) -> Self {
+        Self(Some(file))
+    }
+
+    fn into_inner(mut self) -> Option<TempFile> {
+        self.0.take()
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            file.abandon();
+        }
+    }
+}
 
 /// Most blocking Transfer jobs at once across the Runtime.
 ///
@@ -89,9 +112,12 @@ where
 }
 
 /// Serves one Transfer request inside the canonical local directory of its exported root.
+///
+/// `stop` is cancelled on Runtime shutdown or withdrawn authorization so an accepted upload runs
+/// bounded discard rather than dropping its staging file synchronously on a Tokio worker.
 pub async fn serve_transfer<R, W, J>(
     (root, request_id): (PathBuf, RequestId),
-    (request, journal): (TransferRequest, &J),
+    (request, journal, stop): (TransferRequest, &J, &CancellationToken),
     (reader, writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) -> OperationReport
 where
@@ -101,12 +127,15 @@ where
 {
     match request {
         TransferRequest::Get(TransferResource::File(path), offset, expected) => {
-            Box::pin(download::serve(
-                root,
-                (path, offset, expected, None),
-                (reader, writer),
-            ))
-            .await
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => reply::lost(ServiceError::Unavailable, (0, 0)),
+                report = Box::pin(download::serve(
+                    root,
+                    (path, offset, expected, None),
+                    (reader, writer),
+                )) => report,
+            }
         }
         TransferRequest::Put(TransferResource::File(path), size, mode) => {
             let target = upload::Target {
@@ -116,7 +145,7 @@ where
                 mode,
                 request_id,
             };
-            Box::pin(upload::serve(target, journal, (reader, writer))).await
+            Box::pin(upload::serve(target, (journal, stop), (reader, writer))).await
         }
     }
 }
@@ -172,5 +201,7 @@ mod tests;
 mod upload_cancel_tests;
 #[cfg(test)]
 mod upload_deadline_tests;
+#[cfg(test)]
+mod upload_stop_tests;
 #[cfg(test)]
 mod upload_tests;

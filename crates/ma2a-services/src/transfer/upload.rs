@@ -10,9 +10,10 @@ use ma2a_core::{
     },
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    StagingJournal, timed_blocking,
+    StagedFile, StagingJournal, timed_blocking,
     upload_staging::{StagingLease, acquire_permit, create, discard, finalize, run_staged},
 };
 use crate::{
@@ -46,7 +47,7 @@ pub(crate) fn staging_name(request_id: &RequestId) -> Result<String, ServiceErro
 
 pub(super) async fn serve<R, W, J>(
     target: Target,
-    journal: &J,
+    (journal, stop): (&J, &CancellationToken),
     (reader, writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) -> OperationReport
 where
@@ -54,6 +55,9 @@ where
     W: AsyncWrite + Unpin,
     J: StagingJournal + Clone + 'static,
 {
+    if stop.is_cancelled() {
+        return reply::lost(ServiceError::Unavailable, (0, 0));
+    }
     let Target {
         root,
         path,
@@ -66,6 +70,8 @@ where
     #[cfg(test)]
     let open_hook_root = hook_root.clone();
     let resolved = tokio::select! {
+        biased;
+        () = stop.cancelled() => return reply::lost(ServiceError::Unavailable, (0, 0)),
         resolved = timed_blocking(move || {
             #[cfg(test)]
             super::hooks::run(super::hooks::Stage::Open, &open_hook_root);
@@ -97,14 +103,20 @@ where
         #[cfg(test)]
         hook_root,
     );
-    let temporary = match create(&mut lease, reader, move || TempFile::create(parent, &name)).await
+    let temporary = match create(&mut lease, (reader, stop), move || {
+        TempFile::create(parent, &name)
+    })
+    .await
     {
         Ok(temporary) => temporary,
+        Err(ServiceError::Unavailable) if stop.is_cancelled() => {
+            return reply::lost(ServiceError::Unavailable, (0, 0));
+        }
         Err(error) => return reply::reject(writer, error).await,
     };
     receive(
         (temporary, destination, mode, size),
-        lease,
+        (lease, stop),
         (reader, writer),
     )
     .await
@@ -112,7 +124,7 @@ where
 
 /// One staged upload between `accept` and publication.
 struct Upload<J: StagingJournal + Clone + 'static> {
-    temporary: Option<TempFile>,
+    temporary: Option<StagedFile>,
     lease: StagingLease<J>,
     size: u64,
     received: u64,
@@ -120,8 +132,8 @@ struct Upload<J: StagingJournal + Clone + 'static> {
 }
 
 async fn receive<R, W, J>(
-    (temporary, destination, mode, size): (TempFile, String, WriteMode, u64),
-    lease: StagingLease<J>,
+    (temporary, destination, mode, size): (StagedFile, String, WriteMode, u64),
+    (lease, stop): (StagingLease<J>, &CancellationToken),
     (reader, writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) -> OperationReport
 where
@@ -129,10 +141,6 @@ where
     W: AsyncWrite + Unpin,
     J: StagingJournal + Clone + 'static,
 {
-    let accepted = match TransferAccept::Put.encode() {
-        Ok(accept) => reply::accept_within_grace(writer, &accept).await,
-        Err(_) => Err(ServiceError::Internal),
-    };
     let mut upload = Upload {
         temporary: Some(temporary),
         lease,
@@ -140,12 +148,17 @@ where
         received: 0,
         hasher: blake3::Hasher::new(),
     };
+    let accepted = match TransferAccept::Put.encode() {
+        Ok(accept) => reply::accept(writer, &accept, stop).await,
+        Err(_) => Err(ServiceError::Internal),
+    };
     if let Err(error) = accepted {
         discard(upload.temporary.take(), &mut upload.lease).await;
         return reply::lost(error, (0, 0));
     }
-    let result = match content(&mut upload, reader).await {
-        Ok(hash) => match upload.temporary.take() {
+    let result = match content(&mut upload, reader, stop).await {
+        Ok(_) if stop.is_cancelled() => Err(ServiceError::Unavailable),
+        Ok(hash) => match upload.temporary.take().and_then(StagedFile::into_inner) {
             Some(temporary) => finalize(temporary, (destination, mode), &mut upload.lease)
                 .await
                 .map(|()| TransferResult::new(size, size, hash)),
@@ -156,8 +169,10 @@ where
     discard(upload.temporary.take(), &mut upload.lease).await;
     let received = upload.received;
     let failure = result.as_ref().err().copied();
-    if matches!(failure, Some(ServiceError::Cancelled)) {
-        return reply::lost(ServiceError::Cancelled, (received, 0));
+    if matches!(failure, Some(ServiceError::Cancelled))
+        || (stop.is_cancelled() && failure.is_some())
+    {
+        return reply::lost(failure.unwrap_or(ServiceError::Unavailable), (received, 0));
     }
     reply::outcome(
         writer,
@@ -171,11 +186,16 @@ where
 async fn content<R: AsyncRead + Unpin, J: StagingJournal + Clone + 'static>(
     upload: &mut Upload<J>,
     reader: &mut FrameReader<R>,
+    stop: &CancellationToken,
 ) -> Result<[u8; 32], ServiceError> {
     loop {
-        let frame = tokio::time::timeout(STALL_DEADLINE, reader.expect())
-            .await
-            .map_err(|_| ServiceError::TimedOut)??;
+        let frame = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(ServiceError::Unavailable),
+            frame = tokio::time::timeout(STALL_DEADLINE, reader.expect()) => {
+                frame.map_err(|_| ServiceError::TimedOut)??
+            }
+        };
         match frame.kind() {
             FrameKind::Data => {
                 let (Channel::Input, bytes) = frame.data()? else {
@@ -187,16 +207,20 @@ async fn content<R: AsyncRead + Unpin, J: StagingJournal + Clone + 'static>(
                 upload.hasher.update(bytes);
                 upload.received += len64(bytes.len());
                 let bytes = frame.into_payload();
-                upload.temporary = Some(write_chunk(upload, bytes).await?);
+                upload.temporary = Some(write_chunk(upload, bytes, stop).await?);
             }
             FrameKind::End if frame.end() == Ok(Channel::Input) => break,
             FrameKind::Cancel => return Err(ServiceError::Cancelled),
             _ => return Err(ServiceError::InvalidInput),
         }
     }
-    let frame = tokio::time::timeout(STALL_DEADLINE, reader.expect())
-        .await
-        .map_err(|_| ServiceError::TimedOut)??;
+    let frame = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(ServiceError::Unavailable),
+        frame = tokio::time::timeout(STALL_DEADLINE, reader.expect()) => {
+            frame.map_err(|_| ServiceError::TimedOut)??
+        }
+    };
     let commit = match frame.kind() {
         FrameKind::Control => {
             TransferCommit::decode(frame.payload()).map_err(|_| ServiceError::InvalidInput)?
@@ -215,13 +239,22 @@ async fn content<R: AsyncRead + Unpin, J: StagingJournal + Clone + 'static>(
 async fn write_chunk<J: StagingJournal + Clone + 'static>(
     upload: &mut Upload<J>,
     bytes: Vec<u8>,
-) -> Result<TempFile, ServiceError> {
+    stop: &CancellationToken,
+) -> Result<StagedFile, ServiceError> {
     let deadline = tokio::time::Instant::now() + STALL_DEADLINE;
-    let permit = acquire_permit(deadline).await?;
-    let mut temporary = upload.temporary.take().ok_or(ServiceError::Internal)?;
+    let permit = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(ServiceError::Unavailable),
+        permit = acquire_permit(deadline) => permit?,
+    };
+    let mut temporary = upload
+        .temporary
+        .take()
+        .and_then(StagedFile::into_inner)
+        .ok_or(ServiceError::Internal)?;
     #[cfg(test)]
     let hook_root = upload.lease.hook_root.clone();
-    run_staged(&mut upload.lease, (permit, deadline), move || {
+    run_staged((&mut upload.lease, permit, deadline), stop, move || {
         #[cfg(test)]
         super::hooks::run(super::hooks::Stage::Write, &hook_root);
         match temporary.write(bytes.get(1..).unwrap_or_default()) {

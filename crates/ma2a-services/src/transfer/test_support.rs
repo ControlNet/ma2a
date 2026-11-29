@@ -19,6 +19,7 @@ use tokio::{
     io::{DuplexStream, ReadHalf, WriteHalf},
     sync::Notify,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     BLOCKING_JOBS, MAX_BLOCKING_JOBS, StagingJournal,
@@ -132,6 +133,14 @@ pub(super) fn spawn_transfer_with_journal<J: StagingJournal + Clone + 'static>(
     request: TransferRequest,
     journal: J,
 ) -> TestResult<(ClientIo, tokio::task::JoinHandle<OperationReport>)> {
+    spawn_transfer_with_stop(root, request, (journal, CancellationToken::new()))
+}
+
+pub(super) fn spawn_transfer_with_stop<J: StagingJournal + Clone + 'static>(
+    root: &Path,
+    request: TransferRequest,
+    (journal, stop): (J, CancellationToken),
+) -> TestResult<(ClientIo, tokio::task::JoinHandle<OperationReport>)> {
     let (client, server) = tokio::io::duplex(1 << 20);
     let (cr, cw) = tokio::io::split(client);
     let (sr, sw) = tokio::io::split(server);
@@ -141,7 +150,7 @@ pub(super) fn spawn_transfer_with_journal<J: StagingJournal + Clone + 'static>(
     let handle = tokio::spawn(async move {
         serve_transfer(
             (root, request_id),
-            (request, &journal),
+            (request, &journal, &stop),
             (&mut s_reader, &mut s_writer),
         )
         .await
