@@ -46,13 +46,13 @@ jobs:
         run: cargo test --locked -p ma2a-store --test key_permissions
       - name: Check Windows file identity and private ACLs natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers resume::place files::platform files::rename_windows::tests files::resolve process::pipe_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
+        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers resume::place files::platform files::rename_windows::tests files::resolve files::commit::windows_tests process::pipe_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
       - name: Check Process and Exec pipes on Windows natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-services --test windows_host
       - name: Check the A2A token file natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-app --bin ma2a token_file
+        run: cargo test --locked -p ma2a-app --bin ma2a -- a2a::tests token_file
       - name: Check Windows console and redirected stdout natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-app --bin ma2a commands::remote::stdio::tests
@@ -90,7 +90,7 @@ jobs:
         run: cargo test --locked -p ma2a-runtime --lib agents::cancel_expiry_tests
       - name: Check workspace destination pinning natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-runtime --lib agents::tools::workspace::tests
+        run: cargo test --locked -p ma2a-runtime --lib -- agents::tools::workspace::tests agents::tools::files::tests
       - name: Check native relay TLS natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-net --test relay_tls
