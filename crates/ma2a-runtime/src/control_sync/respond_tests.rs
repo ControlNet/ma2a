@@ -12,7 +12,7 @@ use ma2a_store::{Repository, StoreConfig};
 use super::round_tests::{TempState, TestResult, member, share_space_with};
 
 /// Endpoint data whose signed address record is as large as the protocol accepts.
-fn full_record_data(peer: &SecretKey) -> TestResult<(AddressEndpointDataV1, usize)> {
+pub(super) fn full_record_data(peer: &SecretKey) -> TestResult<(AddressEndpointDataV1, usize)> {
     let scope = AddressRecordScope::new(
         SpaceId::try_from([0x44; 32].as_slice())?,
         peer.public().into(),

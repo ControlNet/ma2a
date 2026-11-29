@@ -6,6 +6,8 @@ pub(crate) use failure::ControlFailure;
 mod lookup_tests;
 mod pages;
 #[cfg(test)]
+mod push_budget_tests;
+#[cfg(test)]
 mod relay_export_tests;
 #[cfg(test)]
 mod respond_tests;
@@ -235,21 +237,14 @@ fn peer_request(
         .map(|state| state.cursor())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
-    let artifact_budget = pages::request_artifact_budget(&cursors, shared.len())
-        .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
-    let push_pages = shared
-        .iter()
-        .map(|state| {
-            pages::push_page(
-                state,
-                pages::PushPageRequest {
-                    local_endpoint_id: input.local_endpoint_id,
-                    now_ms: input.now_ms,
-                    artifact_budget,
-                },
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let push_pages = pages::push_pages(
+        shared,
+        &cursors,
+        pages::PushContext {
+            local_endpoint_id: input.local_endpoint_id,
+            now_ms: input.now_ms,
+        },
+    )?;
     let request = ControlRequestV1::new(cursors)
         .and_then(|request| request.with_push_pages(push_pages))
         .and_then(|request| request.encode())
