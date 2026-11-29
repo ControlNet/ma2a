@@ -9,10 +9,18 @@ use ma2a_core::ProtocolError;
 fn check_destination(path: &str) -> Result<(), ProtocolError> {
     let destination = std::path::Path::new(path);
     let name = destination.file_name().and_then(std::ffi::OsStr::to_str);
-    let Some(name) = name.filter(|name| !path.contains('\0') && path.ends_with(name)) else {
+    if !name.is_some_and(|name| !path.contains('\0') && path.ends_with(name)) {
         return Err(ProtocolError::INVALID_INPUT);
-    };
-    if cfg!(windows) && (name.contains(':') || ma2a_services::files::is_windows_reserved(name)) {
+    }
+    if cfg!(windows)
+        && destination.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(part)
+                    if ma2a_services::client::resume::is_invalid_windows_component(part)
+            )
+        })
+    {
         return Err(ProtocolError::INVALID_INPUT);
     }
     let parent = destination
@@ -142,3 +150,7 @@ impl Drop for Destination {
 #[cfg(test)]
 #[path = "invite_file_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "invite_file_windows_tests.rs"]
+mod windows_tests;
