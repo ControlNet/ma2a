@@ -3,7 +3,13 @@ import { type FormEvent, type ReactNode, useRef, useState } from "react"
 import { ThemeToggle } from "../components/theme-toggle"
 import { Pill } from "../components/ui"
 
+function activeConsoleHost(): string {
+  return typeof window === "undefined" ? "" : window.location.hostname
+}
+
 function AuthFrame({ children }: { readonly children: ReactNode }): ReactNode {
+  const host = activeConsoleHost()
+  const subtitle = host.length > 0 ? `Runtime Console · ${host}` : "Runtime Console"
   return (
     <main className="auth" id="main-content" tabIndex={-1}>
       <section className="auth__panel">
@@ -13,7 +19,7 @@ function AuthFrame({ children }: { readonly children: ReactNode }): ReactNode {
           </span>
           <span className="auth__labels">
             <strong>MA2A</strong>
-            <span className="eyebrow">Runtime Console · 127.0.0.1</span>
+            <span className="eyebrow">{subtitle}</span>
           </span>
           <ThemeToggle />
         </header>

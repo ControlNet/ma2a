@@ -3,7 +3,16 @@ import "@testing-library/jest-dom/vitest"
 import { fireEvent, render, screen } from "@testing-library/react"
 import { expect, test } from "vitest"
 
-import { LoginScreen } from "./auth"
+import { LoginScreen, SetupScreen } from "./auth"
+
+test("auth screens show the active browser host instead of a hardcoded loopback address", () => {
+  const { unmount } = render(<LoginScreen />)
+  expect(screen.getByText(`Runtime Console · ${window.location.hostname}`)).toBeInTheDocument()
+  unmount()
+
+  render(<SetupScreen />)
+  expect(screen.getByText(`Runtime Console · ${window.location.hostname}`)).toBeInTheDocument()
+})
 
 test("a sign-in still in flight is not sent again", () => {
   let attempts = 0
