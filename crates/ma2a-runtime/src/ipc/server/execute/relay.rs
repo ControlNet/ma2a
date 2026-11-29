@@ -167,10 +167,18 @@ fn private_view(
     };
     Ok(PrivateRelayView::new(
         configured,
-        RelayAddress::new(mode, &address.ip().to_string(), address.port())
+        RelayAddress::new(mode, &relay_host(address), address.port())
             .map_err(|_| ProtocolError::INTERNAL)?,
         status.applied_private.is_some() && !status.convergence_pending,
     ))
+}
+
+fn relay_host(address: SocketAddr) -> String {
+    match address {
+        SocketAddr::V4(v4) => v4.ip().to_string(),
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
+        SocketAddr::V6(v6) => v6.ip().to_string(),
+    }
 }
 
 /// Refuses, before anything runs, a configuration the Runtime could not apply, such as a
@@ -221,4 +229,45 @@ fn public_view(
         status.public_relay_online,
     )
     .map_err(|_| ProtocolError::INTERNAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::RelayRuntimeStatus;
+
+    #[test]
+    fn private_view_preserves_ipv6_scope_on_bound_and_configured_listeners() {
+        let mut status = RelayRuntimeStatus {
+            revision: 1,
+            applied_private: None,
+            convergence_pending: false,
+            configuration: RelayConfiguration {
+                public_fallback_enabled: false,
+                public_relay_urls: Vec::new(),
+                private_provider_enabled: true,
+                listener_address: Some("[fe80::1234%3]:9443".to_owned()),
+                private_relay_url: None,
+                served_spaces: Vec::new(),
+                transport: None,
+            },
+            private_listen_addr: Some("[fe80::1234%2]:8443".parse().expect("scoped addr")),
+            public_relay_online: false,
+        };
+        let bound = private_view(&status).expect("bound view");
+        assert_eq!((bound.host.as_str(), bound.port), ("fe80::1234%2", 8443));
+
+        status.convergence_pending = true;
+        let pending = private_view(&status).expect("pending view");
+        assert_eq!(
+            (pending.host.as_str(), pending.port),
+            ("fe80::1234%3", 9443)
+        );
+
+        status.convergence_pending = false;
+        status.private_listen_addr = Some("[::1]:8443".parse().expect("v6 loopback"));
+        assert_eq!(private_view(&status).expect("v6 view").host, "::1");
+        status.private_listen_addr = Some("127.0.0.1:8443".parse().expect("v4 loopback"));
+        assert_eq!(private_view(&status).expect("v4 view").host, "127.0.0.1");
+    }
 }
