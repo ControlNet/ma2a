@@ -13,11 +13,15 @@
 
 use std::{
     ffi::OsStr,
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
 };
 
 use crate::AppError;
+
+#[cfg(windows)]
+#[path = "token_file_windows.rs"]
+mod windows;
 
 /// The prefix of every name the adapter keeps beside a token file.
 const RESERVED_PREFIX: &str = ".ma2a-a2a-";
@@ -26,11 +30,16 @@ const LOCK_DIRECTORY: &str = ".ma2a-a2a-locks";
 /// How many fresh staging names are tried before giving up.
 const STAGING_ATTEMPTS: usize = 8;
 
-/// The token file's directory, resolved, and its name.
+#[cfg(unix)]
+type ParentPin = ();
+#[cfg(windows)]
+type ParentPin = std::fs::File;
+
+/// The token file's directory, resolved (and pinned on Windows), and its name.
 ///
 /// The directory is resolved once, so a link on the given path pointed elsewhere afterwards
 /// cannot move the lock, the staging, the token, or its removal into another directory.
-fn locate(path: &Path) -> Result<(PathBuf, &OsStr), AppError> {
+fn locate(path: &Path) -> Result<(ParentPin, PathBuf, &OsStr), AppError> {
     let name = path
         .file_name()
         .ok_or(AppError::Usage("--token-file must name a file"))?;
@@ -43,19 +52,16 @@ fn locate(path: &Path) -> Result<(PathBuf, &OsStr), AppError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent = resolve(parent)?;
+    #[cfg(unix)]
+    let (pin, parent) = ((), std::fs::canonicalize(parent)?);
+    #[cfg(windows)]
+    let (pin, parent) = ma2a_services::windows_files::pin_directory(parent)?;
     if parent.file_name().is_some_and(is_reserved) {
         return Err(AppError::Usage(
             "--token-file cannot be inside a directory the adapter keeps for itself",
         ));
     }
-    Ok((parent, name))
-}
-
-/// Resolves `directory` to its canonical path, preserving Windows `\\?\` verbatim paths so
-/// long staging, lock, and token paths stay valid past the legacy Win32 limit.
-fn resolve(directory: &Path) -> io::Result<PathBuf> {
-    std::fs::canonicalize(directory)
+    Ok((pin, parent, name))
 }
 
 fn is_reserved(name: &OsStr) -> bool {
@@ -76,10 +82,12 @@ fn store_error(error: ma2a_store::StoreError) -> AppError {
 /// one that is not is refused and left as it was. The empty lock file stays behind: removing
 /// it could let two claims race.
 pub(super) fn claim(path: &Path) -> Result<Claim, AppError> {
-    let (parent, name) = locate(path)?;
+    let (parent_pin, parent, name) = locate(path)?;
     let path = parent.join(name);
     let locks = parent.join(LOCK_DIRECTORY);
     ma2a_store::ensure_private_directory(&locks, "A2A lock directory").map_err(store_error)?;
+    #[cfg(windows)]
+    let locks_pin = ma2a_services::windows_files::pin_private_directory(&locks)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -89,7 +97,13 @@ pub(super) fn claim(path: &Path) -> Result<Claim, AppError> {
     }
     let lock = options.open(locks.join(name))?;
     match lock.try_lock() {
-        Ok(()) => Ok(Claim { _lock: lock, path }),
+        Ok(()) => Ok(Claim {
+            _lock: lock,
+            #[cfg(windows)]
+            _locks_pin: locks_pin,
+            _parent_pin: parent_pin,
+            path,
+        }),
         Err(std::fs::TryLockError::WouldBlock) => Err(AppError::Usage(
             "another adapter is serving with this token file; give this one its own --token-file",
         )),
@@ -101,6 +115,9 @@ pub(super) fn claim(path: &Path) -> Result<Claim, AppError> {
 #[derive(Debug)]
 pub(super) struct Claim {
     _lock: std::fs::File,
+    #[cfg(windows)]
+    _locks_pin: std::fs::File,
+    _parent_pin: ParentPin,
     path: PathBuf,
 }
 
@@ -152,38 +169,43 @@ fn write_staged(
     token: &str,
     names: impl IntoIterator<Item = String>,
 ) -> Result<(), AppError> {
-    let (parent, name) = locate(path)?;
-    let mut staging = None;
-    for candidate in names.into_iter().take(STAGING_ATTEMPTS) {
-        let directory = parent.join(candidate);
-        match ma2a_store::create_private_directory(&directory) {
-            Ok(()) => {
-                staging = Some(directory);
-                break;
-            }
-            Err(ma2a_store::StoreError::Io(error))
-                if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(store_error(error)),
-        }
+    let (parent_pin, parent, name) = locate(path)?;
+    #[cfg(windows)]
+    {
+        windows::write_staged((parent_pin, &parent), (name, token), names)
     }
-    let staging = staging.ok_or_else(|| io::Error::other("no free staging name"))?;
-    let staged = staging.join("token");
-    let written = publish(&staged, &parent.join(name), token);
-    if written.is_err() {
-        let _removed = std::fs::remove_file(&staged);
-    }
-    let _removed = std::fs::remove_dir(&staging);
-    written
-}
-
-fn publish(staged: &Path, destination: &Path, token: &str) -> Result<(), AppError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        let () = parent_pin;
+        let mut staging = None;
+        for candidate in names.into_iter().take(STAGING_ATTEMPTS) {
+            let directory = parent.join(candidate);
+            match ma2a_store::create_private_directory(&directory) {
+                Ok(()) => {
+                    staging = Some(directory);
+                    break;
+                }
+                Err(ma2a_store::StoreError::Io(error))
+                    if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(store_error(error)),
+            }
+        }
+        let staging = staging.ok_or_else(|| io::Error::other("no free staging name"))?;
+        let staged = staging.join("token");
+        let written = publish(&staged, &parent.join(name), token);
+        if written.is_err() {
+            let _removed = std::fs::remove_file(&staged);
+        }
+        let _removed = std::fs::remove_dir(&staging);
+        written
     }
+}
+
+#[cfg(unix)]
+fn publish(staged: &Path, destination: &Path, token: &str) -> Result<(), AppError> {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
     let mut file = options.open(staged)?;
     ma2a_store::protect_private_file(staged, "A2A token").map_err(store_error)?;
     file.write_all(token.as_bytes())?;

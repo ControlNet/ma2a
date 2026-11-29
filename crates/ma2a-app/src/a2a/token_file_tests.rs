@@ -250,25 +250,5 @@ fn a_published_token_is_removed_however_the_adapter_ends() -> TestResult {
 }
 
 #[cfg(windows)]
-#[test]
-fn long_staging_and_token_paths_succeed_on_windows() -> TestResult {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let scratch = Scratch::new("long-win")?;
-    let root_len = scratch.path().as_os_str().encode_wide().count();
-    let pad_len = 225_usize.saturating_sub(root_len).max(32);
-    let parent = scratch.path().join("t".repeat(pad_len));
-    std::fs::create_dir(&parent)?;
-    // Parent stays under 248, while `.ma2a-a2a-stage-<32hex>` and the token/lock paths cross 260.
-    assert!(parent.as_os_str().encode_wide().count() < 248);
-    let path = parent.join("a2a-token-0123456789abcdef0123456789abcdef");
-    assert!(path.as_os_str().encode_wide().count() > 260);
-
-    let held = claim(&path).map_err(|error| error.to_string())?;
-    write_private(held.path(), "secret").map_err(|error| error.to_string())?;
-    assert_eq!(std::fs::read_to_string(held.path())?, "secret");
-    remove_if_ours(held.path(), "secret");
-    assert!(!held.path().exists());
-    drop(held);
-    Ok(())
-}
+#[path = "token_file_windows_tests.rs"]
+mod windows_tests;
