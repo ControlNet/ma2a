@@ -116,8 +116,7 @@ mod tests {
     #[tokio::test]
     async fn bind_failure_keeps_existing_token_file_untouched()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("ma2a-a2a-bind-fail-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ma2a-a2a-bind-fail-{}", std::process::id()));
         let _stale = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         let token_file = dir.join("existing-token");

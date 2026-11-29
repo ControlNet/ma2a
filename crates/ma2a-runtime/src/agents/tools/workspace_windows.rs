@@ -38,8 +38,16 @@ pub(super) fn destination_parent_with_hook(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(local(&error)),
         }
-        held.push(pin_child_dir(&current_dir)?);
+        let (pin, resolved) = pin_child_dir(&current_dir)?;
+        current_dir = resolved;
+        held.push(pin);
         on_parent(&current_dir).map_err(|error| local(&error))?;
+    }
+    if ma2a_services::windows_files::actual_entry_name(&current_dir, std::ffi::OsStr::new(name))
+        .map_err(|error| local(&error))?
+        .is_some_and(|actual| is_reserved_name(&actual))
+    {
+        return Err(outside());
     }
     let target_real = current_dir.join(name);
     let is_dir = std::fs::symlink_metadata(&target_real).is_ok_and(|metadata| {
@@ -56,7 +64,12 @@ pub(super) fn destination_parent_with_hook(
     Ok((target_real, parent_pin))
 }
 
-fn pin_child_dir(path: &Path) -> Result<std::fs::File, ToolError> {
+fn is_reserved_name(name: &std::ffi::OsStr) -> bool {
+    ma2a_services::client::resume::is_private_directory(name)
+        || ma2a_services::files::is_windows_reserved(&name.to_string_lossy())
+}
+
+fn pin_child_dir(path: &Path) -> Result<(std::fs::File, PathBuf), ToolError> {
     let handle = std::fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -73,5 +86,10 @@ fn pin_child_dir(path: &Path) -> Result<std::fs::File, ToolError> {
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
         return Err(outside());
     }
-    Ok(handle)
+    let resolved =
+        ma2a_services::windows_files::final_path(&handle).map_err(|error| local(&error))?;
+    if resolved.file_name().is_some_and(is_reserved_name) {
+        return Err(outside());
+    }
+    Ok((handle, resolved))
 }

@@ -209,3 +209,74 @@ fn destination_refuses_junction_parent_and_pins_ancestors() -> Result<(), Box<dy
     assert!(!escaped, "destination created directory outside workspace");
     Ok(())
 }
+
+#[cfg(windows)]
+fn windows_short_name(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::windows::process::CommandExt as _;
+
+    let output = std::process::Command::new("cmd")
+        .env("MA2A_TARGET", path)
+        .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "cmd short-name lookup failed: {}",
+            output.status
+        )));
+    }
+    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let long = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if short.is_empty() || short.eq_ignore_ascii_case(&long) {
+        Ok(None)
+    } else {
+        Ok(Some(short))
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_short_alias_of_private_directory_is_refused_while_ordinary_alias_works()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("ma2a-ws-8dot3-{}", std::process::id()));
+    let _removed = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let private = workspace.join(".ma2a-downloads");
+    let ordinary = workspace.join("ordinary long parent");
+    let nested = workspace.join("nested");
+    std::fs::create_dir_all(&private)?;
+    std::fs::create_dir_all(&ordinary)?;
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(private.join("retained.ma2a-part"), b"retained")?;
+    std::fs::write(ordinary.join("keep.txt"), b"keep")?;
+    let private_file = nested.join(".ma2a-downloads");
+    std::fs::write(&private_file, b"reserved-file")?;
+
+    let short_private = windows_short_name(&private)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-downloads")?;
+    let short_ordinary = windows_short_name(&ordinary)?
+        .ok_or("volume did not assign an 8.3 short name to ordinary long parent")?;
+    let short_private_file = windows_short_name(&private_file)?
+        .ok_or("volume did not assign an 8.3 short name to nested .ma2a-downloads")?;
+
+    assert!(destination(&workspace, &format!("{short_private}/poison")).is_err());
+    assert!(destination(&workspace, &short_private).is_err());
+    assert!(destination(&workspace, &format!("nested/{short_private_file}")).is_err());
+    assert!(existing(&workspace, &format!("{short_private}/retained.ma2a-part")).is_err());
+    assert!(destination(&workspace, ".ma2a-downloads/poison").is_err());
+
+    assert_eq!(
+        std::fs::read(private.join("retained.ma2a-part"))?,
+        b"retained"
+    );
+    assert!(!private.join("poison").exists());
+    assert_eq!(std::fs::read(&private_file)?, b"reserved-file");
+
+    assert!(destination(&workspace, &format!("{short_ordinary}/new.txt")).is_ok());
+    assert!(existing(&workspace, &format!("{short_ordinary}/keep.txt")).is_ok());
+
+    std::fs::remove_dir_all(&base)?;
+    Ok(())
+}

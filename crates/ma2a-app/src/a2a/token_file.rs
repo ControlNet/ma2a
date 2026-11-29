@@ -121,6 +121,11 @@ fn claim_with(
     let lease_name = windows::lease_name(&parent, name)?;
     #[cfg(not(windows))]
     let lease_name = name.to_os_string();
+    if is_reserved(&lease_name) {
+        return Err(AppError::Usage(
+            "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
+        ));
+    }
     let path = parent.join(&lease_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
@@ -221,7 +226,13 @@ fn write_staged(
     let (parent_pin, parent, name) = locate(path)?;
     #[cfg(windows)]
     {
-        windows::write_staged((parent_pin, &parent), (name, token), names)
+        let lease_name = windows::lease_name(&parent, name)?;
+        if is_reserved(&lease_name) {
+            return Err(AppError::Usage(
+                "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
+            ));
+        }
+        windows::write_staged((parent_pin, &parent), (&lease_name, token), names)
     }
     #[cfg(unix)]
     {

@@ -75,6 +75,19 @@ impl Partial {
         } else {
             lease.key().to_os_string()
         };
+        if place::is_private_directory(&name)
+            || (cfg!(windows) && crate::files::is_windows_reserved(&name.to_string_lossy()))
+        {
+            lease.release(&helpers.locks);
+            helpers.tidy();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "`{}` is reserved for MA2A downloads; choose another name",
+                    place::PRIVATE_DIRECTORY
+                ),
+            ));
+        }
         let part = place::partial_name(&name);
         let sidecar = place::suffixed(&part, ".meta");
         let staged = place::suffixed(&sidecar, ".tmp");

@@ -245,3 +245,42 @@ fn windows_wildcard_and_control_char_token_paths_are_refused() -> TestResult {
     assert!(!scratch.path().join(".ma2a-a2a-locks").exists());
     Ok(())
 }
+
+#[test]
+fn windows_short_alias_of_reserved_token_name_is_refused() -> TestResult {
+    let scratch = Scratch::new("win-8dot3-reserved")?;
+    let custom = scratch.path().join(".ma2a-a2a-custom");
+    std::fs::write(&custom, "reserved-content")?;
+    let ordinary = scratch.path().join("ordinary long token.txt");
+    std::fs::write(&ordinary, "ordinary-content")?;
+
+    // Initialize `.ma2a-a2a-locks` legitimately, then release the ordinary claim.
+    let init = claim(&ordinary).map_err(|error| error.to_string())?;
+    drop(init);
+    let locks = scratch.path().join(".ma2a-a2a-locks");
+
+    let short_locks = windows_short_name(&locks)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-a2a-locks")?;
+    let short_custom = windows_short_name(&custom)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-a2a-custom")?;
+    let short_ordinary = windows_short_name(&ordinary)?
+        .ok_or("volume did not assign an 8.3 short name to ordinary long token.txt")?;
+
+    for reserved_alias in [&short_locks, &short_custom] {
+        let path = scratch.path().join(reserved_alias);
+        assert!(
+            claim(&path).is_err(),
+            "short alias {reserved_alias} of reserved token path must be refused"
+        );
+        assert!(
+            crate::a2a::token_file::claim_published(&path, "overwrite").is_err(),
+            "claim_published on short alias {reserved_alias} must be refused"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&custom)?, "reserved-content");
+
+    let held_ordinary =
+        claim(&scratch.path().join(&short_ordinary)).map_err(|error| error.to_string())?;
+    drop(held_ordinary);
+    Ok(())
+}

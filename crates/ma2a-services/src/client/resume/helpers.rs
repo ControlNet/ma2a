@@ -161,6 +161,20 @@ impl Helpers {
                 );
             }
         };
+        if super::place::is_private_directory(&lease_key)
+            || (cfg!(windows) && crate::files::is_windows_reserved(&lease_key.to_string_lossy()))
+        {
+            return finish_inside(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "`{PRIVATE_DIRECTORY}` is reserved for MA2A downloads; choose another name"
+                    ),
+                ),
+                false,
+                (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
+            );
+        }
         let lease = match Lease::acquire(&locks, &lease_key) {
             Ok(lease) => lease,
             Err(error) => {

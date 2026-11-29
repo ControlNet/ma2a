@@ -237,4 +237,50 @@ mod tests {
         assert!(!outside_has_helpers);
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_target_using_private_directory_short_alias_is_refused_before_creating_helpers()
+    -> Result<(), String> {
+        use std::os::windows::process::CommandExt as _;
+
+        let base = std::env::temp_dir().join(format!("ma2a-partial-8dot3-{}", std::process::id()));
+        let _stale = std::fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        let private = workspace.join(ma2a_services::client::resume::PRIVATE_DIRECTORY);
+        std::fs::create_dir_all(&private).map_err(|error| error.to_string())?;
+        std::fs::write(private.join("retained.ma2a-part"), b"retained")
+            .map_err(|error| error.to_string())?;
+
+        let output = std::process::Command::new("cmd")
+            .env("MA2A_TARGET", &private)
+            .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!("short-name lookup failed: {}", output.status));
+        }
+        let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if short.is_empty() || short.eq_ignore_ascii_case(".ma2a-downloads") {
+            return Err("volume did not assign an 8.3 short name to .ma2a-downloads".to_owned());
+        }
+
+        let target = workspace.join(&short).join("poison");
+        let opened = partial((&workspace, &format!("{short}/poison")), &target).await;
+        let retained = std::fs::read(private.join("retained.ma2a-part"));
+        let nested_private = private
+            .join(ma2a_services::client::resume::PRIVATE_DIRECTORY)
+            .exists();
+        let poison_exists = private.join("poison").exists();
+        let _cleanup = std::fs::remove_dir_all(&base);
+
+        let error = opened
+            .err()
+            .ok_or("8.3 alias of .ma2a-downloads was opened")?;
+        assert_eq!(error.code, "invalid_tool");
+        assert_eq!(retained.map_err(|e| e.to_string())?, b"retained");
+        assert!(!nested_private);
+        assert!(!poison_exists);
+        Ok(())
+    }
 }

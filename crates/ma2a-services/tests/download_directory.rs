@@ -348,15 +348,23 @@ async fn trailing_separators_and_terminal_dots_are_refused_without_touching_exis
 
 #[cfg(windows)]
 fn windows_short_name(path: &std::path::Path) -> std::io::Result<Option<String>> {
-    use std::os::windows::process::CommandExt as _;
-
-    let output = std::process::Command::new("cmd")
-        .env("MA2A_TARGET", path)
-        .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
+    let display = path.display().to_string();
+    let plain = display.strip_prefix(r"\\?\").unwrap_or(&display);
+    let escaped = plain.replace('\'', "''");
+    let script = format!(
+        "$fso = New-Object -ComObject Scripting.FileSystemObject; \
+         if (Test-Path -LiteralPath '{escaped}' -PathType Container) {{ \
+             $fso.GetFolder('{escaped}').ShortName \
+         }} else {{ \
+             $fso.GetFile('{escaped}').ShortName \
+         }}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
         .output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
-            "cmd short-name lookup failed: {}",
+            "short-name lookup failed: {}",
             output.status
         )));
     }
@@ -409,5 +417,60 @@ async fn windows_long_and_short_names_share_one_download_lease() -> TestResult {
     held_short.sink().0.write_all(b"published-first").await?;
     held_short.finish(true).await?;
     assert_eq!(std::fs::read(&long_path)?, b"published-first");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_short_alias_of_private_directory_is_refused_without_touching_private_dir()
+-> TestResult {
+    let local = TempRoot::new("download-8dot3-private")?;
+    let private = local.path().join(PRIVATE_DIRECTORY);
+    ma2a_services::windows_files::create_protected_dir(&private)?;
+    std::fs::write(private.join("retained.ma2a-part"), b"retained")?;
+
+    let short_private = windows_short_name(&private)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-downloads")?;
+    assert_ne!(short_private.to_ascii_lowercase(), PRIVATE_DIRECTORY);
+
+    for resume in [false, true] {
+        let opened = Partial::open(
+            &local.path().join(&short_private),
+            "peer docs:/file",
+            resume,
+        )
+        .await;
+        assert_eq!(
+            opened.err().map(|error| error.kind()),
+            Some(ErrorKind::InvalidInput),
+            "short alias {short_private} of {PRIVATE_DIRECTORY} must be refused (resume={resume})"
+        );
+    }
+    assert_eq!(
+        std::fs::read(private.join("retained.ma2a-part"))?,
+        b"retained"
+    );
+    assert!(
+        !private.join("locks").exists(),
+        "refused short alias must not leave a lock directory inside private directory"
+    );
+
+    // When `.ma2a-downloads` does not exist yet, passing the short alias it would receive on
+    // creation must also be refused without leaving `.ma2a-downloads` behind.
+    let fresh = TempRoot::new("download-8dot3-fresh")?;
+    let fresh_private = fresh.path().join(PRIVATE_DIRECTORY);
+    std::fs::create_dir(&fresh_private)?;
+    let fresh_short = windows_short_name(&fresh_private)?
+        .ok_or("volume did not assign an 8.3 short name to fresh .ma2a-downloads")?;
+    std::fs::remove_dir(&fresh_private)?;
+
+    let opened_fresh =
+        Partial::open(&fresh.path().join(&fresh_short), "peer docs:/file", false).await;
+    assert_eq!(
+        opened_fresh.err().map(|error| error.kind()),
+        Some(ErrorKind::InvalidInput),
+        "short alias {fresh_short} must be refused even when .ma2a-downloads starts absent"
+    );
+    assert!(!fresh_private.exists());
     Ok(())
 }
