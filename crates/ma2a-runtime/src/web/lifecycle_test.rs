@@ -71,12 +71,7 @@ fn set_forced_only_v6(web: &WebLifecycle, value: Option<bool>) {
 
 fn bound_addr(status: &crate::api::UiStatusView) -> TestResult<SocketAddr> {
     let url = status.url.as_deref().ok_or("missing Web UI url")?;
-    let authority = url.trim_start_matches("http://");
-    let normalized = match authority.split_once("%25") {
-        Some((prefix, suffix)) if authority.starts_with('[') => format!("{prefix}%{suffix}"),
-        _ => authority.to_owned(),
-    };
-    Ok(normalized.parse()?)
+    Ok(url.trim_start_matches("http://").parse()?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,33 +188,31 @@ fn resolved_native_ipv6_scope_and_flow_info_survive_listener_preparation() -> Te
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scoped_link_local_replacement_with_unavailable_destination_keeps_original_reachable()
--> TestResult {
-    let Some((ip, scope_id, unavailable_scope)) =
-        crate::actor::relay_server::find_bindable_link_local_pair()
-    else {
-        return Ok(());
-    };
-    let (_state, web) = setup_web("scoped-link-local-unavailable").await?;
-    let initial_host = format!("{ip}%{scope_id}");
-    let bound = bound_addr(&web.start(&initial_host, 0).await?)?;
-    assert_eq!(
-        bound,
-        SocketAddr::V6(std::net::SocketAddrV6::new(ip, bound.port(), 0, scope_id))
-    );
-    drop(tokio::net::TcpStream::connect(bound).await?);
-
-    let unavailable_host = format!("{ip}%{unavailable_scope}");
-    let err = web
-        .start(&unavailable_host, bound.port())
-        .await
-        .expect_err("unavailable scoped link-local replacement must fail");
-    assert_eq!(err, ProtocolError::UNAVAILABLE);
-    assert_eq!(bound_addr(&web.status().await)?, bound);
-    drop(tokio::net::TcpStream::connect(bound).await?);
-
+async fn scoped_ipv6_hosts_are_refused_as_invalid_input() -> TestResult {
+    let (_state, web) = setup_web("scoped-ipv6-refused").await?;
+    for host in [
+        "fe80::1%2",
+        "fe80::1%eth0",
+        "fe80::1%",
+        "[fe80::1%2]",
+        "::1%2",
+    ] {
+        let err = web
+            .start(host, 0)
+            .await
+            .expect_err("scoped IPv6 host must be refused at lifecycle");
+        assert_eq!(err, ProtocolError::INVALID_INPUT, "{host}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((ip, scope_id, _)) = crate::actor::relay_server::find_bindable_link_local_pair() {
+        let host = format!("{ip}%{scope_id}");
+        let err = web
+            .start(&host, 0)
+            .await
+            .expect_err("bindable scoped link-local host must be refused at lifecycle");
+        assert_eq!(err, ProtocolError::INVALID_INPUT, "{host}");
+    }
     let _stopped = web.stop().await;
     Ok(())
 }

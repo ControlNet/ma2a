@@ -198,9 +198,28 @@ fn ui_password(object: &Map<String, Value>, set: bool) -> Result<CommandKind, Ap
     }
 }
 
+const SCOPED_UI_HOST_REMEDIATION: &str =
+    "WebUI does not support scoped IPv6 addresses; bind a browser-reachable IP address or hostname";
+
+pub(crate) fn is_scoped_ipv6_host(host: &str) -> bool {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped
+        .split_once('%')
+        .is_some_and(|(ip, _zone)| ip.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 fn ui_start(object: &Map<String, Value>) -> Result<CommandKind, ApiError> {
     exact_fields(object, &["version", "operation", "host", "port"])?;
     let host = bounded_text(object, "host", 253)?;
+    if is_scoped_ipv6_host(host.as_str()) {
+        return Err(ApiError::with_remediation(
+            ma2a_core::ProtocolError::INVALID_INPUT,
+            SCOPED_UI_HOST_REMEDIATION,
+        ));
+    }
     if host.as_str().parse::<std::net::IpAddr>().is_err()
         && !host
             .as_str()

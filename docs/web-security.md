@@ -2,8 +2,10 @@
 
 WebUI is stopped when the daemon starts. It opens a listener only after explicit `ma2a ui start`
 and refuses to start until a password is configured. The default binding is `127.0.0.1` with an
-OS-selected port. `--host` may select any local IP address or hostname, including wildcard
-`0.0.0.0`/`::`; `--port` chooses a fixed port. Remote peers are accepted for non-loopback bindings.
+OS-selected port. `--host` may select any browser-reachable local IP address or hostname, including wildcard
+`0.0.0.0`/`::`; `--port` chooses a fixed port. Scoped IPv6 link-local addresses (`%zone`, such as
+`fe80::1%eth0` or `fe80::1%2`) are refused with `invalid_input` because browsers reject IPv6 zone
+identifiers in URLs; bind a browser-reachable address or hostname instead. Remote peers are accepted for non-loopback bindings.
 An explicit binding accepts its configured hostname or resolved IP in Host; a wildcard binding
 accepts any valid Host at the listener port. Origin must still exactly match `http://<Host>`, so
 the UI cannot be served through an HTTPS proxy; a browser request arriving that way is refused.

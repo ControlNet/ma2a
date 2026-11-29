@@ -48,8 +48,9 @@ that pipe private and do not log it.
 WebUI never starts automatically with the daemon, including after daemon restart. `ui init` only
 updates credentials in the running daemon. Run `ma2a start` first, then explicitly run
 `ma2a ui start` to serve HTTP in the background. Set a binding
-with `--host` (IP or hostname, including wildcard addresses) and `--port`; defaults are `127.0.0.1`
-and OS-selected port 0. A repeated start restarts WebUI. Use `ma2a ui status` for its running state
+with `--host` (an unscoped IP address or hostname, including wildcard addresses) and `--port`; defaults are `127.0.0.1`
+and OS-selected port 0. Scoped IPv6 addresses (`%zone`) are unsupported because browsers reject
+zone identifiers in URLs; bind a browser-reachable address or hostname instead. A repeated start restarts WebUI. Use `ma2a ui status` for its running state
 and URL, `ma2a ui stop` to close only HTTP/SSE connections, and `ma2a ui revoke-all` to invalidate
 browser sessions. All UI commands fail when the daemon is stopped. Endpoint identity and networking survive UI
 restarts.

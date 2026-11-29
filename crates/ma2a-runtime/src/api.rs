@@ -42,7 +42,7 @@ pub use agent_views::{
     AgentView, details_value as agent_task_details_value, event_value as agent_event_value,
     summary_value as agent_task_value,
 };
-pub(crate) use codec::request_limit;
+pub(crate) use codec::{is_scoped_ipv6_host, request_limit};
 pub(crate) use codec_agents::AgentCommand;
 pub(crate) use codec_hosted::HostedCommand;
 pub(crate) use codec_processes::ProcessCommand;
@@ -214,7 +214,10 @@ impl From<ProtocolError> for ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.code.fmt(formatter)
+        match self.remediation {
+            Some(remediation) => write!(formatter, "{}: {remediation}", self.code.name()),
+            None => self.code.fmt(formatter),
+        }
     }
 }
 

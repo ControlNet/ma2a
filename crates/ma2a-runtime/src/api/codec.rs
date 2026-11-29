@@ -11,6 +11,8 @@ use super::{
 #[path = "codec/parse.rs"]
 mod parse;
 
+pub(crate) use parse::is_scoped_ipv6_host;
+
 pub(crate) const fn request_limit(command: &Command) -> usize {
     match &command.kind {
         CommandKind::Agent(AgentCommand::Submit(..) | AgentCommand::Send(..)) => {

@@ -40,6 +40,58 @@ async fn ipv6_loopback_uses_the_same_selected_port() -> TestResult {
     server.stop().await
 }
 
+#[test]
+fn ui_start_refuses_scoped_ipv6_hosts_with_invalid_input_and_remediation() -> TestResult {
+    for host in [
+        "fe80::1%2",
+        "fe80::1%eth0",
+        "fe80::1%",
+        "fe80::1%252",
+        "[fe80::1%2]",
+        "::1%2",
+    ] {
+        let request = serde_json::json!({
+            "version": 1,
+            "operation": "ui_start",
+            "host": host,
+            "port": 0,
+        });
+        let raw = serde_json::to_vec(&request)?;
+        let error = ma2a_runtime::api::decode_command(&raw)
+            .expect_err("scoped IPv6 host must be refused at parse");
+        assert_eq!(
+            error.code(),
+            ma2a_core::ProtocolError::INVALID_INPUT,
+            "{host}"
+        );
+        let remediation = error
+            .remediation()
+            .ok_or_else(|| format!("missing remediation for {host}"))?;
+        assert!(
+            remediation.contains("scoped") && remediation.contains("browser-reachable"),
+            "{host}: {remediation}"
+        );
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("invalid_input") && rendered.contains(remediation),
+            "{host}: {rendered}"
+        );
+        let encoded = ma2a_runtime::api::encode_error(error)?;
+        let envelope: serde_json::Value = serde_json::from_slice(&encoded)?;
+        assert_eq!(
+            envelope.get("error").and_then(serde_json::Value::as_str),
+            Some("invalid_input")
+        );
+        assert_eq!(
+            envelope
+                .get("remediation")
+                .and_then(serde_json::Value::as_str),
+            Some(remediation)
+        );
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", windows))]
 mod lifecycle_harness {
     use std::{net::SocketAddr, sync::Arc};

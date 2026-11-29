@@ -61,9 +61,13 @@ impl WebLifecycle {
     /// Starts or restarts the UI, returning only after the listener is bound.
     ///
     /// # Errors
-    /// Returns conflict before password initialization or unavailable when the
-    /// requested host cannot be resolved or its socket cannot be bound.
+    /// Returns invalid input for scoped IPv6 hosts, conflict before password
+    /// initialization, or unavailable when the requested host cannot be resolved
+    /// or its socket cannot be bound.
     pub async fn start(&self, host: &str, port: u16) -> Result<UiStatusView, ProtocolError> {
+        if crate::api::is_scoped_ipv6_host(host) {
+            return Err(ProtocolError::INVALID_INPUT);
+        }
         let mut running = self.running.lock().await;
         if self
             .auth
@@ -81,6 +85,7 @@ impl WebLifecycle {
         .map_err(|_| ProtocolError::UNAVAILABLE)?
         .map_err(|_| ProtocolError::UNAVAILABLE)?
         .map(ma2a_net::canonical_socket_addr)
+        .filter(|address| !matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0))
         .collect();
         #[cfg(test)]
         let forced_only_v6 = *self

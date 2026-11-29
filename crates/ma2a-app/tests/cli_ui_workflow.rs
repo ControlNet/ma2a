@@ -73,6 +73,20 @@ async fn ui_start_requires_password_and_returns_the_daemon_loopback_url() -> Tes
         String::from_utf8_lossy(&busy.stderr)
     );
     drop(occupied);
+    let scoped = fixture.run(&["ui", "start", "--host", "fe80::1%eth0"])?;
+    assert_eq!(
+        scoped.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&scoped.stderr)
+    );
+    let scoped_stderr = String::from_utf8_lossy(&scoped.stderr);
+    assert!(
+        scoped_stderr.contains("invalid_input")
+            && scoped_stderr.contains("scoped")
+            && scoped_stderr.contains("browser-reachable"),
+        "{scoped_stderr}"
+    );
     // When
     let output = fixture.run(&["ui", "start", "--json"])?;
 

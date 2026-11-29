@@ -53,13 +53,7 @@ pub(super) fn valid_same_origin(headers: &HeaderMap, state: &WebState) -> bool {
     // Origin remains mandatory; duplicate or cross-site metadata still fails closed.
     let valid_fetch_site = fetch_site == Some("same-origin")
         || (state.config.binding.is_some() && !headers.contains_key(&fetch_site_name));
-    if !valid_fetch_site || !valid_host_value(host, state) {
-        return false;
-    }
-    let Some(origin_authority) = origin.strip_prefix("http://") else {
-        return false;
-    };
-    origin_authority == host || same_link_local_origin(host, origin_authority, state)
+    valid_host_value(host, state) && origin == format!("http://{host}") && valid_fetch_site
 }
 
 fn valid_host(headers: &HeaderMap, state: &WebState) -> bool {
@@ -101,8 +95,6 @@ fn valid_host_value(host: &str, state: &WebState) -> bool {
         || name
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.to_canonical() == binding_ip)
-        || bracketed_link_local_ipv6(authority.host())
-            .is_some_and(|ip| std::net::IpAddr::V6(ip) == binding_ip)
 }
 
 fn parse_authority_and_port(value: &str) -> Option<(axum::http::uri::Authority, u16)> {
@@ -121,41 +113,6 @@ fn parse_authority_and_port(value: &str) -> Option<(axum::http::uri::Authority, 
         port_text.parse::<u16>().ok()?
     };
     Some((authority, port))
-}
-
-fn same_link_local_origin(host: &str, origin_authority: &str, state: &WebState) -> bool {
-    if !valid_host_value(origin_authority, state) {
-        return false;
-    }
-    let Some((host_auth, host_port)) = parse_authority_and_port(host) else {
-        return false;
-    };
-    let Some((origin_auth, origin_port)) = parse_authority_and_port(origin_authority) else {
-        return false;
-    };
-    host_port == origin_port
-        && bracketed_link_local_ipv6(host_auth.host())
-            .is_some_and(|host_ip| bracketed_link_local_ipv6(origin_auth.host()) == Some(host_ip))
-}
-
-fn bracketed_link_local_ipv6(authority_host: &str) -> Option<std::net::Ipv6Addr> {
-    let inner = authority_host.strip_prefix('[')?.strip_suffix(']')?;
-    let ip_text = match inner.split_once('%') {
-        Some((ip_part, zone_part)) => {
-            let zone = zone_part.strip_prefix("25").unwrap_or(zone_part);
-            if zone.is_empty()
-                || !zone.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
-                })
-            {
-                return None;
-            }
-            ip_part
-        }
-        None => inner,
-    };
-    let ip = ip_text.parse::<std::net::Ipv6Addr>().ok()?;
-    ip.is_unicast_link_local().then_some(ip)
 }
 
 fn secured(mut response: Response) -> Response {
