@@ -440,3 +440,58 @@ async fn cancel_while_both_writes_block_finishes_output_frame_and_releases_super
     assert!(!torn, "downstream writer left torn");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_relay_preserves_supervisor_reject_io_after_output_prefix() -> TestResult {
+    use ma2a_core::service::ServiceError;
+    use ma2a_services::client::{ClientError, hosted, process::ProcessIo};
+
+    // Given: a running Process whose supervisor sends an output prefix then rejects with Io.
+    let harness = Harness::new("relay-reject-io").await?;
+    let (manager, id, credentials, listener) =
+        taken_over(&harness, harness.store.clone(), 92).await?;
+    let supervisor = async {
+        let (_reader, mut writer) = proven(&listener, &credentials).await?;
+        writer
+            .frame(FrameKind::Accept, &encode_reading((0, 0, 7), false))
+            .await?;
+        writer.data(Channel::Output, b"prefix\n").await?;
+        writer.reject(ServiceError::Io).await?;
+        writer.flush().await?;
+        TestResult::Ok(())
+    };
+    let ((mut reader, mut writer), (mut host_reader, mut host_writer)) = pipe_with(1 << 16);
+    let stop = CancellationToken::new();
+    let request = ProcessRequest::Attach(id, LogFrom::Start, false);
+    let scope = ((harness.creator, request_id(93)?), request, &stop);
+    let host = serve(&manager, scope, (&mut host_reader, &mut host_writer));
+    let mut output = Vec::new();
+    let local = ProcessIo::<&[u8], &mut Vec<u8>, Vec<u8>> {
+        input: None,
+        output: &mut output,
+        error: None,
+    };
+    let caller = hosted::attach(
+        (&mut reader, &mut writer),
+        ((id, LogFrom::Start), local),
+        std::future::pending(),
+    );
+    let (report, attached, stood_in) = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        async { tokio::join!(host, caller, supervisor) },
+    ))
+    .await?;
+    stood_in?;
+
+    // Then: the caller receives the prefix and the explicit Io failure instead of Unavailable.
+    assert_eq!(output, b"prefix\n");
+    assert!(
+        matches!(attached, Err(ClientError::Failed(ServiceError::Io))),
+        "{attached:?}"
+    );
+    assert_eq!(
+        report.end,
+        ma2a_services::OperationEnd::Failed(ServiceError::Io)
+    );
+    Ok(())
+}

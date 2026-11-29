@@ -77,7 +77,12 @@ async fn connection(mut stream: Stream, shared: &Shared) {
     let Ok(Ok(request)) = opened else {
         return;
     };
-    let _served = serve_request(request, (&mut reader, &mut writer), shared).await;
+    if let Err(error) = serve_request(request, (&mut reader, &mut writer), shared).await
+        && !writer.terminal_sent()
+        && !writer.is_torn()
+    {
+        let _rejected = writer.reject(error).await;
+    }
     let _flushed = writer.shutdown().await;
 }
 

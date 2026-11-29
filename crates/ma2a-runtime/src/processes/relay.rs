@@ -178,6 +178,9 @@ where
                     .map(Some)
                     .map_err(|_| ServiceError::Unavailable);
             }
+            FrameKind::Reject => {
+                return Err(frame.rejection().unwrap_or(ServiceError::Unavailable));
+            }
             _ => return Err(ServiceError::Unavailable),
         }
     }

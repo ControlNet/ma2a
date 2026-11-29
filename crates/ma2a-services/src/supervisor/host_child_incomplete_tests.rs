@@ -26,7 +26,6 @@ use crate::{FrameReader, FrameWriter};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type ReadEnd = FrameReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>;
-type WriteEnd = FrameWriter<tokio::io::WriteHalf<tokio::io::DuplexStream>>;
 
 struct TempDirectory(std::path::PathBuf);
 
@@ -61,17 +60,6 @@ fn shared_fixture(label: &str) -> TestResult<(TempDirectory, Arc<Shared>)> {
     Ok((directory, shared))
 }
 
-fn duplex_ends() -> (ReadEnd, ReadEnd, WriteEnd) {
-    let (one, two) = tokio::io::duplex(MAX_DATA_CHUNK_LEN);
-    let ((daemon_read, _), (host_read, host_write)) =
-        (tokio::io::split(one), tokio::io::split(two));
-    (
-        FrameReader::new(daemon_read),
-        FrameReader::new(host_read),
-        FrameWriter::new(host_write),
-    )
-}
-
 async fn open_live_attach(
     shared: &Arc<Shared>,
     from: LogFrom,
@@ -80,7 +68,14 @@ async fn open_live_attach(
     ((u64, u64, u64), bool),
     tokio::task::JoinHandle<Result<(), ServiceError>>,
 )> {
-    let (mut reader, mut host_reader, mut host_writer) = duplex_ends();
+    let (one, two) = tokio::io::duplex(MAX_DATA_CHUNK_LEN);
+    let ((daemon_read, _), (host_read, host_write)) =
+        (tokio::io::split(one), tokio::io::split(two));
+    let (mut reader, mut host_reader, mut host_writer) = (
+        FrameReader::new(daemon_read),
+        FrameReader::new(host_read),
+        FrameWriter::new(host_write),
+    );
     let shared = Arc::clone(shared);
     let task = tokio::spawn(async move {
         host_attach::attach(
@@ -96,7 +91,44 @@ async fn open_live_attach(
     Ok((reader, reading, task))
 }
 
-async fn read_body(reader: &mut ReadEnd) -> TestResult<(Vec<u8>, Option<u64>, SupervisorStatus)> {
+type AttachmentBody = (Vec<u8>, Option<u64>, Result<SupervisorStatus, ServiceError>);
+
+async fn start_live(
+    shared: &Arc<Shared>,
+) -> TestResult<(
+    tokio::task::JoinHandle<Result<(), ServiceError>>,
+    tokio::task::JoinHandle<TestResult<AttachmentBody>>,
+)> {
+    let (mut reader, reading, live) = open_live_attach(shared, LogFrom::Start).await?;
+    assert_eq!(reading, ((0, 0, 0), false));
+    Ok((
+        live,
+        tokio::spawn(async move { read_attachment(&mut reader).await }),
+    ))
+}
+
+async fn finish_live(
+    live: tokio::task::JoinHandle<Result<(), ServiceError>>,
+    reading_task: tokio::task::JoinHandle<TestResult<AttachmentBody>>,
+) -> TestResult<(Result<(), ServiceError>, AttachmentBody)> {
+    let attach = tokio::time::timeout(Duration::from_secs(5), live).await??;
+    let body = tokio::time::timeout(Duration::from_secs(5), reading_task).await???;
+    Ok((attach, body))
+}
+
+async fn reopened_attach(
+    shared: &Arc<Shared>,
+    from: LogFrom,
+    expected_reading: ((u64, u64, u64), bool),
+) -> TestResult<AttachmentBody> {
+    let (mut reader, reading, task) = open_live_attach(shared, from).await?;
+    assert_eq!(reading, expected_reading);
+    let body = tokio::time::timeout(Duration::from_secs(5), read_attachment(&mut reader)).await??;
+    tokio::time::timeout(Duration::from_secs(5), task).await???;
+    Ok(body)
+}
+
+async fn read_attachment(reader: &mut ReadEnd) -> TestResult<AttachmentBody> {
     let mut output = Vec::new();
     let mut skipped = None;
     loop {
@@ -108,12 +140,30 @@ async fn read_body(reader: &mut ReadEnd) -> TestResult<(Vec<u8>, Option<u64>, Su
                 return Ok((
                     output,
                     skipped,
-                    SupervisorStatus::from_bytes(frame.payload())?,
+                    Ok(SupervisorStatus::from_bytes(frame.payload())?),
                 ));
             }
+            FrameKind::Reject => return Ok((output, skipped, Err(frame.rejection()?))),
             kind => return Err(format!("unexpected {kind:?}").into()),
         }
     }
+}
+
+fn assert_gap_on_disk(
+    directory: &std::path::Path,
+    ended: SupervisorStatus,
+    (window, tail_from): (LogWindow, u64),
+) -> TestResult {
+    let log_dir = directory.join("log");
+    assert_eq!(status::read(directory)?, Some(ended));
+    assert_eq!(log::window(&log_dir)?, window);
+    let tail = log::read(&log_dir, tail_from, usize::MAX)?;
+    assert_eq!(
+        (tail.start, tail.truncated, tail.next),
+        (window.end, true, window.end)
+    );
+    assert!(tail.records.is_empty());
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -121,9 +171,7 @@ async fn failed_exit_marker_reports_incomplete_log_to_attach_and_disk_reads() ->
     // Given: a running supervisor with an active live attachment from Start.
     let (directory, shared) = shared_fixture("failed-exit-marker")?;
     let log_dir = directory.0.join("log");
-    let (mut reader, reading, live) = open_live_attach(&shared, LogFrom::Start).await?;
-    assert_eq!(reading, ((0, 0, 0), false));
-    let reading_task = tokio::spawn(async move { read_body(&mut reader).await });
+    let (live, reading_task) = start_live(&shared).await?;
 
     // When: a prefix commits, the final append fails, exit-marker sync fails, and the child exits.
     shared.append(Channel::Output, b"head");
@@ -139,33 +187,19 @@ async fn failed_exit_marker_reports_incomplete_log_to_attach_and_disk_reads() ->
     shared.record(ended).await;
 
     // Then: the live attachment receives the prefix, the trailing gap, and the real exit status.
-    tokio::time::timeout(Duration::from_secs(5), live).await???;
-    let (live_bytes, live_skipped, live_status) =
-        tokio::time::timeout(Duration::from_secs(5), reading_task).await???;
-    assert_eq!(live_bytes, b"head");
-    assert_eq!(live_skipped, Some(8));
-    assert_eq!(live_status, ended);
+    let (attach_res, live_body) = finish_live(live, reading_task).await?;
+    attach_res?;
+    assert_eq!(live_body, (b"head".to_vec(), Some(8), Ok(ended)));
 
     // And: a reopened attachment from the old end cursor also sees the gap and real exit status.
-    let (mut reopened_reader, reopened_reading, reopened) =
-        open_live_attach(&shared, LogFrom::Cursor(4)).await?;
-    assert_eq!(reopened_reading, ((4, 0, 8), false));
-    let (reopened_bytes, reopened_skipped, reopened_status) =
-        tokio::time::timeout(Duration::from_secs(5), read_body(&mut reopened_reader)).await??;
-    tokio::time::timeout(Duration::from_secs(5), reopened).await???;
-    assert!(reopened_bytes.is_empty());
-    assert_eq!(reopened_skipped, Some(8));
-    assert_eq!(reopened_status, ended);
+    let reopened = reopened_attach(&shared, LogFrom::Cursor(4), ((4, 0, 8), false)).await?;
+    assert_eq!(reopened, (Vec::new(), Some(8), Ok(ended)));
 
     // And: disk-only reads report the incomplete trailing gap while status keeps the real end.
-    assert_eq!(status::read(&directory.0)?, Some(ended));
-    assert_eq!(log::window(&log_dir)?, LogWindow::new(0, 8));
+    assert_gap_on_disk(&directory.0, ended, (LogWindow::new(0, 8), 4))?;
     let prefix = log::read(&log_dir, 0, usize::MAX)?;
     assert_eq!((prefix.start, prefix.truncated, prefix.next), (0, false, 4));
     assert_eq!(prefix.records, vec![(Channel::Output, b"head".to_vec())]);
-    let tail = log::read(&log_dir, 4, usize::MAX)?;
-    assert_eq!((tail.start, tail.truncated, tail.next), (8, true, 8));
-    assert!(tail.records.is_empty());
     Ok(())
 }
 
@@ -181,9 +215,7 @@ async fn unwritable_log_dir_at_exit_reports_incomplete_log_and_real_termination(
     // Given: a running supervisor with a live attachment whose log directory becomes unwritable.
     let (directory, shared) = shared_fixture("unwritable-log-exit")?;
     let log_dir = directory.0.join("log");
-    let (mut reader, reading, live) = open_live_attach(&shared, LogFrom::Start).await?;
-    assert_eq!(reading, ((0, 0, 0), false));
-    let reading_task = tokio::spawn(async move { read_body(&mut reader).await });
+    let (live, reading_task) = start_live(&shared).await?;
 
     shared.append(Channel::Output, b"head");
     // Seal the current segment so the next append must rotate into the unwritable directory.
@@ -199,19 +231,10 @@ async fn unwritable_log_dir_at_exit_reports_incomplete_log_and_real_termination(
     shared.record(ended).await;
 
     let result = async {
-        tokio::time::timeout(Duration::from_secs(5), live).await???;
-        let (live_bytes, live_skipped, live_status) =
-            tokio::time::timeout(Duration::from_secs(5), reading_task).await???;
-        assert_eq!(live_bytes, b"head");
-        assert_eq!(live_skipped, Some(8));
-        assert_eq!(live_status, ended);
-
-        assert_eq!(status::read(&directory.0)?, Some(ended));
-        assert_eq!(log::window(&log_dir)?, LogWindow::new(0, 8));
-        let tail = log::read(&log_dir, 4, usize::MAX)?;
-        assert_eq!((tail.start, tail.truncated, tail.next), (8, true, 8));
-        assert!(tail.records.is_empty());
-        TestResult::Ok(())
+        let (attach_res, live_body) = finish_live(live, reading_task).await?;
+        attach_res?;
+        assert_eq!(live_body, (b"head".to_vec(), Some(8), Ok(ended)));
+        assert_gap_on_disk(&directory.0, ended, (LogWindow::new(0, 8), 4))
     }
     .await;
     let _restore = std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700));
@@ -221,10 +244,7 @@ async fn unwritable_log_dir_at_exit_reports_incomplete_log_and_real_termination(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_exit_marker_with_empty_prefix_reports_trailing_gap() -> TestResult {
     let (directory, shared) = shared_fixture("failed-exit-empty")?;
-    let log_dir = directory.0.join("log");
-    let (mut reader, reading, live) = open_live_attach(&shared, LogFrom::Start).await?;
-    assert_eq!(reading, ((0, 0, 0), false));
-    let reading_task = tokio::spawn(async move { read_body(&mut reader).await });
+    let (live, reading_task) = start_live(&shared).await?;
 
     shared.log.lock().unwrap().max_file_bytes = Some(4);
     shared.append(Channel::Output, b"lost");
@@ -237,29 +257,14 @@ async fn failed_exit_marker_with_empty_prefix_reports_trailing_gap() -> TestResu
     let ended = SupervisorStatus::Ended(Termination::Exited(5), EndCause::Exited, 55);
     shared.record(ended).await;
 
-    tokio::time::timeout(Duration::from_secs(5), live).await???;
-    let (live_bytes, live_skipped, live_status) =
-        tokio::time::timeout(Duration::from_secs(5), reading_task).await???;
-    assert!(live_bytes.is_empty());
-    assert_eq!(live_skipped, Some(4));
-    assert_eq!(live_status, ended);
+    let (attach_res, live_body) = finish_live(live, reading_task).await?;
+    attach_res?;
+    assert_eq!(live_body, (Vec::new(), Some(4), Ok(ended)));
 
-    let (mut reopened_reader, reopened_reading, reopened) =
-        open_live_attach(&shared, LogFrom::Cursor(0)).await?;
-    assert_eq!(reopened_reading, ((4, 4, 4), true));
-    let (reopened_bytes, reopened_skipped, reopened_status) =
-        tokio::time::timeout(Duration::from_secs(5), read_body(&mut reopened_reader)).await??;
-    tokio::time::timeout(Duration::from_secs(5), reopened).await???;
-    assert!(reopened_bytes.is_empty());
-    assert_eq!(reopened_skipped, None);
-    assert_eq!(reopened_status, ended);
+    let reopened = reopened_attach(&shared, LogFrom::Cursor(0), ((4, 4, 4), true)).await?;
+    assert_eq!(reopened, (Vec::new(), None, Ok(ended)));
 
-    assert_eq!(status::read(&directory.0)?, Some(ended));
-    assert_eq!(log::window(&log_dir)?, LogWindow::new(4, 4));
-    let tail = log::read(&log_dir, 0, usize::MAX)?;
-    assert_eq!((tail.start, tail.truncated, tail.next), (4, true, 4));
-    assert!(tail.records.is_empty());
-    Ok(())
+    assert_gap_on_disk(&directory.0, ended, (LogWindow::new(4, 4), 0))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -267,9 +272,7 @@ async fn failed_final_sync_without_gap_fails_attach_and_disk_reads_while_keeping
 -> TestResult {
     let (directory, shared) = shared_fixture("failed-final-sync")?;
     let log_dir = directory.0.join("log");
-    let (mut reader, reading, live) = open_live_attach(&shared, LogFrom::Start).await?;
-    assert_eq!(reading, ((0, 0, 0), false));
-    let reading_task = tokio::spawn(async move { read_body(&mut reader).await });
+    let (live, reading_task) = start_live(&shared).await?;
 
     shared.append(Channel::Output, b"head");
     shared.log.lock().unwrap().fail_sync = true;
@@ -277,24 +280,18 @@ async fn failed_final_sync_without_gap_fails_attach_and_disk_reads_while_keeping
     let ended = SupervisorStatus::Ended(Termination::Exited(9), EndCause::Exited, 77);
     shared.record(ended).await;
 
-    let attach_result = tokio::time::timeout(Duration::from_secs(5), live).await??;
-    assert_eq!(attach_result, Err(ServiceError::Io));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), reading_task)
-            .await??
-            .is_err()
+    let (attach_res, (live_bytes, _, live_end)) = finish_live(live, reading_task).await?;
+    assert_eq!(attach_res, Err(ServiceError::Io));
+    assert_eq!(
+        (live_bytes, live_end),
+        (b"head".to_vec(), Err(ServiceError::Io))
     );
 
     assert_eq!(status::read(&directory.0)?, Some(ended));
-    assert!(log::window(&log_dir).is_err());
+    assert_eq!(log::window(&log_dir)?, LogWindow::new(0, 4));
     let prefix = log::read(&log_dir, 0, usize::MAX)?;
     assert_eq!(prefix.records, vec![(Channel::Output, b"head".to_vec())]);
-    assert_eq!(prefix.next, 4);
-    assert_eq!(
-        log::read(&log_dir, prefix.next, usize::MAX)
-            .err()
-            .map(|error| error.kind()),
-        Some(std::io::ErrorKind::InvalidData)
-    );
+    let tail_err = log::read(&log_dir, prefix.next, usize::MAX).unwrap_err();
+    assert_eq!(tail_err.kind(), std::io::ErrorKind::InvalidData);
     Ok(())
 }

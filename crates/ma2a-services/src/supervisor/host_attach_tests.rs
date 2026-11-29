@@ -238,3 +238,42 @@ async fn a_continuous_stdin_flood_never_starves_attached_output() -> TestResult 
     attached?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopened_attach_after_final_sync_failure_delivers_prefix_then_rejects_io() -> TestResult {
+    let child = child()?;
+    let window = {
+        let mut log = child.shared.log.lock().unwrap();
+        log.fail_sync = true;
+        log.finish_or_mark_incomplete()
+    };
+    child.shared.output.send_replace(window);
+    let ended = SupervisorStatus::Ended(Termination::Exited(9), EndCause::Exited, 77);
+    child.shared.status.send_replace(ended);
+    let ((mut reader, _writer), (mut host_reader, mut host_writer)) = connection();
+    let attached = super::attach(
+        (&mut host_reader, &mut host_writer),
+        &child.shared,
+        (LogFrom::Start, super::StdinRelay::Disabled),
+    );
+    let daemon = async {
+        assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
+        let mut received = 0;
+        loop {
+            let frame = reader.expect().await?;
+            match frame.kind() {
+                FrameKind::Data => received += frame.data()?.1.len(),
+                FrameKind::Reject => {
+                    assert_eq!(received, OUTPUT);
+                    assert_eq!(frame.rejection()?, ma2a_core::service::ServiceError::Io);
+                    return TestResult::Ok(());
+                }
+                kind => return Err(format!("unexpected {kind:?}").into()),
+            }
+        }
+    };
+    let (attached, daemon) = tokio::join!(attached, daemon);
+    assert_eq!(attached, Err(ma2a_core::service::ServiceError::Io));
+    daemon?;
+    Ok(())
+}

@@ -57,9 +57,6 @@ pub fn window(directory: &Path) -> io::Result<LogWindow> {
             Err(error) => return Err(error),
         };
         let incomplete = sibling_incomplete_log(directory)?;
-        if matches!(incomplete, Some(IncompleteLog::SyncFailed)) {
-            return Err(sync_failed());
-        }
         let trailing_gap = match incomplete {
             Some(IncompleteLog::TrailingGap(gap_end)) => Some(gap_end),
             _ => None,

@@ -96,6 +96,14 @@ async fn detached<R: AsyncRead + Unpin>(reader: &mut FrameReader<R>) -> Result<(
     }
 }
 
+async fn reject<W: AsyncWrite + Unpin>(
+    writer: &mut FrameWriter<W>,
+    error: ServiceError,
+) -> Result<(), ServiceError> {
+    let _rejected = writer.reject(error).await;
+    Err(error)
+}
+
 /// Sends retained then live output from `cursor` until the child ended and all was sent, with
 /// its status as the outcome, or until a detach, checked between frames, with the status it
 /// carries.
@@ -125,8 +133,10 @@ async fn follow<W: AsyncWrite + Unpin>(
             let path = directory.clone();
             let read = tokio::task::spawn_blocking(move || log::read(&path, cursor, BATCH))
                 .await
-                .map_err(|_| ServiceError::Internal)?
-                .map_err(|_| ServiceError::Io)?;
+                .map_err(|_| ServiceError::Internal)?;
+            let Ok(read) = read else {
+                return reject(writer, ServiceError::Io).await;
+            };
             if read.start > cursor {
                 let skipped = encode_skipped(read.start).map_err(|_| ServiceError::Internal)?;
                 writer.frame(FrameKind::Control, &skipped).await?;
@@ -149,7 +159,7 @@ async fn follow<W: AsyncWrite + Unpin>(
         }
         if ended {
             if matches!(shared.incomplete_log(), Some(IncompleteLog::SyncFailed)) {
-                return Err(ServiceError::Io);
+                return reject(writer, ServiceError::Io).await;
             }
             let last = status.borrow().to_bytes();
             return writer.frame(FrameKind::Outcome, &last).await;
