@@ -12,7 +12,7 @@ use std::{
     io,
     ops::ControlFlow,
     os::windows::fs::{MetadataExt as _, OpenOptionsExt as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -64,16 +64,33 @@ pub(super) fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceEr
 }
 
 impl Directory {
-    /// Opens the canonical root directory recorded at exposure time.
+    /// Opens the canonical root directory recorded at exposure time without following a link,
+    /// junction, or other reparse point at any component.
     pub(crate) fn open_root(path: &Path) -> Result<Self, ServiceError> {
-        // The root was canonicalized when it was exposed, so it is pinned as a directory
-        // without refusing a reparse point the owner deliberately exported through. Its path
-        // comes from the pinned handle itself so repointing a junction afterwards cannot move
-        // later operations into another directory.
-        let handle = fs_error::map(crate::windows_files::pin(path, 0))?;
-        if !fs_error::map(handle.metadata())?.is_dir() {
-            return Err(ServiceError::NotADirectory);
+        let mut components = path.components();
+        let Some(prefix @ Component::Prefix(_)) = components.next() else {
+            return Err(ServiceError::InvalidPath);
+        };
+        if components.next() != Some(Component::RootDir) {
+            return Err(ServiceError::InvalidPath);
         }
+        let mut current = PathBuf::new();
+        current.push(prefix);
+        current.push(Component::RootDir);
+        let mut ancestors = Vec::new();
+        for component in components {
+            match component {
+                Component::Normal(part) => {
+                    current.push(part);
+                    ancestors.push(pin(&current)?);
+                }
+                _ => return Err(ServiceError::InvalidPath),
+            }
+        }
+        let handle = match ancestors.pop() {
+            Some(handle) => handle,
+            None => pin(&current)?,
+        };
         let resolved = fs_error::map(crate::windows_files::final_path(&handle))?;
         Ok(Self {
             path: resolved,

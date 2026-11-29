@@ -103,7 +103,10 @@ are invalid:
   through such a directory serves nothing and answers `invalid_path`.
 
 Nothing is resolved lexically. A root name is bound Runtime-wide to one canonical absolute
-directory. Each Space exposes it read-only or read-write.
+directory path, which each Space exposes read-only or read-write. Because that path was canonical
+at exposure, every request reopens it without following a symbolic link, junction, or other reparse
+point at any component: a real directory recreated at the same path keeps working, while a link
+placed at or above the root is refused with `symlink_refused`.
 
 **Containment.** Every ancestor below the root is checked with `lstat`, and symbolic links are
 never followed:

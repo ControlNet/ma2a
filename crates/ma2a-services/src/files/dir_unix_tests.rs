@@ -46,7 +46,7 @@ fn temp_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base = std::env::temp_dir().join(format!("ma2a-files-{label}-{}", std::process::id()));
     let _stale = fs::remove_dir_all(&base);
     fs::create_dir_all(&base)?;
-    Ok(base)
+    Ok(base.canonicalize()?)
 }
 
 type SkipRun = (Result<(), ServiceError>, HashMap<PathBuf, usize>);
@@ -133,5 +133,25 @@ fn remove_tree_terminates_at_depth_limit_after_skips() -> Result<(), Box<dyn std
     assert!(tree.join("deep/far").exists());
 
     fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_root_traverses_execute_only_ancestor() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = temp_root("unix-exec-only")?;
+    let ancestor = base.join("traverse-only");
+    let root = ancestor.join("export");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("ok"), b"hi")?;
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111))?;
+
+    let opened = Directory::open_root(&root);
+
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o755))?;
+    fs::remove_dir_all(&base)?;
+    assert!(opened.is_ok(), "{opened:?}");
     Ok(())
 }

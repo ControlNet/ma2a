@@ -10,7 +10,7 @@ use std::{
     io,
     ops::ControlFlow,
     os::{fd::OwnedFd, unix::ffi::OsStrExt as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -20,16 +20,28 @@ use rustix::{
     io::Errno,
 };
 
-use super::{entry::Entry, stop::Stop};
-use crate::{client::resume::is_private_directory, fs_error};
+use super::entry::Entry;
+use crate::fs_error;
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+const ANCESTOR: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+const ANCESTOR: OFlags = DIRECTORY;
+
 type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
-type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
+pub(super) type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
+
+#[path = "dir_unix_tree.rs"]
+mod tree;
 
 /// One open directory inside an exported root, and its logical path for journaling.
 #[derive(Clone, Debug)]
@@ -42,11 +54,47 @@ fn io(errno: Errno) -> io::Error {
     io::Error::from(errno)
 }
 
+fn open_step(parent: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, ServiceError> {
+    match at::openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        // Platforms disagree on the errno for a final link under `O_NOFOLLOW`, so the
+        // entry itself decides which refusal applies.
+        Err(errno) => match at::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                Err(ServiceError::SymlinkRefused)
+            }
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::Directory => {
+                Err(ServiceError::NotADirectory)
+            }
+            _ => Err(fs_error::service_error(&io(errno))),
+        },
+    }
+}
+
 impl Directory {
-    /// Opens the canonical root directory recorded at exposure time.
+    /// Opens the canonical root directory recorded at exposure time without following a link at
+    /// any component.
     pub(crate) fn open_root(path: &Path) -> Result<Self, ServiceError> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let fd = fs_error::map(at::openat(at::CWD, path, flags, Mode::empty()).map_err(io))?;
+        let mut components = path.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(ServiceError::InvalidPath);
+        }
+        let parts = components
+            .map(|part| match part {
+                Component::Normal(name) => Ok(name),
+                _ => Err(ServiceError::InvalidPath),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fd = if let Some((last, ancestors)) = parts.split_last() {
+            let mut dir =
+                fs_error::map(at::openat(at::CWD, "/", ANCESTOR, Mode::empty()).map_err(io))?;
+            for part in ancestors {
+                dir = open_step(&dir, part, ANCESTOR)?;
+            }
+            open_step(&dir, last, DIRECTORY)?
+        } else {
+            fs_error::map(at::openat(at::CWD, "/", DIRECTORY, Mode::empty()).map_err(io))?
+        };
         Ok(Self {
             fd: Arc::new(fd),
             path: path.to_path_buf(),
@@ -55,21 +103,11 @@ impl Directory {
 
     /// Opens a child directory without following a symbolic link.
     pub(crate) fn child(&self, name: &str) -> Result<Self, ServiceError> {
-        match at::openat(&*self.fd, name, DIRECTORY, Mode::empty()) {
-            Ok(fd) => Ok(Self {
-                fd: Arc::new(fd),
-                path: self.path.join(name),
-            }),
-            // Platforms disagree on the errno for a final link under `O_NOFOLLOW`, so the
-            // entry itself decides which refusal applies.
-            Err(errno) => match self.entry(name)? {
-                Some(entry) if entry.kind == FileKind::Symlink => Err(ServiceError::SymlinkRefused),
-                Some(entry) if entry.kind != FileKind::Directory => {
-                    Err(ServiceError::NotADirectory)
-                }
-                _ => Err(fs_error::service_error(&io(errno))),
-            },
-        }
+        let fd = open_step(&self.fd, OsStr::new(name), DIRECTORY)?;
+        Ok(Self {
+            fd: Arc::new(fd),
+            path: self.path.join(name),
+        })
     }
 
     /// Returns the logical path of this directory.
@@ -129,95 +167,6 @@ impl Directory {
 
     pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
         at::unlinkat(&*self.fd, name, AtFlags::REMOVEDIR).map_err(io)
-    }
-
-    /// Removes a directory tree; links inside it are removed, never followed.
-    ///
-    /// A download's private directory inside the tree is kept with everything in it, so its
-    /// progress survives; the directories above it then stay too, and the removal ends with
-    /// `not_empty` after removing everything else.
-    ///
-    /// Only `depth` levels of directories below `name` are entered; anything deeper is kept, as
-    /// a kept download is, so the work and handles one removal holds stay bounded.
-    pub(crate) fn remove_tree(
-        &self,
-        name: &str,
-        (stop, depth): (&Stop, usize),
-    ) -> Result<(), ServiceError> {
-        self.remove_tree_with(
-            name,
-            ((stop, depth), &|dir, visit| dir.for_each_name(visit)),
-        )
-    }
-
-    fn remove_tree_with(
-        &self,
-        name: &str,
-        ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
-    ) -> Result<(), ServiceError> {
-        let directory = self.child(name)?;
-        // Repeat passes while a pass removes at least one entry: filesystems whose directory
-        // cookies shift on unlink (APFS, FAT, some FUSE mounts) can skip entries in a single pass.
-        loop {
-            if stop.is_set() {
-                return Err(ServiceError::Cancelled);
-            }
-            let mut removed_any = false;
-            let mut outcome = Ok(());
-            // Entries are removed while the directory is read, so memory stays bounded.
-            fs_error::map(list(&directory, &mut |child| {
-                if stop.is_set() {
-                    outcome = Err(ServiceError::Cancelled);
-                    return ControlFlow::Break(());
-                }
-                // A non-UTF-8 name cannot be addressed remotely; it keeps the directory non-empty.
-                let Some(child) = child else {
-                    return ControlFlow::Continue(());
-                };
-                if child == "." || child == ".." || is_private_directory(OsStr::new(child)) {
-                    return ControlFlow::Continue(());
-                }
-                let entry_result = match directory.entry(child) {
-                    // A subdirectory left non-empty by a kept download does not stop its siblings.
-                    Ok(Some(entry)) if entry.kind == FileKind::Directory => {
-                        let Some(below) = depth.checked_sub(1) else {
-                            return ControlFlow::Continue(());
-                        };
-                        match directory.remove_tree_with(child, ((stop, below), list)) {
-                            Ok(()) => {
-                                removed_any = true;
-                                Ok(())
-                            }
-                            Err(ServiceError::NotEmpty) => Ok(()),
-                            Err(error) => Err(error),
-                        }
-                    }
-                    Ok(Some(_)) => {
-                        let removed = fs_error::map(directory.remove_file(child));
-                        if removed.is_ok() {
-                            removed_any = true;
-                            stop.step(child);
-                        }
-                        removed
-                    }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = entry_result {
-                    outcome = Err(error);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            }))?;
-            outcome?;
-            if stop.is_set() {
-                return Err(ServiceError::Cancelled);
-            }
-            match fs_error::map(self.remove_dir(name)) {
-                Err(ServiceError::NotEmpty) if removed_any => {}
-                result => return result,
-            }
-        }
     }
 
     /// Renames `from` in this directory to `to`, replacing an existing destination.

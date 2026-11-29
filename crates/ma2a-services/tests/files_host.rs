@@ -280,6 +280,61 @@ async fn symlinks_are_reported_but_never_followed() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_swapped_at_or_above_the_root_is_refused() -> TestResult {
+    let base = TempRoot::new("root-swap")?;
+    let parent = base.path().join("parent");
+    let export = parent.join("export");
+    let outside = base.path().join("outside");
+    fs::create_dir_all(&export)?;
+    fs::write(export.join("hello.txt"), b"original")?;
+    fs::create_dir_all(outside.join("export"))?;
+    fs::write(outside.join("secret.txt"), b"outside")?;
+    fs::write(outside.join("export/secret.txt"), b"outside-nested")?;
+
+    // Before replacement: the canonical root serves its files.
+    let (frames, _) = serve(&export, FilesRequest::Stat(path("docs:/hello.txt")?), None).await?;
+    assert!(matches!(outcome(&frames)?, Ok(FilesResult::Metadata(_))));
+
+    // Swapping a symlink in at the root itself refuses requests without following it.
+    fs::remove_dir_all(&export)?;
+    std::os::unix::fs::symlink(&outside, &export)?;
+    for request in [
+        FilesRequest::Stat(path("docs:/secret.txt")?),
+        FilesRequest::List(path("docs:/")?, None),
+        FilesRequest::Read(path("docs:/secret.txt")?, 0, 10),
+    ] {
+        let (frames, _) = serve(&export, request, None).await?;
+        assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    }
+    let write = FilesRequest::Write(path("docs:/pwned")?, WriteMode::CreateNew, 3);
+    let (frames, _) = serve(&export, write, Some(b"bad")).await?;
+    assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    assert!(!outside.join("pwned").exists());
+
+    // Recreating a real directory at the same canonical path keeps working.
+    fs::remove_file(&export)?;
+    fs::create_dir(&export)?;
+    fs::write(export.join("fresh.txt"), b"fresh")?;
+    let (frames, _) = serve(&export, FilesRequest::Stat(path("docs:/fresh.txt")?), None).await?;
+    assert!(matches!(outcome(&frames)?, Ok(FilesResult::Metadata(_))));
+
+    // Swapping a symlink in at an ancestor above the root also refuses requests.
+    fs::remove_dir_all(&parent)?;
+    std::os::unix::fs::symlink(&outside, &parent)?;
+    for request in [
+        FilesRequest::Stat(path("docs:/secret.txt")?),
+        FilesRequest::List(path("docs:/")?, None),
+    ] {
+        let (frames, _) = serve(&export, request, None).await?;
+        assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    }
+
+    fs::remove_file(&parent)?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn special_files_are_never_opened() -> TestResult {
@@ -544,3 +599,75 @@ async fn a_file_whose_acl_refuses_removal_reports_permission_denied() -> TestRes
     assert!(file.exists());
     Ok(())
 }
+
+#[cfg(windows)]
+fn mklink_junction(link: &Path, target: &Path) -> TestResult {
+    let strip = |value: &Path| {
+        let text = value.to_string_lossy();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    };
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J", &strip(link), &strip(target)])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("mklink /J failed: {status}").into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_junction_swapped_at_or_above_the_root_is_refused() -> TestResult {
+    let base = TempRoot::new("root-swap")?;
+    let parent = base.path().join("parent");
+    let export = parent.join("export");
+    let outside = base.path().join("outside");
+    fs::create_dir_all(&export)?;
+    fs::write(export.join("hello.txt"), b"original")?;
+    fs::create_dir_all(outside.join("export"))?;
+    fs::write(outside.join("secret.txt"), b"outside")?;
+    fs::write(outside.join("export").join("secret.txt"), b"outside-nested")?;
+
+    // Before replacement: the canonical root serves its files.
+    let (frames, _) = serve(&export, FilesRequest::Stat(path("docs:/hello.txt")?), None).await?;
+    assert!(matches!(outcome(&frames)?, Ok(FilesResult::Metadata(_))));
+
+    // Swapping a junction in at the root itself refuses requests without following it.
+    fs::remove_dir_all(&export)?;
+    mklink_junction(&export, &outside)?;
+    for request in [
+        FilesRequest::Stat(path("docs:/secret.txt")?),
+        FilesRequest::List(path("docs:/")?, None),
+        FilesRequest::Read(path("docs:/secret.txt")?, 0, 10),
+    ] {
+        let (frames, _) = serve(&export, request, None).await?;
+        assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    }
+    let write = FilesRequest::Write(path("docs:/pwned")?, WriteMode::CreateNew, 3);
+    let (frames, _) = serve(&export, write, Some(b"bad")).await?;
+    assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    assert!(!outside.join("pwned").exists());
+
+    // Recreating a real directory at the same canonical path keeps working.
+    fs::remove_dir(&export)?;
+    fs::create_dir(&export)?;
+    fs::write(export.join("fresh.txt"), b"fresh")?;
+    let (frames, _) = serve(&export, FilesRequest::Stat(path("docs:/fresh.txt")?), None).await?;
+    assert!(matches!(outcome(&frames)?, Ok(FilesResult::Metadata(_))));
+
+    // Swapping a junction in at an ancestor above the root also refuses requests.
+    fs::remove_dir_all(&parent)?;
+    mklink_junction(&parent, &outside)?;
+    for request in [
+        FilesRequest::Stat(path("docs:/secret.txt")?),
+        FilesRequest::List(path("docs:/")?, None),
+    ] {
+        let (frames, _) = serve(&export, request, None).await?;
+        assert_eq!(rejection(&frames)?, ServiceError::SymlinkRefused);
+    }
+
+    fs::remove_dir(&parent)?;
+    Ok(())
+}
+
