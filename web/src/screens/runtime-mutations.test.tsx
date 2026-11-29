@@ -158,3 +158,31 @@ test("refuses creating a different Space name while an unresolved creation is pe
   expect(actions.createSpace).not.toHaveBeenCalled()
   expect(form.getByRole("status")).toHaveTextContent(/Alpha/)
 })
+
+test.each([
+  ["fe80::1234%2", "Configured at [fe80::1234%2]:8443."],
+  ["::1", "Configured at [::1]:8443."],
+  ["127.0.0.1", "Configured at 127.0.0.1:8443."],
+])("Private Relay configuration status brackets IPv6 host %s", async (host, expectedStatus) => {
+  const user = userEvent.setup()
+  const actions = {
+    ...runtimeActions(),
+    configurePrivateRelay: async () => ({
+      configured: true,
+      mode: "external_termination" as const,
+      host,
+      port: 8443,
+      online: true,
+    }),
+  }
+  render(<RelaysInspector actions={actions} />)
+  const form = within(screen.getByRole("form", { name: "Configure the Private Relay" }))
+
+  await user.click(form.getByRole("button", { name: "External" }))
+  await user.type(form.getByLabelText("Listen address"), "127.0.0.1:8443")
+  await user.type(form.getByLabelText("Public HTTPS URL"), "https://relay.example")
+  await user.type(form.getByLabelText("Served Space IDs"), "ab".repeat(32))
+  await user.click(form.getByRole("button", { name: "Configure private" }))
+
+  expect(await form.findByText(expectedStatus)).toBeInTheDocument()
+})

@@ -58,7 +58,10 @@ export function RelaysInspector({
             void actions
               .configurePrivateRelay(configuration)
               .then(
-                (relay) => setPrivateMessage(`Configured at ${relay.host}:${relay.port}.`),
+                (relay) => {
+                  const host = relay.host.includes(":") ? `[${relay.host}]` : relay.host
+                  setPrivateMessage(`Configured at ${host}:${relay.port}.`)
+                },
                 (error: unknown) => setPrivateMessage(failure(error, "Private Relay")),
               )
               .finally(() => {
