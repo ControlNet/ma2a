@@ -31,8 +31,8 @@ pub(super) const CREATED_CONTENT: &[u8] = b"ma2a-download-directory v1\n";
 ///
 /// # Errors
 /// Returns [`io::ErrorKind::InvalidInput`] when `destination` has no file name, is named
-/// like the private directory itself, or on Windows contains a reserved or trailing-dot/space
-/// component.
+/// like the private directory itself, or on Windows contains a reserved, colon-containing, or
+/// trailing-dot/space component.
 pub fn partial_path(destination: &Path) -> io::Result<PathBuf> {
     let name = file_name(destination)?;
     Ok(destination
@@ -58,7 +58,7 @@ pub fn is_private_directory(name: &OsStr) -> bool {
 }
 
 /// Returns the destination's file name, refusing one named like the private directory or,
-/// on Windows, any destination component with trailing dots/spaces or a reserved device name.
+/// on Windows, any destination component with `:`, trailing dots/spaces, or a reserved device name.
 pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
     let name = destination
         .file_name()
@@ -80,9 +80,10 @@ fn check_windows_components(destination: &Path) -> io::Result<()> {
         let std::path::Component::Normal(part) = component else {
             continue;
         };
-        let invalid = part.as_encoded_bytes().ends_with(b".")
+        let invalid = part.as_encoded_bytes().contains(&b':')
+            || part.as_encoded_bytes().ends_with(b".")
             || part.as_encoded_bytes().ends_with(b" ")
-            || part.to_str().is_some_and(crate::files::is_windows_reserved);
+            || crate::files::is_windows_reserved(&part.to_string_lossy());
         if invalid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

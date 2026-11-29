@@ -39,18 +39,29 @@ impl Drop for TempDir {
 #[tokio::test]
 async fn trailing_period_and_space_destinations_are_rejected_without_touching_existing_file()
 -> TestResult {
+    use std::os::windows::ffi::OsStringExt as _;
+
     let dir = TempDir::new("reserved")?;
     let report = dir.path().join("report");
     fs::write(&report, b"original")?;
 
-    let nested = dir.path().join("sub.").join("report");
-    let bad_names = ["report.", "report ", "report..", "CON", "NUL.txt"];
+    let bad_names = [
+        "report.",
+        "report ",
+        "report..",
+        "CON",
+        "NUL.txt",
+        "report:stream",
+        "report.:stream",
+        "CON:foo",
+        "NUL:bar",
+    ];
     for bad in bad_names {
         let destination = dir.path().join(bad);
         assert_eq!(
             partial_path(&destination).err().map(|e| e.kind()),
             Some(ErrorKind::InvalidInput),
-            "{bad}: partial_path must reject Windows reserved/trailing-dot/space name"
+            "{bad}: partial_path must reject Windows reserved/trailing-dot/space/ADS name"
         );
         for resume in [false, true] {
             let opened = Partial::open(&destination, "peer docs:/file", resume).await;
@@ -61,17 +72,34 @@ async fn trailing_period_and_space_destinations_are_rejected_without_touching_ex
             );
         }
     }
-    assert_eq!(
-        partial_path(&nested).err().map(|e| e.kind()),
-        Some(ErrorKind::InvalidInput)
-    );
-    assert_eq!(
-        Partial::open(&nested, "peer docs:/file", false)
-            .await
-            .err()
-            .map(|e| e.kind()),
-        Some(ErrorKind::InvalidInput)
-    );
+
+    let unpaired = std::ffi::OsString::from_wide(&[
+        u16::from(b'C'),
+        u16::from(b'O'),
+        u16::from(b'N'),
+        u16::from(b'.'),
+        0xD800,
+    ]);
+    let nested_paths = [
+        dir.path().join("sub.").join("report"),
+        dir.path().join("sub:ads").join("report"),
+        dir.path().join(&unpaired),
+    ];
+    for nested in nested_paths {
+        assert_eq!(
+            partial_path(&nested).err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput),
+            "{nested:?}: partial_path must reject invalid Windows component"
+        );
+        assert_eq!(
+            Partial::open(&nested, "peer docs:/file", false)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput),
+            "{nested:?}: Partial::open must reject invalid Windows component"
+        );
+    }
 
     assert_eq!(fs::read(&report)?, b"original");
     let entries = fs::read_dir(dir.path())?
