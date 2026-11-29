@@ -110,10 +110,16 @@ fn parse_authority_and_port(value: &str) -> Option<(axum::http::uri::Authority, 
         return None;
     }
     let authority = value.parse::<axum::http::uri::Authority>().ok()?;
-    if authority.port().is_some() && authority.port_u16().is_none() {
-        return None;
-    }
-    let port = authority.port_u16().unwrap_or(80);
+    let suffix = authority.as_str().strip_prefix(authority.host())?;
+    let port = if suffix.is_empty() {
+        80
+    } else {
+        let port_text = suffix.strip_prefix(':')?;
+        if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        port_text.parse::<u16>().ok()?
+    };
     Some((authority, port))
 }
 
@@ -175,6 +181,9 @@ fn secured(mut response: Response) -> Response {
     response
 }
 
+#[cfg(test)]
+#[path = "headers_port_test.rs"]
+mod port_tests;
 #[cfg(test)]
 #[path = "headers_test.rs"]
 mod tests;

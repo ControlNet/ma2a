@@ -22,14 +22,14 @@ use crate::{
     },
 };
 
-struct TempDir(std::path::PathBuf);
+pub(super) struct TempDir(std::path::PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-async fn open_test_auth()
+pub(super) async fn open_test_auth()
 -> Result<(TempDir, WebAuthService), Box<dyn std::error::Error + Send + Sync>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = TempDir(std::env::temp_dir().join(format!(
@@ -52,12 +52,11 @@ async fn open_test_auth()
     Ok((dir, auth))
 }
 
-async fn send_guard_request(
+pub(super) async fn send_guard_request_on_port(
     auth: WebAuthService,
-    binding: Option<(&str, &str)>,
+    (binding, port): (Option<(&str, &str)>, u16),
     (peer, host): (&str, &str),
 ) -> Result<StatusCode, Box<dyn std::error::Error + Send + Sync>> {
-    let port = 43_210;
     let binding = binding
         .map(|(bind_host, addr)| {
             Ok::<_, std::net::AddrParseError>(Arc::new(WebBinding {
@@ -77,6 +76,14 @@ async fn send_guard_request(
         .header("host", host)
         .body(Body::empty())?;
     Ok(router.oneshot(request).await?.status())
+}
+
+async fn send_guard_request(
+    auth: WebAuthService,
+    binding: Option<(&str, &str)>,
+    (peer, host): (&str, &str),
+) -> Result<StatusCode, Box<dyn std::error::Error + Send + Sync>> {
+    send_guard_request_on_port(auth, (binding, 43_210), (peer, host)).await
 }
 
 async fn send_same_origin_login(
