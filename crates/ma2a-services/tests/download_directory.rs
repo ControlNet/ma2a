@@ -291,3 +291,49 @@ async fn an_operators_files_in_its_private_directory_are_kept() -> TestResult {
     assert_eq!(std::fs::read_dir(&directory)?.count(), 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn trailing_separators_and_terminal_dots_are_refused_without_touching_existing_files()
+-> TestResult {
+    let local = TempRoot::new("download-dir-syntax")?;
+    let existing = local.path().join("existing");
+    std::fs::write(&existing, b"original")?;
+
+    let bad_paths = [
+        local.path().join("absent/"),
+        local.path().join("absent/."),
+        local.path().join("absent/./"),
+        local.path().join("existing/"),
+        local.path().join("existing/."),
+        local.path().join("existing/./"),
+    ];
+    #[cfg(windows)]
+    let extra_windows = [
+        local.path().join("absent\\"),
+        local.path().join("absent\\."),
+        local.path().join("existing\\"),
+        local.path().join("existing\\."),
+    ];
+    #[cfg(not(windows))]
+    let extra_windows: [std::path::PathBuf; 0] = [];
+
+    for destination in bad_paths.into_iter().chain(extra_windows) {
+        assert_eq!(
+            partial_path(&destination).err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput),
+            "{destination:?}: partial_path must reject trailing separator or terminal dot"
+        );
+        for resume in [false, true] {
+            let opened = Partial::open(&destination, "peer docs:/file", resume).await;
+            assert_eq!(
+                opened.err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidInput),
+                "{destination:?} (resume={resume}): Partial::open must reject trailing separator or terminal dot"
+            );
+        }
+    }
+
+    assert_eq!(std::fs::read(&existing)?, b"original");
+    assert!(!local.path().join(PRIVATE_DIRECTORY).exists());
+    Ok(())
+}

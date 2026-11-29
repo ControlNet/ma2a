@@ -34,7 +34,7 @@ mod sidecar;
 
 use helpers::Helpers;
 use lease::Lease;
-pub use place::{PRIVATE_DIRECTORY, is_private_directory, partial_path};
+pub use place::{PRIVATE_DIRECTORY, destination_file_name, is_private_directory, partial_path};
 use sidecar::SIDECAR_MAGIC;
 
 /// How a no-clobber publication move ended.

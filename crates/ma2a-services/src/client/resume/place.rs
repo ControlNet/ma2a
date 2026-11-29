@@ -57,20 +57,45 @@ pub fn is_private_directory(name: &OsStr) -> bool {
         .eq_ignore_ascii_case(PRIVATE_DIRECTORY.as_bytes())
 }
 
-/// Returns the destination's file name, refusing one named like the private directory or,
-/// on Windows, any destination component with `:`, trailing dots/spaces, or a reserved device name.
-pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
+/// Returns `destination`'s file name after validating its path components.
+///
+/// Refuses paths without a terminal file name (including raw trailing separators and terminal
+/// dot components) or, on Windows, any component with `:`, trailing dots/spaces, or a reserved
+/// device name.
+///
+/// # Errors
+/// Returns [`io::ErrorKind::InvalidInput`] when `destination` fails validation.
+pub fn destination_file_name(destination: &Path) -> io::Result<&OsStr> {
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    // `Path::file_name` strips trailing separators and terminal `.` components, so require the
+    // raw path bytes to end with the resolved file name itself.
+    if !destination
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    }
+    #[cfg(windows)]
+    check_windows_components(destination)?;
+    Ok(name)
+}
+
+/// Returns the destination's file name, refusing one named like the private directory or
+/// anything [`destination_file_name`] refuses.
+pub(super) fn file_name(destination: &Path) -> io::Result<&OsStr> {
+    let name = destination_file_name(destination)?;
     if is_private_directory(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("`{PRIVATE_DIRECTORY}` is reserved for MA2A downloads; choose another name"),
         ));
     }
-    #[cfg(windows)]
-    check_windows_components(destination)?;
     Ok(name)
 }
 
@@ -81,6 +106,7 @@ fn check_windows_components(destination: &Path) -> io::Result<()> {
             continue;
         };
         let invalid = part.as_encoded_bytes().contains(&b':')
+            || part.as_encoded_bytes().contains(&b'/')
             || part.as_encoded_bytes().ends_with(b".")
             || part.as_encoded_bytes().ends_with(b" ")
             || crate::files::is_windows_reserved(&part.to_string_lossy());
