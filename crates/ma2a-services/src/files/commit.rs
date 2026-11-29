@@ -144,11 +144,16 @@ fn create_new_checked(
     (temporary, destination): (&str, &str),
 ) -> Result<bool, ServiceError> {
     match create_new(directory, (temporary, destination)) {
-        Err(ServiceError::AlreadyExists) => {
+        Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
             // Re-check a collision so a late Windows 8.3 alias of a reserved entry reports
-            // InvalidPath rather than AlreadyExists.
-            directory.entry(destination)?;
-            Err(ServiceError::AlreadyExists)
+            // InvalidPath and a colliding entry reports AlreadyExists, while a real permission
+            // refusal on an absent destination stays PermissionDenied.
+            let existing = directory.entry(destination)?;
+            Err(if existing.is_some() {
+                ServiceError::AlreadyExists
+            } else {
+                error
+            })
         }
         result => result,
     }
@@ -160,19 +165,24 @@ fn replace(
     directory: &Directory,
     (temporary, destination): (&str, &str),
 ) -> Result<bool, ServiceError> {
+    let mut last_error = ServiceError::AlreadyExists;
     for _ in 0..4 {
-        match create_new(directory, (temporary, destination)) {
+        let error = match create_new(directory, (temporary, destination)) {
             Ok(staging_gone) => return Ok(staging_gone),
-            Err(ServiceError::AlreadyExists | ServiceError::PermissionDenied) => {}
+            Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => error,
             Err(error) => return Err(error),
-        }
+        };
+        last_error = error;
         let Some((entry, resolved)) = directory.entry_resolved(destination)? else {
+            if error == ServiceError::PermissionDenied {
+                return Err(ServiceError::PermissionDenied);
+            }
             continue;
         };
         entry.require(FileKind::File)?;
         return fs_error::map(directory.rename(temporary, (directory, &resolved))).map(|()| true);
     }
-    Err(ServiceError::AlreadyExists)
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -226,6 +236,10 @@ mod test_hooks {
             .remove(directory)
     }
 }
+
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod tests;
 
 #[cfg(all(test, windows))]
 #[path = "commit_windows_tests.rs"]

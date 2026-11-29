@@ -136,3 +136,85 @@ fn write_refuses_alias_matching_own_write_staging_file() -> Result<(), Box<dyn s
     assert_eq!(committed, Err(ServiceError::InvalidPath));
     Ok(())
 }
+
+struct DenyWriteGuard(PathBuf);
+
+impl Drop for DenyWriteGuard {
+    fn drop(&mut self) {
+        let _restored = set_deny_write(&self.0, false);
+    }
+}
+
+fn set_deny_write(dir: &Path, deny: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = Command::new("icacls");
+    command.arg(dir);
+    if deny {
+        command.args(["/deny", "*S-1-1-0:(WD,AD)"]);
+    } else {
+        command.args(["/remove:d", "*S-1-1-0"]);
+    }
+    let status = command.stdout(std::process::Stdio::null()).status()?;
+    if !status.success() {
+        return Err(format!("icacls failed on {}: {status}", dir.display()).into());
+    }
+    Ok(())
+}
+
+#[test]
+fn create_new_and_replace_handle_permission_denied_and_late_reserved_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = temp_root("late-dir-alias")?;
+    let downloads = root.0.join(".ma2a-downloads");
+    fs::create_dir(&downloads)?;
+    let alias = short_name(&downloads)?;
+    assert_ne!(alias, ".ma2a-downloads");
+    fs::remove_dir(&downloads)?;
+
+    // When link/rename fails with PermissionDenied while a reserved alias exists, CreateNew
+    // still re-checks and reports InvalidPath rather than PermissionDenied.
+    let remote = rp(&alias)?;
+    let (parent, name, existing) = resolve::destination(&root.0, &remote)?;
+    assert!(existing.is_none());
+    let mut temp = TempFile::create(parent, ".ma2a-write-late-dir.tmp")?;
+    temp.write(b"payload")?;
+    fs::create_dir(&downloads)?;
+    assert_eq!(short_name(&downloads)?, alias);
+    {
+        set_deny_write(&root.0, true)?;
+        let _restore = DenyWriteGuard(root.0.clone());
+        let result = temp.finalize(name, WriteMode::CreateNew);
+        assert_eq!(result, Err(ServiceError::InvalidPath));
+        assert!(downloads.is_dir());
+    }
+    fs::remove_dir(&downloads)?;
+
+    // When the destination is absent and the directory denies publication, Replace preserves
+    // PermissionDenied instead of looping into AlreadyExists.
+    let absent = rp("absent.txt")?;
+    let (parent, name, existing) = resolve::destination(&root.0, &absent)?;
+    assert!(existing.is_none());
+    let mut temp = TempFile::create(parent, ".ma2a-write-ro-dir.tmp")?;
+    temp.write(b"payload")?;
+    {
+        set_deny_write(&root.0, true)?;
+        let _restore = DenyWriteGuard(root.0.clone());
+        assert_eq!(
+            temp.finalize(name, WriteMode::Replace),
+            Err(ServiceError::PermissionDenied)
+        );
+        assert!(!root.0.join("absent.txt").exists());
+    }
+
+    // A late ordinary directory reports AlreadyExists under CreateNew, never PermissionDenied.
+    let ordinary = rp("ordinary-late-dir")?;
+    let (parent, name, existing) = resolve::destination(&root.0, &ordinary)?;
+    assert!(existing.is_none());
+    let mut temp = TempFile::create(parent, ".ma2a-write-ord-dir.tmp")?;
+    temp.write(b"payload")?;
+    fs::create_dir(root.0.join("ordinary-late-dir"))?;
+    assert_eq!(
+        temp.finalize(name, WriteMode::CreateNew),
+        Err(ServiceError::AlreadyExists)
+    );
+    Ok(())
+}
