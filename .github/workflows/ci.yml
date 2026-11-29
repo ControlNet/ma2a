@@ -46,7 +46,7 @@ jobs:
         run: cargo test --locked -p ma2a-store --test key_permissions
       - name: Check Windows file identity and private ACLs natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor files::platform supervisor::log::tests
+        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers files::platform files::rename_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
       - name: Check Process stdin closure on Windows natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-services --test windows_host
@@ -82,6 +82,9 @@ jobs:
       - name: Check Process supervisor pipe names natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib processes::windows_tests
+      - name: Check Agent cancel expiry natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-runtime --lib agents::cancel_expiry_tests
       - name: Check native relay TLS natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-net --test relay_tls
