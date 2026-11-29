@@ -136,7 +136,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-          - os: macos-15-intel
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: windows-latest
             target: aarch64-pc-windows-msvc
@@ -177,13 +177,15 @@ jobs:
               ;;
           esac
           {
+            echo "$ uname -m"
+            uname -m
             echo "$ $smoke_command"
             bash -c "$smoke_command"
           } > architecture-evidence/smoke.log 2>&1
           smoke_exit=$?
           set -e
-          printf 'target=%s\ncompile_exit=%s\npackage_exit=%s\nsmoke_exit=%s\n' \
-            "${{ matrix.target }}" "$compile_exit" "$package_exit" "$smoke_exit" \
+          printf 'target=%s\nhost_arch=%s\ncompile_exit=%s\npackage_exit=%s\nsmoke_exit=%s\n' \
+            "${{ matrix.target }}" "$(uname -m)" "$compile_exit" "$package_exit" "$smoke_exit" \
             > architecture-evidence/results.txt
           test -s architecture-evidence/compile.log
           test -s architecture-evidence/package.log
