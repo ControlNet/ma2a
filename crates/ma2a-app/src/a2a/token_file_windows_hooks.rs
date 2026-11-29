@@ -9,6 +9,8 @@ use std::{
 pub(crate) enum HookPoint {
     PublishValidated,
     TargetMoved,
+    LocksCreated,
+    InitLockExists,
 }
 
 type HookEntry = (HookPoint, PathBuf, Box<dyn FnOnce() + Send>);

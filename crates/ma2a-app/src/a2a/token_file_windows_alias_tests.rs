@@ -244,3 +244,6 @@ fn publish_retries_and_refuses_reserved_alias_taking_freed_name() -> TestResult 
     assert_eq!(windows_short_name(&custom)?, Some(short_custom));
     Ok(())
 }
+
+#[path = "token_file_windows_locks_tests.rs"]
+mod locks_tests;
