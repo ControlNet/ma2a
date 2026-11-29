@@ -156,8 +156,10 @@ generations left after it (255 minus its generation) must be at least its non-ow
 and its revocations plus its non-owner members must not exceed 64, the most revocations one
 manifest carries. A removal (a manifest that revokes an Endpoint and whose non-owner members are a strict subset of the previous ones, so swapping one member for another is not a removal) uses one
 generation and one revocation for each member it frees, so it keeps this true, and it is still
-signed for a history from before this rule that already broke it. A change that would break the
-rule, including an enrollment, fails with `SpaceHistoryFull` and commits nothing.
+signed for a history from before this rule that already broke the reserve rule as long as the
+resulting manifest keeps at most 255 generations and 64 revocations. A change that would break
+either limit, including an enrollment or a removal past 255 generations or 64 revocations, fails
+with `SpaceHistoryFull` and commits nothing.
 
 ## Golden Vector
 

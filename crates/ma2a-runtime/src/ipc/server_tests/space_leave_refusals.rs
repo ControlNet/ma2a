@@ -17,9 +17,12 @@ use super::{
 };
 use crate::{EnrollmentAttempt, EnrollmentCreation, SpaceDepartureErrorCode};
 
-const PROMPT: Duration = Duration::from_secs(10);
+#[path = "space_leave_revocation_ceiling.rs"]
+mod revocation_ceiling;
 
-fn now_ms() -> TestResult<u64> {
+pub(super) const PROMPT: Duration = Duration::from_secs(10);
+
+pub(super) fn now_ms() -> TestResult<u64> {
     Ok(u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -27,7 +30,7 @@ fn now_ms() -> TestResult<u64> {
     )?)
 }
 
-async fn enroll_member(
+pub(super) async fn enroll_member(
     (owner, member): (&Runtime, &Runtime),
     space: SpaceId,
     req_byte: u8,

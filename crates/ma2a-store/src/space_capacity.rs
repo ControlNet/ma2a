@@ -57,8 +57,8 @@ pub(crate) fn admit(
     )
 }
 
-/// Whether `generation` fits; outside a `removal`, also whether `others` non-owner members
-/// beside `revoked` revocation entries can each still be removed by a later generation.
+/// Whether `generation` and `revoked` fit; outside a `removal`, also whether `others` non-owner
+/// members beside `revoked` revocation entries can each still be removed by a later generation.
 const fn fits(
     generation: u64,
     removal: bool,
@@ -72,7 +72,7 @@ const fn fits(
     let remaining = MAX_GENERATION.saturating_sub(generation);
     let removable = removal
         || ((others as u64) <= remaining && revoked.saturating_add(others) <= MAX_SPACE_MEMBERS);
-    if generation <= limit && removable {
+    if generation <= limit && revoked <= MAX_SPACE_MEMBERS && removable {
         Ok(())
     } else {
         Err(StoreError::SpaceHistoryFull)
@@ -119,5 +119,6 @@ mod tests {
         assert!(fits(10, false, (32, 32)).is_ok());
         assert!(fits(10, false, (33, 32)).is_err());
         assert!(fits(10, true, (1, 64)).is_ok());
+        assert!(fits(10, true, (0, 65)).is_err());
     }
 }
