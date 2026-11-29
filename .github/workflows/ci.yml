@@ -65,6 +65,9 @@ jobs:
       - name: Check daemon control files and runtime directory ACLs natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-app --bin ma2a daemon_control
+      - name: Check default state directory env handling natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-app --bin ma2a tests::default_state_dir_treats_empty_env_vars_as_unset
       - name: Check Files tree removal natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-services --test files_host
@@ -88,6 +91,9 @@ jobs:
       - name: Check workspace destination pinning natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib -- agents::tools::workspace::tests agents::tools::files::tests
+      - name: Check Agent workspaces and artifact reads natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-runtime --lib -- agents::live_tests::windows_agent_workspace_avoids_verbatim_prefix_while_artifacts_serve_under_junction agents::live_tests::windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swapped_ancestor_junctions
       - name: Check native relay TLS natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-net --test relay_tls
