@@ -55,13 +55,34 @@ pub(super) async fn of(
     details: &Value,
     detail: Detail,
 ) -> Result<Value, Refusal> {
+    build(served, details, (detail, false))
+        .await
+        .map(|(task, _)| task)
+}
+
+/// The opening A2A `Task` for a stream and, when `track_elision` is set, whether the newest
+/// Agent message up to `last_seq` was elided by the local API view.
+pub(super) async fn for_stream(
+    served: Served<'_>,
+    details: &Value,
+    (detail, track_elision): (Detail, bool),
+) -> Result<(Value, bool), Refusal> {
+    build(served, details, (detail, track_elision)).await
+}
+
+async fn build(
+    served: Served<'_>,
+    details: &Value,
+    (detail, track_elision): (Detail, bool),
+) -> Result<(Value, bool), Refusal> {
     let waiting = text(details, "/task/state") == "waiting";
     // A waiting task's status shows its newest Agent message, read from its events even when
-    // the caller asked for no history.
-    let (history, prompt) = match served.route {
+    // the caller asked for no history. A live local stream also needs its elision state up to
+    // `last_seq` so a subsequent `waiting` event reports `promptElided`.
+    let (history, prompt, prompt_elided) = match served.route {
         Route::Local(_) => {
-            if detail.history == Some(0) && !waiting {
-                (Vec::new(), WaitingPrompt::Absent)
+            if detail.history == Some(0) && !waiting && !track_elision {
+                (Vec::new(), WaitingPrompt::Absent, false)
             } else {
                 local_events(served, details, (detail.history, waiting)).await?
             }
@@ -90,13 +111,12 @@ pub(super) async fn of(
             } else {
                 WaitingPrompt::Absent
             };
-            (history, prompt)
+            (history, prompt, false)
         }
     };
-    Ok(mapping::task(
-        details,
-        (&history, prompt.as_ref(), served.base),
-        detail,
+    Ok((
+        mapping::task(details, (&history, prompt.as_ref(), served.base), detail),
+        prompt_elided,
     ))
 }
 

@@ -122,13 +122,6 @@ async fn produce(
         history: lifecycle.history,
         artifacts: true,
     };
-    // The first frame, the state, and the cursor all come from one snapshot, so the stream
-    // neither repeats an event the frame shows nor closes on a state it does not.
-    let first = match view::of(served, &details, detail).await {
-        Ok(first) => first,
-        Err(refusal) => return send(frames, &refused(refusal)).await.then_some(()),
-    };
-    let shown = view::last_seq(&details);
     let finishes = if lifecycle.until_waiting {
         settled
     } else {
@@ -139,7 +132,20 @@ async fn produce(
         .pointer("/task/changed_at_ms")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut position = Position::new((current, changed), finishes, u64::from(shown));
+    let closes_at_once = ended(&current) || (lifecycle.sent_at.is_none() && finishes(&current));
+    // The first frame, the state, and the cursor all come from one snapshot, so the stream
+    // neither repeats an event the frame shows nor closes on a state it does not.
+    let (first, prompt_elided) =
+        match view::for_stream(served, &details, (detail, !closes_at_once)).await {
+            Ok(first) => first,
+            Err(refusal) => return send(frames, &refused(refusal)).await.then_some(()),
+        };
+    let shown = view::last_seq(&details);
+    let mut position = Position::new(
+        (current, changed),
+        finishes,
+        (u64::from(shown), prompt_elided),
+    );
     let settled_now = position.closes_at_once(lifecycle.sent_at);
     if !send(frames, &success(id, &json!({"task": first}))).await || settled_now {
         return Some(());

@@ -93,7 +93,7 @@ pub(super) struct Position {
     shown: u64,
     /// Whether the first frame showed a state the stream closes on.
     shown_finished: bool,
-    /// Whether the newest Agent message in this turn was elided by the local API view.
+    /// Whether the newest Agent message was elided by the local API view.
     prompt_elided: bool,
 }
 
@@ -102,7 +102,7 @@ impl Position {
     pub(super) fn new(
         (current, changed_ms): (String, u64),
         finishes: fn(&str) -> bool,
-        shown: u64,
+        (shown, prompt_elided): (u64, bool),
     ) -> Self {
         Self {
             shown_finished: finishes(&current),
@@ -110,7 +110,7 @@ impl Position {
             changed_ms,
             finishes,
             shown,
-            prompt_elided: false,
+            prompt_elided,
         }
     }
 
@@ -133,9 +133,6 @@ impl Position {
         let state = kind == "state";
         if state {
             text(event, "/state").clone_into(&mut self.current);
-            if self.current == "running" || ended(&self.current) {
-                self.prompt_elided = false;
-            }
             self.changed_ms = event
                 .get("at_ms")
                 .and_then(Value::as_u64)

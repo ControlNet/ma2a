@@ -23,6 +23,8 @@ mod elision_tests;
 mod history_tests;
 #[path = "view_local_standin.rs"]
 mod standin;
+#[path = "view_stream_elision_tests.rs"]
+mod stream_elision_tests;
 use standin::LocalStandIn;
 
 fn two_waits_fixture(
