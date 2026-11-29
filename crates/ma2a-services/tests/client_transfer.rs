@@ -22,6 +22,7 @@ use support::{ClientIo, TempRoot, TestResult, content, pipe_with};
 use tokio::io::AsyncWriteExt as _;
 
 /// Records nothing: staging cleanup is covered by the host's own tests.
+#[derive(Clone)]
 struct NoJournal;
 
 impl StagingJournal for NoJournal {

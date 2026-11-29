@@ -2,6 +2,7 @@
 
 mod download;
 mod upload;
+mod upload_staging;
 
 use std::{future::Future, path::PathBuf};
 
@@ -53,6 +54,16 @@ pub trait StagingJournal: Send + Sync {
     fn forget(&self, path: &str) -> impl Future<Output = ()> + Send;
 }
 
+impl<T: StagingJournal + ?Sized> StagingJournal for std::sync::Arc<T> {
+    fn record(&self, path: &str) -> impl Future<Output = Result<(), ServiceError>> + Send {
+        (**self).record(path)
+    }
+
+    fn forget(&self, path: &str) -> impl Future<Output = ()> + Send {
+        (**self).forget(path)
+    }
+}
+
 /// One Get of a content-addressed file: its path, resume offset and expected identity.
 pub type BlobGet = (RemotePath, u64, Option<ContentIdentity>);
 
@@ -86,7 +97,7 @@ pub async fn serve_transfer<R, W, J>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    J: StagingJournal,
+    J: StagingJournal + Clone + 'static,
 {
     match request {
         TransferRequest::Get(TransferResource::File(path), offset, expected) => {
@@ -122,8 +133,10 @@ mod hooks {
     pub(super) enum Stage {
         Open,
         Read,
+        Create,
         Write,
         Finalize,
+        Discard,
     }
 
     type Hook = Box<dyn FnOnce() + Send>;

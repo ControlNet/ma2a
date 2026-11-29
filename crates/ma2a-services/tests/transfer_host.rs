@@ -3,7 +3,11 @@
 #[path = "support/host.rs"]
 mod support;
 
-use std::{fs, path::Path, sync::Mutex};
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use ma2a_core::{
     RequestId,
@@ -16,13 +20,15 @@ use ma2a_core::{
 use ma2a_services::{Frame, OperationEnd, StagingJournal, serve_transfer};
 use support::{ClientIo, TempRoot, TestResult, content, drain, pipe_with};
 
-#[derive(Debug, Default)]
+type JournalEvents = Vec<(&'static str, String, bool)>;
+
+#[derive(Clone, Debug, Default)]
 struct RecordingJournal {
-    events: Mutex<Vec<(&'static str, String, bool)>>,
+    events: Arc<Mutex<JournalEvents>>,
 }
 
 impl RecordingJournal {
-    fn events(&self) -> Vec<(&'static str, String, bool)> {
+    fn events(&self) -> JournalEvents {
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

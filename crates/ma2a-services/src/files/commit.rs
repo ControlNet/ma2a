@@ -47,6 +47,22 @@ impl TempFile {
         fs_error::map(file.write_all(bytes))
     }
 
+    /// Drops the open handles without unlinking the file, leaving cleanup to startup recovery.
+    pub(crate) fn abandon(mut self) {
+        self.finalized = true;
+    }
+
+    /// Closes the file and removes it, returning whether the staging entry is confirmed absent.
+    pub(crate) fn remove(mut self) -> bool {
+        drop(self.file.take());
+        self.finalized = true;
+        match self.directory.remove_file(&self.name) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
     /// Flushes content to stable storage and moves it to `destination` in the same directory.
     pub(crate) fn finalize(
         mut self,

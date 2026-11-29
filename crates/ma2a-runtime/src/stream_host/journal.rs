@@ -6,7 +6,7 @@ use ma2a_services::StagingJournal;
 use crate::store::StoreClient;
 
 /// Journals one upload's staging path in `SQLite` before the file exists.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct StoreJournal {
     pub(crate) store: StoreClient,
     pub(crate) request_id: RequestId,

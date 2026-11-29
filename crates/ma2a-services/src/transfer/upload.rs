@@ -11,7 +11,10 @@ use ma2a_core::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{StagingJournal, blocking, timed_blocking};
+use super::{
+    StagingJournal, timed_blocking,
+    upload_staging::{StagingLease, acquire_permit, create, discard, finalize, run_staged},
+};
 use crate::{
     FrameReader, FrameWriter,
     files::{self, TempFile},
@@ -49,7 +52,7 @@ pub(super) async fn serve<R, W, J>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    J: StagingJournal,
+    J: StagingJournal + Clone + 'static,
 {
     let Target {
         root,
@@ -82,44 +85,42 @@ where
     if let Err(error) = journal.record(&staging).await {
         return reply::reject(writer, error).await;
     }
-    let created = timed_blocking(move || TempFile::create(parent, &name)).await;
-    let temporary = match created {
-        Ok(temporary) => temporary,
-        Err(error) => {
-            // Nothing was created: an entry already carrying this fresh name is not ours.
-            journal.forget(&staging).await;
-            return reply::reject(writer, error).await;
-        }
-    };
-    let report = receive(
-        (temporary, destination, mode, size),
+    let mut lease = StagingLease::new(
+        journal.clone(),
+        staging,
         #[cfg(test)]
         hook_root,
+    );
+    let temporary = match create(&mut lease, move || TempFile::create(parent, &name)).await {
+        Ok(temporary) => temporary,
+        Err(error) => return reply::reject(writer, error).await,
+    };
+    receive(
+        (temporary, destination, mode, size),
+        lease,
         (reader, writer),
     )
-    .await;
-    journal.forget(&staging).await;
-    report
+    .await
 }
 
 /// One staged upload between `accept` and publication.
-struct Upload {
+struct Upload<J: StagingJournal + Clone + 'static> {
     temporary: Option<TempFile>,
+    lease: StagingLease<J>,
     size: u64,
     received: u64,
     hasher: blake3::Hasher,
-    #[cfg(test)]
-    root: PathBuf,
 }
 
-async fn receive<R, W>(
+async fn receive<R, W, J>(
     (temporary, destination, mode, size): (TempFile, String, WriteMode, u64),
-    #[cfg(test)] hook_root: PathBuf,
+    lease: StagingLease<J>,
     (reader, writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) -> OperationReport
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+    J: StagingJournal + Clone + 'static,
 {
     let accepted = match TransferAccept::Put.encode() {
         Ok(accept) => reply::accept_within_grace(writer, &accept).await,
@@ -127,30 +128,25 @@ where
     };
     let mut upload = Upload {
         temporary: Some(temporary),
+        lease,
         size,
         received: 0,
         hasher: blake3::Hasher::new(),
-        #[cfg(test)]
-        root: hook_root.clone(),
     };
     if let Err(error) = accepted {
-        discard(upload.temporary.take()).await;
+        discard(upload.temporary.take(), &mut upload.lease).await;
         return reply::lost(error, (0, 0));
     }
     let result = match content(&mut upload, reader).await {
         Ok(hash) => match upload.temporary.take() {
-            Some(temporary) => blocking(move || {
-                #[cfg(test)]
-                super::hooks::run(super::hooks::Stage::Finalize, &hook_root);
-                temporary.finalize(&destination, mode)
-            })
-            .await
-            .map(|()| TransferResult::new(size, size, hash)),
+            Some(temporary) => finalize(temporary, (destination, mode), &mut upload.lease)
+                .await
+                .map(|()| TransferResult::new(size, size, hash)),
             None => Err(ServiceError::Internal),
         },
         Err(error) => Err(error),
     };
-    discard(upload.temporary.take()).await;
+    discard(upload.temporary.take(), &mut upload.lease).await;
     let received = upload.received;
     let failure = result.as_ref().err().copied();
     if matches!(failure, Some(ServiceError::Cancelled)) {
@@ -165,8 +161,8 @@ where
 }
 
 /// Receives exactly `size` bytes, `end`, and a matching commitment.
-async fn content<R: AsyncRead + Unpin>(
-    upload: &mut Upload,
+async fn content<R: AsyncRead + Unpin, J: StagingJournal + Clone + 'static>(
+    upload: &mut Upload<J>,
     reader: &mut FrameReader<R>,
 ) -> Result<[u8; 32], ServiceError> {
     loop {
@@ -184,19 +180,7 @@ async fn content<R: AsyncRead + Unpin>(
                 upload.hasher.update(bytes);
                 upload.received += len64(bytes.len());
                 let bytes = frame.into_payload();
-                let mut temporary = upload.temporary.take().ok_or(ServiceError::Internal)?;
-                #[cfg(test)]
-                let hook_root = upload.root.clone();
-                upload.temporary = Some(
-                    timed_blocking(move || {
-                        #[cfg(test)]
-                        super::hooks::run(super::hooks::Stage::Write, &hook_root);
-                        temporary
-                            .write(bytes.get(1..).unwrap_or_default())
-                            .map(|()| temporary)
-                    })
-                    .await?,
-                );
+                upload.temporary = Some(write_chunk(upload, bytes).await?);
             }
             FrameKind::End if frame.end() == Ok(Channel::Input) => break,
             FrameKind::Cancel => return Err(ServiceError::Cancelled),
@@ -221,22 +205,24 @@ async fn content<R: AsyncRead + Unpin>(
     }
 }
 
-/// Removes an unpublished staging file on a blocking thread while keeping a job slot if free.
-async fn discard(temporary: Option<TempFile>) {
-    let Some(temporary) = temporary else {
-        return;
-    };
-    let Ok(Ok(permit)) = tokio::time::timeout(STALL_DEADLINE, super::BLOCKING_JOBS.acquire()).await
-    else {
-        let _removed = tokio::task::spawn_blocking(move || drop(temporary));
-        return;
-    };
-    let _removed = tokio::time::timeout(
-        STALL_DEADLINE,
-        tokio::task::spawn_blocking(move || {
-            let _held = permit;
-            drop(temporary);
-        }),
-    )
-    .await;
+async fn write_chunk<J: StagingJournal + Clone + 'static>(
+    upload: &mut Upload<J>,
+    bytes: Vec<u8>,
+) -> Result<TempFile, ServiceError> {
+    let permit = acquire_permit().await?;
+    let mut temporary = upload.temporary.take().ok_or(ServiceError::Internal)?;
+    #[cfg(test)]
+    let hook_root = upload.lease.hook_root.clone();
+    run_staged(&mut upload.lease, permit, move || {
+        #[cfg(test)]
+        super::hooks::run(super::hooks::Stage::Write, &hook_root);
+        match temporary.write(bytes.get(1..).unwrap_or_default()) {
+            Ok(()) => Ok(temporary),
+            Err(error) => {
+                let removed = temporary.remove();
+                Err((error, removed))
+            }
+        }
+    })
+    .await
 }

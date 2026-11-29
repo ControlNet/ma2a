@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -15,7 +15,10 @@ use ma2a_core::{
     RequestId,
     service::{ServiceError, TransferRequest},
 };
-use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::{
+    io::{DuplexStream, ReadHalf, WriteHalf},
+    sync::Notify,
+};
 
 use super::{
     BLOCKING_JOBS, MAX_BLOCKING_JOBS, StagingJournal,
@@ -32,6 +35,7 @@ pub(super) type ClientIo = (
 
 pub(super) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[derive(Clone)]
 struct NoJournal;
 
 impl StagingJournal for NoJournal {
@@ -40,6 +44,55 @@ impl StagingJournal for NoJournal {
     }
 
     async fn forget(&self, _path: &str) {}
+}
+
+type JournalEvents = Vec<(&'static str, String, bool)>;
+
+#[derive(Clone, Default)]
+pub(super) struct RecordingJournal {
+    events: Arc<Mutex<JournalEvents>>,
+    forgotten: Arc<Notify>,
+}
+
+impl RecordingJournal {
+    pub(super) fn events(&self) -> JournalEvents {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) async fn wait_forgotten(&self, expected: usize) {
+        while self
+            .events()
+            .iter()
+            .filter(|event| event.0 == "forget")
+            .count()
+            < expected
+        {
+            self.forgotten.notified().await;
+        }
+    }
+}
+
+impl StagingJournal for RecordingJournal {
+    async fn record(&self, path: &str) -> Result<(), ServiceError> {
+        let existed = Path::new(path).exists();
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(("record", path.to_owned(), existed));
+        Ok(())
+    }
+
+    async fn forget(&self, path: &str) {
+        let existed = Path::new(path).exists();
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(("forget", path.to_owned(), existed));
+        self.forgotten.notify_waiters();
+    }
 }
 
 pub(super) struct TempDir(PathBuf);
@@ -71,6 +124,14 @@ pub(super) fn spawn_transfer(
     root: &Path,
     request: TransferRequest,
 ) -> TestResult<(ClientIo, tokio::task::JoinHandle<OperationReport>)> {
+    spawn_transfer_with_journal(root, request, NoJournal)
+}
+
+pub(super) fn spawn_transfer_with_journal<J: StagingJournal + Clone + 'static>(
+    root: &Path,
+    request: TransferRequest,
+    journal: J,
+) -> TestResult<(ClientIo, tokio::task::JoinHandle<OperationReport>)> {
     let (client, server) = tokio::io::duplex(1 << 20);
     let (cr, cw) = tokio::io::split(client);
     let (sr, sw) = tokio::io::split(server);
@@ -80,7 +141,7 @@ pub(super) fn spawn_transfer(
     let handle = tokio::spawn(async move {
         serve_transfer(
             (root, request_id),
-            (request, &NoJournal),
+            (request, &journal),
             (&mut s_reader, &mut s_writer),
         )
         .await
