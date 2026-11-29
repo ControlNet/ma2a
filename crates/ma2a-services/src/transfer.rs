@@ -171,4 +171,6 @@ mod tests;
 #[cfg(test)]
 mod upload_cancel_tests;
 #[cfg(test)]
+mod upload_deadline_tests;
+#[cfg(test)]
 mod upload_tests;

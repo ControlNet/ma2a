@@ -216,11 +216,12 @@ async fn write_chunk<J: StagingJournal + Clone + 'static>(
     upload: &mut Upload<J>,
     bytes: Vec<u8>,
 ) -> Result<TempFile, ServiceError> {
-    let permit = acquire_permit().await?;
+    let deadline = tokio::time::Instant::now() + STALL_DEADLINE;
+    let permit = acquire_permit(deadline).await?;
     let mut temporary = upload.temporary.take().ok_or(ServiceError::Internal)?;
     #[cfg(test)]
     let hook_root = upload.lease.hook_root.clone();
-    run_staged(&mut upload.lease, permit, move || {
+    run_staged(&mut upload.lease, (permit, deadline), move || {
         #[cfg(test)]
         super::hooks::run(super::hooks::Stage::Write, &hook_root);
         match temporary.write(bytes.get(1..).unwrap_or_default()) {
