@@ -92,10 +92,8 @@ async fn forward(
     crate::daemon_control::require(&paths).await?;
     let listener = TcpListener::bind(listen).await?;
     eprintln!(
-        "forwarding {} to {}:{} through the target Endpoint; press Ctrl-C to stop",
-        listener.local_addr()?,
-        destination.host,
-        destination.port
+        "{}",
+        format_forward_banner(listener.local_addr()?, &destination.host, destination.port)
     );
     let shared = Arc::new((paths, destination.endpoint));
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_FORWARDED));
@@ -134,5 +132,42 @@ async fn forward(
                 eprintln!("connection from {peer} failed: {error}");
             }
         });
+    }
+}
+
+fn format_forward_banner(listen: std::net::SocketAddr, host: &str, port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    format!(
+        "forwarding {listen} to {host}:{port} through the target Endpoint; press Ctrl-C to stop"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_forward_banner;
+
+    #[test]
+    fn forward_banner_brackets_ipv6_destination_hosts() {
+        let listen: std::net::SocketAddr = "127.0.0.1:41000".parse().expect("valid listen addr");
+        assert_eq!(
+            format_forward_banner(listen, "::1", 9000),
+            "forwarding 127.0.0.1:41000 to [::1]:9000 through the target Endpoint; press Ctrl-C to stop"
+        );
+        assert_eq!(
+            format_forward_banner(listen, "2001:db8::1", 443),
+            "forwarding 127.0.0.1:41000 to [2001:db8::1]:443 through the target Endpoint; press Ctrl-C to stop"
+        );
+        assert_eq!(
+            format_forward_banner(listen, "127.0.0.1", 8080),
+            "forwarding 127.0.0.1:41000 to 127.0.0.1:8080 through the target Endpoint; press Ctrl-C to stop"
+        );
+        assert_eq!(
+            format_forward_banner(listen, "db.internal", 5432),
+            "forwarding 127.0.0.1:41000 to db.internal:5432 through the target Endpoint; press Ctrl-C to stop"
+        );
     }
 }
