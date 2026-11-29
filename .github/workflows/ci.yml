@@ -46,8 +46,8 @@ jobs:
         run: cargo test --locked -p ma2a-store --test key_permissions
       - name: Check Windows file identity and private ACLs natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers files::platform files::rename_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
-      - name: Check Process stdin closure on Windows natively
+        run: cargo test --locked -p ma2a-services --lib -- windows_files sddl resume::anchor resume::helpers resume::place files::platform files::rename_windows::tests supervisor::log::tests supervisor::host_child::drain_tests supervisor::host_child::incomplete_tests
+      - name: Check Process and Exec pipes on Windows natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-services --test windows_host
       - name: Check the A2A token file natively
@@ -56,9 +56,12 @@ jobs:
       - name: Check Windows console and redirected stdout natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-app --bin ma2a commands::remote::stdio::tests
-      - name: Check Space invite and retry hints natively
+      - name: Check Space invite, retry hints, and download paths natively
         if: runner.os == 'Windows'
-        run: cargo test --locked -p ma2a-app --bin ma2a -- commands::workflows::space::space_invite::tests commands::workflows::space::space_windows::tests
+        run: cargo test --locked -p ma2a-app --bin ma2a -- commands::workflows::space::space_invite::tests commands::workflows::space::space_windows::tests commands::remote::transfer
+      - name: Check daemon control files and runtime directory ACLs natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-app --bin ma2a daemon_control::tests
       - name: Check the invitation file natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib invite_file
@@ -85,6 +88,9 @@ jobs:
       - name: Check Agent cancel expiry natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-runtime --lib agents::cancel_expiry_tests
+      - name: Check workspace destination pinning natively
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p ma2a-runtime --lib agents::tools::workspace::tests
       - name: Check native relay TLS natively
         if: runner.os == 'Windows'
         run: cargo test --locked -p ma2a-net --test relay_tls
