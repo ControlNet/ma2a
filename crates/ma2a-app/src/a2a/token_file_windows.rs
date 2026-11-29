@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write as _},
-    os::windows::fs::OpenOptionsExt as _,
+    os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
     path::{Path, PathBuf},
 };
 
@@ -15,14 +15,16 @@ use super::STAGING_ATTEMPTS;
 use crate::AppError;
 
 const INIT_LOCK: &str = ".ma2a-a2a-init";
+const PUBLISH_ATTEMPTS: usize = 4;
 
 /// A pinned Windows staging directory whose private ACL was verified before any token file is
 /// created inside it, keeping both the parent and staging directories unmovable until removed.
 pub(super) struct Stage {
     _parent_pin: File,
+    parent: PathBuf,
+    name: OsString,
     staging: PathBuf,
     staging_pin: Option<File>,
-    destination: PathBuf,
 }
 
 impl Stage {
@@ -41,9 +43,10 @@ impl Stage {
                     let staging_pin = windows_files::pin_private_directory(&staging)?;
                     return Ok(Self {
                         _parent_pin: parent_pin,
+                        parent: parent.to_path_buf(),
+                        name: name.to_os_string(),
                         staging,
                         staging_pin: Some(staging_pin),
-                        destination: parent.join(name),
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -62,9 +65,10 @@ impl Stage {
         let staging_pin = windows_files::pin_private_directory(&staging)?;
         Ok(Self {
             _parent_pin: parent_pin,
+            parent: parent.to_path_buf(),
+            name: name.to_os_string(),
             staging,
             staging_pin: Some(staging_pin),
-            destination: parent.join(name),
         })
     }
 
@@ -78,16 +82,16 @@ impl Stage {
     }
 
     /// Creates the staged token file with a protected ACL in the creation call, writes `token`,
-    /// syncs, closes the handle, and renames it into place while keeping the staging directory
-    /// pinned.
+    /// syncs, closes the handle, and publishes it while keeping the staging directory pinned.
     pub(super) fn publish(self, token: &str) -> Result<(), AppError> {
-        let mut file = windows_files::create_protected_file(&self.staged())?;
+        let staged = self.staged();
+        let mut file = windows_files::create_protected_file(&staged)?;
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
         // The file is opened without sharing, so it must close before rename; `self.staging_pin`
         // keeps the staging directory unmovable across the rename.
         drop(file);
-        Ok(std::fs::rename(self.staged(), &self.destination)?)
+        publish_file(&staged, &self.parent, &self.name)
     }
 }
 
@@ -186,6 +190,43 @@ pub(super) fn write_staged(
     Stage::create(parent, name, names)?.publish(token)
 }
 
+fn publish_file(staged: &Path, parent: &Path, name: &OsStr) -> Result<(), AppError> {
+    let destination = parent.join(name);
+    let mut last_error = None;
+    for _ in 0..PUBLISH_ATTEMPTS {
+        match windows_files::rename_no_clobber(staged, &destination) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let Some(resolved) = windows_files::actual_entry_name(parent, name)? else {
+                    if error.kind() == io::ErrorKind::PermissionDenied {
+                        return Err(error.into());
+                    }
+                    last_error = Some(error);
+                    continue;
+                };
+                if super::is_reserved(&resolved) {
+                    return Err(super::reserved_name_error());
+                }
+                if !same_windows_name(&resolved, name) {
+                    return Err(AppError::Usage(
+                        "another entry now uses this token file's short name; give this adapter its full --token-file name",
+                    ));
+                }
+                return Ok(std::fs::rename(staged, parent.join(resolved))?);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
+        .into())
+}
+
 fn acquire_init_lock(locks: &Path) -> io::Result<(File, bool)> {
     let path = locks.join(INIT_LOCK);
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
@@ -215,6 +256,27 @@ fn acquire_init_lock(locks: &Path) -> io::Result<(File, bool)> {
         return Err(error);
     }
     Ok((file, created))
+}
+
+fn utf16_folded(
+    units: &[u16],
+) -> impl Iterator<Item = Result<char, std::char::DecodeUtf16Error>> + '_ {
+    char::decode_utf16(units.iter().copied()).flat_map(|res| {
+        let (first, rest) = match res {
+            Ok(ch) => {
+                let mut upper = ch.to_uppercase();
+                (upper.next().map(Ok), Some(upper))
+            }
+            Err(surrogate) => (Some(Err(surrogate)), None),
+        };
+        first.into_iter().chain(rest.into_iter().flatten().map(Ok))
+    })
+}
+
+fn same_windows_name(left: &OsStr, right: &OsStr) -> bool {
+    let left_units = left.encode_wide().collect::<Vec<_>>();
+    let right_units = right.encode_wide().collect::<Vec<_>>();
+    utf16_folded(&left_units).eq(utf16_folded(&right_units))
 }
 
 pub(super) fn lease_name(parent: &Path, name: &OsStr) -> io::Result<OsString> {
