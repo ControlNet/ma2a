@@ -139,3 +139,17 @@ fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn symlink_private_directory_is_refused_as_foreign_directory() -> TestResult {
+    let dir = TempDir::new("symlink-private")?;
+    let target = dir.path().join("elsewhere");
+    std::fs::create_dir(&target)?;
+    std::os::unix::fs::symlink(&target, dir.path().join(PRIVATE_DIRECTORY))?;
+
+    let err = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(()))
+        .err()
+        .ok_or_else(|| io::Error::other("symlink private directory must be refused"))?;
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    Ok(())
+}

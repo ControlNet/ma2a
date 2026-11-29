@@ -14,7 +14,8 @@ use std::{
 
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 
 use super::NoClobber;
@@ -220,33 +221,26 @@ impl Anchor {
     /// absent or now names another entry (leaving any replacement untouched), and `Err` when
     /// opening or deleting the verified directory failed (for example because it is non-empty
     /// or still pinned by another download).
+    #[cfg(test)]
     pub(super) fn remove_verified_dir(
         &self,
         name: &OsStr,
         expected_id: FileId,
     ) -> io::Result<bool> {
-        self.remove_verified_dir_inner((name, expected_id), || {})
+        self.remove_verified_dir_with((name, expected_id), (|_| Ok(()), |_| {}))
     }
 
-    #[cfg(test)]
     pub(super) fn remove_verified_dir_with(
         &self,
-        target: (&OsStr, FileId),
-        after_verify: impl FnOnce(),
-    ) -> io::Result<bool> {
-        self.remove_verified_dir_inner(target, after_verify)
-    }
-
-    fn remove_verified_dir_inner(
-        &self,
         (name, expected_id): (&OsStr, FileId),
-        after_verify: impl FnOnce(),
+        (prepare, restore): (impl FnOnce(&Path) -> io::Result<()>, impl FnOnce(&Path)),
     ) -> io::Result<bool> {
+        let path = self.path.join(name);
         let opened = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.path.join(name));
+            .open(&path);
         let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -259,8 +253,11 @@ impl Anchor {
         {
             return Ok(false);
         }
-        after_verify();
-        windows_files::mark_delete_on_close(&file)?;
+        prepare(&path)?;
+        if let Err(error) = windows_files::mark_delete_on_close(&file) {
+            restore(&path);
+            return Err(error);
+        }
         drop(file);
         Ok(true)
     }

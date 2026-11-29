@@ -14,11 +14,21 @@ use std::{
 use super::{
     anchor::{Anchor, Open},
     lease::{Lease, in_progress},
-    place::{CREATED, CREATED_CONTENT, LOCKS, PRIVATE_DIRECTORY, foreign_directory},
+    place::{
+        CREATED, CREATED_CONTENT, LOCKS, PRIVATE_DIRECTORY, foreign_directory,
+        is_foreign_directory_error, is_retryable_tidy_conflict, tidy_backoff,
+    },
 };
 
-/// How often a private directory another download removed meanwhile is made again.
-const ATTEMPTS: usize = 4;
+/// How often a private directory another download removed or is removing meanwhile is retried.
+const ATTEMPTS: usize = 12;
+
+/// Result of attempting to finish opening inside `.ma2a-downloads`.
+enum Inside {
+    Opened(Helpers, Lease),
+    Gone,
+    Conflict,
+}
 
 /// The held directories of one download.
 #[derive(Debug)]
@@ -48,7 +58,8 @@ impl Helpers {
         check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<(Self, Lease)> {
         let private = OsStr::new(PRIVATE_DIRECTORY);
-        for _ in 0..ATTEMPTS {
+        for attempt in 0..ATTEMPTS {
+            let can_retry = attempt + 1 < ATTEMPTS;
             let anchor = Anchor::open(parent)?;
             check()?;
             if !anchor.is_at(parent)? {
@@ -59,55 +70,59 @@ impl Helpers {
             let created = match anchor.mkdir_private(private) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) if can_retry && is_retryable_tidy_conflict(&error) => {
+                    tidy_backoff(attempt);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let directory = match anchor.child(private) {
                 Ok(directory) => directory,
                 // Removed by a download that ended meanwhile; make it again.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(error);
+                Err(error) if can_retry && is_retryable_tidy_conflict(&error) => {
+                    tidy_backoff(attempt);
+                    continue;
                 }
-                Err(_) => return Err(foreign_directory()),
+                Err(error) if is_foreign_directory_error(&error) => {
+                    return Err(foreign_directory());
+                }
+                Err(error) => return Err(error),
             };
             if !directory.is_private()? {
                 return Err(foreign_directory());
             }
-            let Some(opened) = Self::inside((anchor, parent), directory, (created, name))? else {
-                continue;
-            };
-            return Ok(opened);
+            match Self::inside((anchor, parent), directory, (created, name, can_retry))? {
+                Inside::Opened(helpers, lease) => return Ok((helpers, lease)),
+                Inside::Gone => {}
+                Inside::Conflict => tidy_backoff(attempt),
+            }
         }
         Err(in_progress())
     }
 
-    /// Finishes opening inside the private `directory`; `None` when another download removed
-    /// it meanwhile.
+    /// Finishes opening inside the private `directory`; `Gone` or `Conflict` when another
+    /// download removed or is removing it meanwhile.
     fn inside(
         (parent, path): (Anchor, &Path),
         directory: Anchor,
-        (created, name): (bool, &OsStr),
-    ) -> io::Result<Option<(Self, Lease)>> {
-        let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
-        if created {
-            match mark(&directory) {
-                Err(error) if gone(&error) => return Ok(None),
-                marked => marked?,
-            }
+        (created, name, can_retry): (bool, &OsStr, bool),
+    ) -> io::Result<Inside> {
+        if created && let Err(error) = mark(&directory) {
+            return retry_inside(error, can_retry);
         }
         let made_locks = match directory.mkdir_private(OsStr::new(LOCKS)) {
             Ok(()) => true,
-            Err(error) if gone(&error) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(error),
+            Err(error) => return retry_inside(error, can_retry),
         };
         let locks = match directory.child(OsStr::new(LOCKS)) {
-            Err(error) if gone(&error) => return Ok(None),
-            locks => locks?,
+            Ok(locks) => locks,
+            Err(error) => return retry_inside(error, can_retry),
         };
         let lease = match Lease::acquire(&locks, name) {
-            Err(error) if gone(&error) => return Ok(None),
-            lease => lease?,
+            Ok(lease) => lease,
+            Err(error) => return retry_inside(error, can_retry),
         };
         let helpers = Self {
             parent: (parent, path.to_path_buf()),
@@ -119,9 +134,9 @@ impl Helpers {
         // by other downloads between opening and locking; then this lease guards nothing.
         if !helpers.still_named()? {
             lease.release(&helpers.locks);
-            return Ok(None);
+            return Ok(Inside::Gone);
         }
-        Ok(Some((helpers, lease)))
+        Ok(Inside::Opened(helpers, lease))
     }
 
     fn still_named(&self) -> io::Result<bool> {
@@ -150,15 +165,7 @@ impl Helpers {
         self.tidy_hooks(|| {}, after_verify);
     }
 
-    fn tidy_hooks(
-        self,
-        before_remove_dir: impl FnOnce(),
-        #[cfg_attr(
-            not(all(test, windows)),
-            expect(unused_variables, reason = "Windows delete-handle test hook only")
-        )]
-        after_verify: impl FnOnce(),
-    ) {
+    fn tidy_hooks(self, before_remove_dir: impl FnOnce(), after_verify: impl FnOnce()) {
         let Self {
             parent: (parent, _),
             directory,
@@ -167,35 +174,27 @@ impl Helpers {
         } = self;
         drop(locks);
         let ours = is_marked(&directory);
-        let locks_left = (ours || made_locks)
-            && directory
-                .remove_dir(OsStr::new(LOCKS))
-                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
+        let locks_left = (ours || made_locks) && remove_locks_dir(&directory);
         // Another download still holds a lease: the marker stays for its end to tidy, since
         // taking it away even for a moment can make that end leave everything behind.
-        if ours && locks_left {
+        if !ours || locks_left {
             return;
         }
         let created = OsStr::new(CREATED);
-        if !ours {
-            return;
-        }
         if !parent
             .names_directory(OsStr::new(PRIVATE_DIRECTORY), &directory)
             .unwrap_or(false)
         {
             return;
         }
-        if directory.remove_file(created).is_err() {
-            return;
-        }
         let expected_id = directory.id().ok();
-        // The held directory cannot be removed on Windows while it is pinned.
-        #[cfg(not(unix))]
-        drop(directory);
-        before_remove_dir();
         #[cfg(unix)]
         {
+            let _ = &after_verify;
+            if directory.remove_file(created).is_err() {
+                return;
+            }
+            before_remove_dir();
             // POSIX has no handle-based or identity-conditional rmdir/unlinkat(AT_REMOVEDIR).
             // Keeping `directory` open prevents inode reuse, so re-checking identity right
             // before `remove_dir` narrows the race to the irreducible statat -> unlinkat
@@ -220,20 +219,25 @@ impl Helpers {
             }
         }
         #[cfg(not(unix))]
-        if let Some(expected_id) = expected_id {
-            #[cfg(test)]
-            let removed = parent.remove_verified_dir_with(
-                (OsStr::new(PRIVATE_DIRECTORY), expected_id),
-                after_verify,
-            );
-            #[cfg(not(test))]
-            let removed = parent.remove_verified_dir(OsStr::new(PRIVATE_DIRECTORY), expected_id);
-            if removed.is_err()
-                && let Ok(directory) = parent.child(OsStr::new(PRIVATE_DIRECTORY))
-                && directory.id().ok() == Some(expected_id)
-                && directory.is_private().unwrap_or(false)
-            {
-                let _marked = mark(&directory);
+        {
+            // The held directory cannot be removed on Windows while it is pinned; `created` is
+            // removed only after `remove_verified_dir_with` holds the DELETE handle so a
+            // concurrent download never observes a marked directory without its marker.
+            drop(directory);
+            before_remove_dir();
+            if let Some(expected_id) = expected_id {
+                let _removed = parent.remove_verified_dir_with(
+                    (OsStr::new(PRIVATE_DIRECTORY), expected_id),
+                    (
+                        |path| {
+                            after_verify();
+                            std::fs::remove_file(path.join(created))
+                        },
+                        |path| {
+                            let _marked = mark_path(path);
+                        },
+                    ),
+                );
             }
         }
     }
@@ -241,7 +245,21 @@ impl Helpers {
 
 /// Marks `directory` as made by a download; an existing file of that name is left alone.
 fn mark(directory: &Anchor) -> io::Result<()> {
-    let mut file = match directory.open_file(OsStr::new(CREATED), Open::New) {
+    write_marker(directory.open_file(OsStr::new(CREATED), Open::New))
+}
+
+#[cfg(not(unix))]
+fn mark_path(directory: &Path) -> io::Result<()> {
+    write_marker(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(CREATED)),
+    )
+}
+
+fn write_marker(opened: io::Result<std::fs::File>) -> io::Result<()> {
+    let mut file = match opened {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
         file => file?,
     };
@@ -259,6 +277,30 @@ fn is_marked(directory: &Anchor) -> bool {
             file.take(limit).read_to_end(&mut content)
         })
         .is_ok_and(|_| content == CREATED_CONTENT)
+}
+
+fn remove_locks_dir(directory: &Anchor) -> bool {
+    for attempt in 0..4 {
+        match directory.remove_dir(OsStr::new(LOCKS)) {
+            Ok(()) => return false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+            Err(error) if attempt < 3 && is_retryable_tidy_conflict(&error) => {
+                tidy_backoff(attempt);
+            }
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
+fn retry_inside(error: io::Error, can_retry: bool) -> io::Result<Inside> {
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(Inside::Gone)
+    } else if can_retry && is_retryable_tidy_conflict(&error) {
+        Ok(Inside::Conflict)
+    } else {
+        Err(error)
+    }
 }
 
 #[cfg(all(test, unix))]
