@@ -1,10 +1,18 @@
 //! Native Windows regression tests for nested reserved ancestors, clean refusal of reserved
 //! 8.3 aliases, and late alias collisions during publication.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use super::{Scratch, TestResult, claim, windows_short_name};
 use crate::{
     AppError,
-    a2a::token_file::{claim_published, claim_published_with_hook},
+    a2a::token_file::{
+        claim_published, claim_published_with_hook,
+        windows::test_hooks::{self, HookPoint},
+    },
 };
 
 #[test]
@@ -167,5 +175,72 @@ fn publish_replaces_existing_entry_matching_unicode_case_variant() -> TestResult
     hook_result?;
     assert_eq!(std::fs::read_to_string(&upper)?, "new-token");
     drop(held);
+    Ok(())
+}
+
+#[test]
+fn publish_keeps_verified_destination_pinned_after_validation() -> TestResult {
+    let scratch = Scratch::new("win-publish-pinned")?;
+    let parent = std::fs::canonicalize(scratch.path())?;
+    let init = claim(&parent.join("init-token")).map_err(|error| error.to_string())?;
+    drop(init);
+    let custom = parent.join(".ma2a-a2a-custom");
+    std::fs::write(&custom, "probe")?;
+    let short_custom = windows_short_name(&custom)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-a2a-custom")?;
+    std::fs::remove_file(&custom)?;
+
+    let ordinary = parent.join(&short_custom);
+    std::fs::write(&ordinary, "ordinary-token")?;
+
+    let unlink_blocked = Arc::new(AtomicBool::new(false));
+    let unlink_blocked_hook = Arc::clone(&unlink_blocked);
+    let swap_ordinary = ordinary.clone();
+    let swap_custom = custom.clone();
+    let _hook = test_hooks::install(HookPoint::PublishValidated, &parent, move || {
+        if std::fs::remove_file(&swap_ordinary).is_err() {
+            unlink_blocked_hook.store(true, Ordering::Release);
+        }
+        let _written = std::fs::write(&swap_custom, "protected-reserved");
+    });
+
+    let held = claim_published(&ordinary, "new-ordinary-token").map_err(|e| e.to_string())?;
+    assert!(
+        unlink_blocked.load(Ordering::Acquire),
+        "verified destination handle must prevent concurrent unlink after validation"
+    );
+    assert_eq!(std::fs::read_to_string(&ordinary)?, "new-ordinary-token");
+    assert_eq!(std::fs::read_to_string(&custom)?, "protected-reserved");
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn publish_retries_and_refuses_reserved_alias_taking_freed_name() -> TestResult {
+    let scratch = Scratch::new("win-publish-after-moved")?;
+    let parent = std::fs::canonicalize(scratch.path())?;
+    let init = claim(&parent.join("init-token")).map_err(|error| error.to_string())?;
+    drop(init);
+    let custom = parent.join(".ma2a-a2a-custom");
+    std::fs::write(&custom, "probe")?;
+    let short_custom = windows_short_name(&custom)?
+        .ok_or("volume did not assign an 8.3 short name to .ma2a-a2a-custom")?;
+    std::fs::remove_file(&custom)?;
+
+    let ordinary = parent.join(&short_custom);
+    std::fs::write(&ordinary, "ordinary-token")?;
+
+    let swap_custom = custom.clone();
+    let _hook = test_hooks::install(HookPoint::TargetMoved, &parent, move || {
+        let _written = std::fs::write(&swap_custom, "protected-reserved-2");
+    });
+
+    let result = claim_published(&ordinary, "attacker-token");
+    assert!(
+        matches!(result, Err(AppError::Usage(_))),
+        "late reserved alias taking the freed short name must fail with Usage, got {result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&custom)?, "protected-reserved-2");
+    assert_eq!(windows_short_name(&custom)?, Some(short_custom));
     Ok(())
 }

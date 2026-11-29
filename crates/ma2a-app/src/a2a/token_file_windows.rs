@@ -4,17 +4,22 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write as _},
-    os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
 
 use ma2a_services::windows_files;
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use super::STAGING_ATTEMPTS;
 use crate::AppError;
 
-const INIT_LOCK: &str = ".ma2a-a2a-init";
+#[path = "token_file_windows_locks.rs"]
+mod locks;
+#[cfg(test)]
+#[path = "token_file_windows_hooks.rs"]
+pub(super) mod test_hooks;
+
+pub(super) use locks::prepare_locks;
+
 const PUBLISH_ATTEMPTS: usize = 4;
 
 /// A pinned Windows staging directory whose private ACL was verified before any token file is
@@ -104,90 +109,34 @@ impl Drop for Stage {
     }
 }
 
-/// Holds the lock directory pin and initialization lock across claim setup, removing any lock
-/// directory or init-lock file this call created if the claim is refused before taking a lease.
-pub(super) struct LocksGuard {
-    locks: PathBuf,
-    locks_pin: Option<File>,
-    init_lock: Option<File>,
-    created_locks: bool,
-    created_init: bool,
-    keep: bool,
-}
-
-impl LocksGuard {
-    pub(super) const fn keep_locks(&mut self) {
-        self.keep = true;
-    }
-
-    pub(super) fn into_pin(mut self) -> io::Result<File> {
-        self.keep = true;
-        drop(self.init_lock.take());
-        self.locks_pin
-            .take()
-            .ok_or_else(|| io::Error::other("missing lock directory pin"))
-    }
-}
-
-impl Drop for LocksGuard {
-    fn drop(&mut self) {
-        if !self.keep {
-            drop(self.init_lock.take());
-            if self.created_init {
-                let _removed = std::fs::remove_file(self.locks.join(INIT_LOCK));
-            }
-            drop(self.locks_pin.take());
-            if self.created_locks {
-                let _removed = std::fs::remove_dir(&self.locks);
-            }
-        }
-    }
-}
-
-pub(super) fn prepare_locks(
-    parent: &Path,
-    locks: &Path,
-    name: &OsStr,
-) -> Result<(LocksGuard, OsString), AppError> {
-    if super::is_reserved(&lease_name(parent, name)?) {
-        return Err(super::reserved_name_error());
-    }
-    if !ma2a_store::is_local_absolute(locks) {
-        ma2a_store::ensure_private_directory(locks, "A2A lock directory")
-            .map_err(super::store_error)?;
-    }
-    let created_locks = match windows_files::create_protected_dir(locks) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(error) => return Err(error.into()),
-    };
-    ma2a_store::ensure_private_directory(locks, "A2A lock directory")
-        .map_err(super::store_error)?;
-    let locks_pin = windows_files::pin_private_directory(locks)?;
-    let mut guard = LocksGuard {
-        locks: locks.to_path_buf(),
-        locks_pin: Some(locks_pin),
-        init_lock: None,
-        created_locks,
-        created_init: false,
-        keep: false,
-    };
-    let (init_lock, created_init) = acquire_init_lock(locks)?;
-    guard.init_lock = Some(init_lock);
-    guard.created_init = created_init;
-    let resolved = lease_name(parent, name)?;
-    if super::is_reserved(&resolved) {
-        return Err(super::reserved_name_error());
-    }
-    Ok((guard, resolved))
-}
-
 pub(super) fn write_staged(
     parent: (File, &Path),
     (name, token): (&OsStr, &str),
     names: impl IntoIterator<Item = String>,
 ) -> Result<(), AppError> {
     Stage::create(parent, name, names)?.publish(token)
+}
+
+fn validate_replacement(
+    name: &OsStr,
+    resolved: &OsStr,
+    metadata: &std::fs::Metadata,
+) -> Result<(), AppError> {
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+
+    if super::is_reserved(resolved) {
+        return Err(super::reserved_name_error());
+    }
+    if !windows_files::eq_ignore_case(resolved, name) {
+        return Err(AppError::Usage(
+            "another entry now uses this token file's short name; give this adapter its full --token-file name",
+        ));
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+    }
+    Ok(())
 }
 
 fn publish_file(staged: &Path, parent: &Path, name: &OsStr) -> Result<(), AppError> {
@@ -202,22 +151,32 @@ fn publish_file(staged: &Path, parent: &Path, name: &OsStr) -> Result<(), AppErr
                     io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                let Some(resolved) = windows_files::actual_entry_name(parent, name)? else {
-                    if error.kind() == io::ErrorKind::PermissionDenied {
-                        return Err(error.into());
-                    }
-                    last_error = Some(error);
-                    continue;
-                };
-                if super::is_reserved(&resolved) {
-                    return Err(super::reserved_name_error());
+                let replaced = windows_files::replace_verified(
+                    (parent, name),
+                    |resolved, metadata| validate_replacement(name, resolved, metadata),
+                    (
+                        |_| {
+                            #[cfg(test)]
+                            test_hooks::run(test_hooks::HookPoint::PublishValidated, parent);
+                            windows_files::unique_backup_path(parent, ".ma2a-a2a-replace-")
+                        },
+                        |resolved| {
+                            #[cfg(test)]
+                            test_hooks::run(test_hooks::HookPoint::TargetMoved, parent);
+                            windows_files::rename_no_clobber(staged, &parent.join(resolved))
+                        },
+                    ),
+                )
+                .map_err(windows_files::ReplaceError::into_error)?;
+                if replaced.is_some() {
+                    return Ok(());
                 }
-                if !windows_files::eq_ignore_case(&resolved, name) {
-                    return Err(AppError::Usage(
-                        "another entry now uses this token file's short name; give this adapter its full --token-file name",
-                    ));
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && windows_files::actual_entry_name(parent, name)?.is_none()
+                {
+                    return Err(error.into());
                 }
-                return Ok(std::fs::rename(staged, parent.join(resolved))?);
+                last_error = Some(error);
             }
             Err(error) => return Err(error.into()),
         }
@@ -225,37 +184,6 @@ fn publish_file(staged: &Path, parent: &Path, name: &OsStr) -> Result<(), AppErr
     Err(last_error
         .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
         .into())
-}
-
-fn acquire_init_lock(locks: &Path) -> io::Result<(File, bool)> {
-    let path = locks.join(INIT_LOCK);
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    let (file, created) = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(share)
-        .open(&path)
-    {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(share)
-                .open(&path)?,
-            false,
-        ),
-        Err(error) => return Err(error),
-    };
-    if let Err(error) = file.lock() {
-        drop(file);
-        if created {
-            let _removed = std::fs::remove_file(&path);
-        }
-        return Err(error);
-    }
-    Ok((file, created))
 }
 
 pub(super) fn lease_name(parent: &Path, name: &OsStr) -> io::Result<OsString> {
