@@ -249,6 +249,29 @@ fn a_published_token_is_removed_however_the_adapter_ends() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn directory_syntax_token_paths_are_refused() -> TestResult {
+    let scratch = Scratch::new("dir-syntax")?;
+    let existing = scratch.path().join("existing");
+    std::fs::write(&existing, "keep")?;
+
+    for bad in [
+        scratch.path().join("absent/"),
+        scratch.path().join("absent/."),
+        scratch.path().join("existing/"),
+        scratch.path().join("existing/."),
+    ] {
+        assert!(claim(&bad).is_err(), "claim({bad:?}) must fail");
+        assert!(
+            write_private(&bad, "x").is_err(),
+            "write_private({bad:?}) must fail"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&existing)?, "keep");
+    assert!(!scratch.path().join(".ma2a-a2a-locks").exists());
+    Ok(())
+}
+
 #[cfg(windows)]
 #[path = "token_file_windows_tests.rs"]
 mod windows_tests;

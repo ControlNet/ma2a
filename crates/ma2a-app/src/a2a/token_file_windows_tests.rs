@@ -89,3 +89,33 @@ fn staging_and_lock_directories_stay_pinned_through_publication_on_windows() -> 
     drop(held);
     Ok(())
 }
+
+#[test]
+fn reserved_and_trailing_dot_space_token_paths_are_refused_on_windows() -> TestResult {
+    let scratch = Scratch::new("win-bad-names")?;
+    let existing = scratch.path().join("token");
+    std::fs::write(&existing, "keep")?;
+
+    for bad in [
+        "token.",
+        "token ",
+        "token..",
+        "CON",
+        "NUL.txt",
+        "token:stream",
+        "token\\",
+        "token\\.",
+    ] {
+        let path = scratch.path().join(bad);
+        assert!(claim(&path).is_err(), "{bad}: claim must reject");
+        assert!(
+            write_private(&path, "new").is_err(),
+            "{bad}: write_private must reject"
+        );
+    }
+    let nested = scratch.path().join("sub.").join("token");
+    assert!(claim(&nested).is_err(), "nested trailing-dot dir must fail");
+    assert_eq!(std::fs::read_to_string(&existing)?, "keep");
+    assert!(!scratch.path().join(".ma2a-a2a-locks").exists());
+    Ok(())
+}

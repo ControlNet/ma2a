@@ -40,9 +40,13 @@ type ParentPin = std::fs::File;
 /// The directory is resolved once, so a link on the given path pointed elsewhere afterwards
 /// cannot move the lock, the staging, the token, or its removal into another directory.
 fn locate(path: &Path) -> Result<(ParentPin, PathBuf, &OsStr), AppError> {
-    let name = path
-        .file_name()
-        .ok_or(AppError::Usage("--token-file must name a file"))?;
+    let name = ma2a_services::client::resume::destination_file_name(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            AppError::Invalid(error.to_string())
+        } else {
+            AppError::Io(error)
+        }
+    })?;
     if is_reserved(name) {
         return Err(AppError::Usage(
             "--token-file cannot start with `.ma2a-a2a-`, which the adapter keeps for itself",
