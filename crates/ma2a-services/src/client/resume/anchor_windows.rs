@@ -42,18 +42,25 @@ pub(super) struct Anchor {
     pin: File,
 }
 
-/// Returns the identity of `name` in `directory` without following it, or `None` when absent.
-fn identity_at(directory: &Path, name: &OsStr) -> io::Result<Option<FileId>> {
+/// Opens `name` in `directory` for attribute queries without following it, or `None` when absent.
+fn open_attributes(directory: &Path, name: &OsStr) -> io::Result<Option<File>> {
     let opened = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(directory.join(name));
     match opened {
-        Ok(file) => Ok(Some(windows_files::file_id(&file)?)),
+        Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Returns the identity of `name` in `directory` without following it, or `None` when absent.
+fn identity_at(directory: &Path, name: &OsStr) -> io::Result<Option<FileId>> {
+    open_attributes(directory, name)?
+        .map(|file| windows_files::file_id(&file))
+        .transpose()
 }
 
 /// Which file a held handle refers to.
@@ -114,14 +121,26 @@ impl Anchor {
         match open {
             Open::Read => &mut options,
             Open::Existing => options.write(true),
-            Open::Create => options.write(true).create(true).truncate(false),
-            Open::Truncate => options.write(true).create(true).truncate(true),
+            Open::Create | Open::Truncate => options.write(true).create(true).truncate(false),
             Open::New => options.write(true).create_new(true),
         };
         let file = options.open(self.path.join(name))?;
         let metadata = file.metadata()?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        if matches!(open, Open::Truncate) && windows_files::link_count(&file)? > 1 {
+            return Err(io::Error::other(
+                "refusing to truncate a helper file that shares links with another file",
+            ));
+        }
+        if matches!(open, Open::Existing) && windows_files::link_count(&file)? > 1 {
+            return Err(io::Error::other(
+                "refusing to open a helper file that shares links with another file for writing",
+            ));
+        }
+        if matches!(open, Open::Truncate) {
+            file.set_len(0)?;
         }
         Ok(file)
     }
@@ -156,9 +175,13 @@ impl Anchor {
         Ok(identity_at(&self.path, name)? == Some(held))
     }
 
-    /// Whether the child `name` shares its identity with `other`.
+    /// Whether the child `name` has extra hard links or shares its identity with `other`.
     pub(super) fn is_linked(&self, name: &OsStr, other: (&Self, &OsStr)) -> io::Result<bool> {
-        identity_at(&self.path, name)?.map_or(Ok(false), |id| other.0.names(other.1, id))
+        let Some(file) = open_attributes(&self.path, name)? else {
+            return Ok(false);
+        };
+        Ok(windows_files::link_count(&file)? > 1
+            || other.0.names(other.1, windows_files::file_id(&file)?)?)
     }
 
     /// Whether `path` still names this directory.

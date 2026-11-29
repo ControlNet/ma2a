@@ -273,3 +273,76 @@ async fn a_download_ending_beside_another_leaves_the_private_directory_marker_al
     assert!(!local.path().join(PRIVATE_DIRECTORY).exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn restarting_or_resuming_a_hard_linked_partial_preserves_the_backup() -> TestResult {
+    use ma2a_core::service::ContentIdentity;
+
+    let local = TempRoot::new("sidecar-hard-link-backup")?;
+
+    // Restart (`resume = false`) with a hard-linked backup of the retained partial under
+    // another name (not the destination) must replace the partial rather than truncate through it.
+    let dest_restart = local.path().join("report-restart");
+    let mut first = Partial::open(&dest_restart, "peer docs:/file", false).await?;
+    first.begin(ContentIdentity::new(100, 1)).await?;
+    first.sink().0.write_all(b"original-prefix").await?;
+    first.sink().0.flush().await?;
+    drop(first);
+    let backup_restart = local.path().join("backup-restart");
+    std::fs::hard_link(partial_path(&dest_restart)?, &backup_restart)?;
+
+    let mut fresh = Partial::open(&dest_restart, "peer docs:/file-v2", false).await?;
+    assert_eq!(fresh.offset(), 0);
+    assert_eq!(fresh.identity(), None);
+    fresh.sink().0.write_all(b"replacement-bytes").await?;
+    fresh.flush().await?;
+    assert_eq!(std::fs::read(&backup_restart)?, b"original-prefix");
+    fresh.discard().await?;
+    assert_eq!(std::fs::read(&backup_restart)?, b"original-prefix");
+
+    // Resume (`resume = true`) with a hard-linked backup must also break the alias instead of
+    // opening the shared file for writing.
+    let dest_resume = local.path().join("report-resume");
+    let mut second = Partial::open(&dest_resume, "peer docs:/file", false).await?;
+    second.begin(ContentIdentity::new(100, 1)).await?;
+    second.sink().0.write_all(b"original-prefix").await?;
+    second.sink().0.flush().await?;
+    drop(second);
+    let backup_resume = local.path().join("backup-resume");
+    std::fs::hard_link(partial_path(&dest_resume)?, &backup_resume)?;
+
+    let mut resumed = Partial::open(&dest_resume, "peer docs:/file", true).await?;
+    assert_eq!(resumed.offset(), 0);
+    assert_eq!(resumed.identity(), None);
+    resumed.sink().0.write_all(b"different-bytes").await?;
+    resumed.flush().await?;
+    assert_eq!(std::fs::read(&backup_resume)?, b"original-prefix");
+    resumed.discard().await?;
+    assert_eq!(std::fs::read(&backup_resume)?, b"original-prefix");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hard_linked_staged_sidecar_is_never_truncated() -> TestResult {
+    use ma2a_core::service::ContentIdentity;
+
+    let local = TempRoot::new("sidecar-staged-hard-link")?;
+    private_directory(local.path())?;
+    let destination = local.path().join("report");
+    let staged = partial_path(&destination)?.with_extension("ma2a-part.meta.tmp");
+    let backup = local.path().join("backup-staged");
+    let original = b"ma2a-download v1\nbackup-staged";
+    std::fs::write(&staged, original)?;
+    std::fs::hard_link(&staged, &backup)?;
+
+    let mut partial = Partial::open(&destination, "peer docs:/file", false).await?;
+    let began = partial.begin(ContentIdentity::new(100, 1)).await;
+    assert!(
+        began.is_err(),
+        "begin must refuse to truncate a multiply-linked staged sidecar"
+    );
+    assert_eq!(std::fs::read(&backup)?, original);
+    partial.discard().await?;
+    assert_eq!(std::fs::read(&backup)?, original);
+    Ok(())
+}

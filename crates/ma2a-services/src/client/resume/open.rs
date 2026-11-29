@@ -111,8 +111,9 @@ fn open_checked_partial(
             .directory
             .is_linked(part, (&helpers.parent.0, name))?
         {
-            // Break any surviving hard link to the destination rather than truncating or
-            // writing through it; sync the helper directory before forgetting the sidecar.
+            // Break any surviving hard link to the destination or another alias rather than
+            // truncating or writing through it; sync the helper directory before forgetting the
+            // sidecar.
             remove_if_present(&helpers.directory, part)?;
             #[cfg(unix)]
             helpers.directory.sync()?;
