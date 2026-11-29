@@ -671,3 +671,120 @@ async fn a_junction_swapped_at_or_above_the_root_is_refused() -> TestResult {
     Ok(())
 }
 
+#[cfg(windows)]
+fn set_non_surrogate_reparse_point(dir: &Path) -> TestResult {
+    let text = dir.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let escaped = stripped.replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class Ma2aReparseHelper {{
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_SHARE_READ = 1;
+    const uint FILE_SHARE_WRITE = 2;
+    const uint FILE_SHARE_DELETE = 4;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr handle, uint code, byte[] inBuf, int inSize, IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    public static void SetNonSurrogate(string path) {{
+        IntPtr h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {{
+            byte[] buf = new byte[24];
+            buf[0] = 0x42;
+            byte[] guid = new Guid("7c2c4c6e-9e6a-4f7c-8a5c-112233445566").ToByteArray();
+            Array.Copy(guid, 0, buf, 8, 16);
+            int returned;
+            if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, buf.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero)) {{
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }}
+        }} finally {{
+            CloseHandle(h);
+        }}
+    }}
+}}
+"@
+[Ma2aReparseHelper]::SetNonSurrogate('{escaped}')
+"#
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "set_non_surrogate_reparse_point failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_recursive_removal_deletes_non_surrogate_reparse_directory_as_leaf() -> TestResult {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let root = TempRoot::new("non-surrogate-reparse")?;
+
+    // Case 1: tree with a non-name-surrogate reparse directory beside an ordinary sibling.
+    let tree = root.path().join("tree");
+    let reparse = tree.join("a_reparse");
+    fs::create_dir_all(&reparse)?;
+    set_non_surrogate_reparse_point(&reparse)?;
+    fs::write(tree.join("z_sibling"), b"sibling")?;
+
+    let metadata = fs::symlink_metadata(&reparse)?;
+    assert!(!metadata.file_type().is_symlink());
+    assert!(metadata.file_type().is_dir());
+    assert_ne!(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/tree")?, true),
+        None,
+    )
+    .await?;
+    assert_eq!(outcome(&frames)?, Ok(FilesResult::Done));
+    assert!(!tree.exists());
+
+    // Case 2: same with a private download directory kept intact.
+    let kept = root.path().join("kept");
+    let kept_reparse = kept.join("a_reparse");
+    let downloads = kept.join(".ma2a-downloads");
+    fs::create_dir_all(&kept_reparse)?;
+    fs::create_dir_all(&downloads)?;
+    set_non_surrogate_reparse_point(&kept_reparse)?;
+    fs::write(kept.join("z_sibling"), b"sibling")?;
+    fs::write(downloads.join("part"), b"progress")?;
+
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/kept")?, true),
+        None,
+    )
+    .await?;
+    assert_eq!(outcome(&frames)?, Err(ServiceError::NotEmpty));
+    assert!(!kept_reparse.exists());
+    assert!(!kept.join("z_sibling").exists());
+    assert_eq!(fs::read(downloads.join("part"))?, b"progress");
+    Ok(())
+}

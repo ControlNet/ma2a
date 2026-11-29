@@ -7,13 +7,13 @@ use std::{
     sync::Arc,
 };
 
-use ma2a_core::service::{FileKind, ServiceError};
+use ma2a_core::service::ServiceError;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-use super::{Directory, ListNames, reject_reserved_handle};
+use super::{Directory, ListNames, WalkChild, reject_reserved_handle};
 use crate::{client::resume::is_private_directory, files::stop::Stop, fs_error};
 
 impl Directory {
@@ -123,9 +123,9 @@ impl Directory {
                 {
                     return ControlFlow::Continue(());
                 }
-                let entry_result = match directory.entry_raw(child) {
+                let entry_result = match directory.walk_child(child) {
                     // A subdirectory left non-empty by a kept download does not stop its siblings.
-                    Ok(Some(entry)) if entry.kind == FileKind::Directory => {
+                    Ok(Some(WalkChild::Directory)) => {
                         let Some(below) = depth.checked_sub(1) else {
                             return ControlFlow::Continue(());
                         };
@@ -140,7 +140,7 @@ impl Directory {
                             Err(error) => Err(error),
                         }
                     }
-                    Ok(Some(_)) => {
+                    Ok(Some(WalkChild::Leaf)) => {
                         let removed = fs_error::map(directory.remove_entry(child));
                         if removed.is_ok() {
                             removed_any = true;

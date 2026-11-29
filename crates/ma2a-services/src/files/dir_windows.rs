@@ -32,6 +32,24 @@ pub(super) type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Re
 #[path = "dir_windows_tree.rs"]
 mod tree;
 
+/// How recursive removal treats one enumerated child entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WalkChild {
+    Directory,
+    Leaf,
+}
+
+/// Classifies an enumerated child by its raw Windows file attributes: any reparse point,
+/// regardless of tag, is handled as a non-traversing leaf.
+pub(super) const fn classify_walk_child(attributes: u32) -> WalkChild {
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    {
+        WalkChild::Directory
+    } else {
+        WalkChild::Leaf
+    }
+}
+
 /// One pinned directory inside an exported root.
 #[derive(Clone, Debug)]
 pub(crate) struct Directory {
@@ -162,9 +180,9 @@ impl Directory {
         Ok(Some((entry, name)))
     }
 
-    fn entry_raw(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
+    pub(super) fn walk_child(&self, name: &str) -> Result<Option<WalkChild>, ServiceError> {
         match fs::symlink_metadata(self.at(name)) {
-            Ok(metadata) => Ok(Some(Entry::from_metadata(&metadata))),
+            Ok(metadata) => Ok(Some(classify_walk_child(metadata.file_attributes()))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(fs_error::service_error(&error)),
         }

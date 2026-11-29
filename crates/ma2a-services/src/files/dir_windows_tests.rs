@@ -199,3 +199,27 @@ fn remove_tree_keeps_delete_pin_across_passes_and_until_deletion()
     fs::remove_dir_all(&base)?;
     Ok(())
 }
+
+#[test]
+fn classify_walk_child_treats_any_reparse_directory_as_leaf() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    assert_eq!(
+        super::classify_walk_child(FILE_ATTRIBUTE_DIRECTORY),
+        super::WalkChild::Directory
+    );
+    assert_eq!(
+        super::classify_walk_child(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT),
+        super::WalkChild::Leaf
+    );
+    assert_eq!(
+        super::classify_walk_child(FILE_ATTRIBUTE_REPARSE_POINT),
+        super::WalkChild::Leaf
+    );
+    assert_eq!(
+        super::classify_walk_child(FILE_ATTRIBUTE_NORMAL),
+        super::WalkChild::Leaf
+    );
+}
