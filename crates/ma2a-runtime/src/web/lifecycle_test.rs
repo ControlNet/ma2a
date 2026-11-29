@@ -30,14 +30,7 @@ impl TempState {
             "ma2a-web-lifecycle-{name}-{}-{serial}",
             std::process::id()
         ));
-        fs::create_dir(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        }
-        #[cfg(windows)]
-        ma2a_store::protect_private_directory(&path, "test state directory")?;
+        ma2a_store::create_private_directory(&path)?;
         Ok(Self(path))
     }
 }
