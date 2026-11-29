@@ -1,13 +1,18 @@
 //! Native Windows edge-case tests for Files mkdir, rename, and reparse removal.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    path::Path,
+    process::Command,
+};
 
 use ma2a_core::service::{FilesResult, ServiceError};
 
 use super::{probe_alias, rp, temp_root};
 use crate::files::{
     ops::{
-        Failure, mkdir, remove,
+        Failure, mkdir, remove, rename,
         windows_hooks::{Stage, install},
     },
     stop::Stop,
@@ -141,5 +146,28 @@ fn remove_recursive_deletes_top_level_non_surrogate_reparse_dir_as_leaf()
     let result = remove(&root.0, &rp("reparse_dir")?, (true, &Stop::default()));
     assert_eq!(result, Ok(FilesResult::Done));
     assert!(!reparse.exists());
+    Ok(())
+}
+
+#[test]
+fn rename_no_replace_rejects_self_and_case_only_rename_with_already_exists()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = temp_root("rename-self-noreplace")?;
+    let file = root.0.join("case.txt");
+    fs::write(&file, b"keep")?;
+
+    assert_eq!(
+        rename(&root.0, (&rp("case.txt")?, &rp("case.txt")?), false),
+        Err(ServiceError::AlreadyExists)
+    );
+    assert_eq!(
+        rename(&root.0, (&rp("case.txt")?, &rp("CASE.TXT")?), false),
+        Err(ServiceError::AlreadyExists)
+    );
+    assert_eq!(
+        crate::windows_files::actual_entry_name(&root.0, OsStr::new("case.txt"))?,
+        Some(OsString::from("case.txt"))
+    );
+    assert_eq!(fs::read(&file)?, b"keep");
     Ok(())
 }

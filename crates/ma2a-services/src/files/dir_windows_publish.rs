@@ -116,6 +116,12 @@ impl Directory {
             .ok_or(ServiceError::InvalidPath)?;
 
         if !replace {
+            if self.path() == to.path()
+                && let Some((_, dest_resolved)) = to.entry_resolved(destination)?
+                && dest_resolved == source_resolved
+            {
+                return Err(ServiceError::AlreadyExists);
+            }
             return match fs_error::map(rename_handle_no_clobber(&source, &to.at(destination))) {
                 Ok(()) => Ok(()),
                 Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
