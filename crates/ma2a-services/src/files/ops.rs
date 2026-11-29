@@ -131,8 +131,21 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
     if !parents {
         let (parent, name) = resolve::parent(root, path)?.ok_or(ServiceError::AlreadyExists)?;
         parent.entry(name)?;
-        fs_error::map(parent.mkdir(name))?;
-        return Ok(FilesResult::Done);
+        #[cfg(all(test, windows))]
+        windows_hooks::run(windows_hooks::Stage::Mkdir, parent.path());
+        return match fs_error::map(parent.mkdir(name)) {
+            Ok(()) => Ok(FilesResult::Done),
+            Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
+                let existing = parent.entry(name)?;
+                Err(if existing.is_some() {
+                    ServiceError::AlreadyExists
+                } else {
+                    error
+                }
+                .into())
+            }
+            Err(error) => Err(error.into()),
+        };
     }
     // Validates every component before anything is created.
     resolve::check(path)?;
@@ -148,7 +161,11 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
             .map_err(|error| fail(error, created))?;
         match current.mkdir(component) {
             Ok(()) => created = true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                current
+                    .entry(component)
+                    .map_err(|entry_error| fail(entry_error, created))?;
+            }
             Err(error) => return Err(fail(fs_error::service_error(&error), created)),
         }
         current = current
@@ -174,14 +191,23 @@ pub(crate) fn rename(
 ) -> Result<FilesResult, ServiceError> {
     let (source, source_name) = entry_parent(root, from)?;
     let (destination, destination_name) = entry_parent(root, to)?;
-    source.entry(source_name)?.ok_or(ServiceError::NotFound)?;
+    let (_, resolved_source) = source
+        .entry_resolved(source_name)?
+        .ok_or(ServiceError::NotFound)?;
     destination.entry(destination_name)?;
-    let to = (&destination, destination_name);
-    if replace {
-        fs_error::map(source.rename(source_name, to))?;
-    } else {
-        source.rename_no_clobber(source_name, to)?;
+    #[cfg(all(test, windows))]
+    windows_hooks::run(windows_hooks::Stage::Rename, destination.path());
+    #[cfg(unix)]
+    {
+        let to = (&destination, destination_name);
+        if replace {
+            fs_error::map(source.rename(&resolved_source, to))?;
+        } else {
+            source.rename_no_clobber(&resolved_source, to)?;
+        }
     }
+    #[cfg(windows)]
+    source.rename_verified((&resolved_source, &destination, destination_name), replace)?;
     Ok(FilesResult::Done)
 }
 
@@ -195,19 +221,37 @@ pub(crate) fn remove(
     (recursive, stop): (bool, &Stop),
 ) -> Result<FilesResult, Failure> {
     let (parent, name) = entry_parent(root, path)?;
-    let entry = parent.entry(name)?.ok_or(ServiceError::NotFound)?;
+    let (entry, resolved) = parent.entry_resolved(name)?.ok_or(ServiceError::NotFound)?;
+    #[cfg(all(test, windows))]
+    windows_hooks::run(windows_hooks::Stage::Remove, parent.path());
     match entry.kind {
         FileKind::Directory if recursive => parent
-            .remove_tree(name, (stop, MAX_PATH_COMPONENTS))
+            .remove_tree(&resolved, (stop, MAX_PATH_COMPONENTS))
             .map_err(partial)?,
-        FileKind::Directory => fs_error::map(parent.remove_dir(name))?,
+        FileKind::Directory => {
+            #[cfg(unix)]
+            fs_error::map(parent.remove_dir(&resolved))?;
+            #[cfg(windows)]
+            parent.remove_verified_dir(&resolved)?;
+        }
         FileKind::File | FileKind::Symlink | FileKind::Other => {
-            fs_error::map(parent.remove_entry(name))?;
+            #[cfg(unix)]
+            fs_error::map(parent.remove_entry(&resolved))?;
+            #[cfg(windows)]
+            parent.remove_verified_entry(&resolved)?;
         }
     }
     Ok(FilesResult::Done)
 }
 
+#[cfg(all(test, windows))]
+#[path = "ops_windows_hooks.rs"]
+mod windows_hooks;
+
 #[cfg(test)]
 #[path = "ops_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "ops_windows_tests.rs"]
+mod windows_tests;

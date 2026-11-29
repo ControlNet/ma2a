@@ -192,15 +192,6 @@ impl Directory {
         }
     }
 
-    pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
-        fs::remove_dir(self.at(name))
-    }
-
-    /// Renames `from` in this directory to `to`, replacing an existing destination.
-    pub(crate) fn rename(&self, from: &str, (to, name): (&Self, &str)) -> io::Result<()> {
-        fs::rename(self.at(from), to.at(name))
-    }
-
     /// Renames `from` to `to`, failing with `already_exists` instead of replacing it.
     pub(crate) fn rename_no_clobber(
         &self,
