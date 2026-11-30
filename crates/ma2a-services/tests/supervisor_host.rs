@@ -818,3 +818,53 @@ async fn strict_attach_detaches_on_closed_stdin_while_lenient_attach_keeps_readi
     harness_strict.finish().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_process_whose_log_writes_fail_keeps_running_and_reports_dropped_output() -> TestResult {
+    use ma2a_core::service::decode_skipped;
+
+    // Given: a supervisor whose initial segment path is blocked so log writes fail.
+    let harness = host(
+        "sup-log-fail",
+        start("printf 'lost'; sleep 0.2; exit 7", false)?,
+    )?;
+    ready(&harness.launch.address, &harness.launch.credentials).await?;
+    let blocked = log_directory(&harness.directory()).join(format!("{:020}.seg", 0));
+    std::fs::create_dir(&blocked)?;
+    let mut attached = harness
+        .open(SupervisorRequest::Attach(LogFrom::Start, false))
+        .await?;
+    assert_eq!(attached.0.expect().await?.kind(), FrameKind::Accept);
+
+    // When: the child runs while log writes fail and then exits.
+    let running = harness.ask(SupervisorRequest::Go).await?;
+    assert!(
+        matches!(
+            running,
+            SupervisorStatus::Running(..) | SupervisorStatus::Ended(..)
+        ),
+        "{running:?}"
+    );
+    let (output, error, frames) = follow(&mut attached).await?;
+
+    // Then: the child kept running to its real exit status and attach reports the dropped bytes.
+    assert!(output.is_empty() && error.is_empty());
+    let skipped = frames
+        .iter()
+        .filter(|frame| frame.kind() == FrameKind::Control)
+        .map(|frame| decode_skipped(frame.payload()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(skipped, vec![4]);
+    let ended = last_status(&frames)?;
+    assert!(
+        matches!(
+            ended,
+            SupervisorStatus::Ended(Termination::Exited(7), EndCause::Exited, _)
+        ),
+        "{ended:?}"
+    );
+    drop(attached);
+    let _removed = std::fs::remove_dir(&blocked);
+    assert_eq!(harness.finish().await?, Some(ended));
+    Ok(())
+}

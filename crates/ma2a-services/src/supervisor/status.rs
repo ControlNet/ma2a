@@ -12,15 +12,6 @@ const MAGIC: &[u8; 7] = b"MA2AST1";
 const FILE: &str = "status";
 const TEMPORARY: &str = "status.tmp";
 
-/// How a terminal log failed to finalize when the child ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IncompleteLog {
-    /// Final durability sync failed with no unpersisted cursor gap.
-    SyncFailed,
-    /// Trailing discarded bytes could not be persisted as a gap marker; this is the logical end.
-    TrailingGap(u64),
-}
-
 /// How a supervised child ended.
 #[expect(
     clippy::exhaustive_enums,
@@ -90,11 +81,28 @@ impl SupervisorStatus {
     /// # Errors
     /// Returns `InvalidData` for any other bytes.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        let (status, incomplete) = decode_record(bytes)?;
-        if incomplete.is_some() {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let body = bytes.strip_prefix(MAGIC.as_slice()).ok_or_else(invalid)?;
+        match body {
+            [0] => Ok(Self::Awaiting),
+            [1, rest @ ..] => {
+                let (pid, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+                Ok(Self::Running(
+                    u32::from_be_bytes(*pid),
+                    u64::from_be_bytes(exact(rest)?),
+                ))
+            }
+            [2, rest @ ..] => {
+                let (termination, cause, ended_ms, tail) = decode_ended_fields(rest)?;
+                if !tail.is_empty() {
+                    return Err(invalid());
+                }
+                Ok(Self::Ended(termination, cause, ended_ms))
+            }
+            [3, rest @ ..] => Ok(Self::SpawnFailed(u64::from_be_bytes(exact(rest)?))),
+            [4, rest @ ..] => Ok(Self::NeverStarted(u64::from_be_bytes(exact(rest)?))),
+            _ => Err(invalid()),
         }
-        Ok(status)
     }
 }
 
@@ -137,61 +145,18 @@ fn decode_ended_fields(rest: &[u8]) -> io::Result<(Termination, EndCause, u64, &
     Ok((termination, cause, u64::from_be_bytes(*ended_ms), rest))
 }
 
-fn decode_record(bytes: &[u8]) -> io::Result<(SupervisorStatus, Option<IncompleteLog>)> {
-    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    let body = bytes.strip_prefix(MAGIC.as_slice()).ok_or_else(invalid)?;
-    let decoded = match body {
-        [0] => (SupervisorStatus::Awaiting, None),
-        [1, rest @ ..] => {
-            let (pid, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
-            (
-                SupervisorStatus::Running(
-                    u32::from_be_bytes(*pid),
-                    u64::from_be_bytes(exact(rest)?),
-                ),
-                None,
-            )
-        }
-        [2, rest @ ..] => {
-            let (termination, cause, ended_ms, tail) = decode_ended_fields(rest)?;
-            if !tail.is_empty() {
-                return Err(invalid());
-            }
-            (SupervisorStatus::Ended(termination, cause, ended_ms), None)
-        }
-        [3, rest @ ..] => (
-            SupervisorStatus::SpawnFailed(u64::from_be_bytes(exact(rest)?)),
-            None,
-        ),
-        [4, rest @ ..] => (
-            SupervisorStatus::NeverStarted(u64::from_be_bytes(exact(rest)?)),
-            None,
-        ),
-        [5, rest @ ..] => {
-            let (termination, cause, ended_ms, tail) = decode_ended_fields(rest)?;
-            let incomplete = match tail {
-                [0] => IncompleteLog::SyncFailed,
-                [1, end @ ..] => IncompleteLog::TrailingGap(u64::from_be_bytes(exact(end)?)),
-                _ => return Err(invalid()),
-            };
-            (
-                SupervisorStatus::Ended(termination, cause, ended_ms),
-                Some(incomplete),
-            )
-        }
-        _ => return Err(invalid()),
-    };
-    Ok(decoded)
-}
-
 fn exact(bytes: &[u8]) -> io::Result<[u8; 8]> {
     <[u8; 8]>::try_from(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
 }
 
-fn write_bytes(directory: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Atomically replaces the status record in a Process directory.
+///
+/// # Errors
+/// Returns an I/O error when the record cannot be made durable.
+pub fn write(directory: &Path, status: SupervisorStatus) -> io::Result<()> {
     let temporary = directory.join(TEMPORARY);
     let mut file = fs::File::create(&temporary)?;
-    file.write_all(bytes)?;
+    file.write_all(&status.to_bytes())?;
     file.sync_all()?;
     drop(file);
     fs::rename(&temporary, directory.join(FILE))?;
@@ -200,54 +165,13 @@ fn write_bytes(directory: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically replaces the status record in a Process directory.
-///
-/// # Errors
-/// Returns an I/O error when the record cannot be made durable.
-pub fn write(directory: &Path, status: SupervisorStatus) -> io::Result<()> {
-    write_bytes(directory, &status.to_bytes())
-}
-
-/// Atomically replaces the status record, persisting an optional incomplete-log indication.
-pub(super) fn write_record(
-    directory: &Path,
-    status: SupervisorStatus,
-    incomplete: Option<IncompleteLog>,
-) -> io::Result<()> {
-    let (SupervisorStatus::Ended(termination, cause, ended_ms), Some(incomplete)) =
-        (status, incomplete)
-    else {
-        return write(directory, status);
-    };
-    let mut bytes = MAGIC.to_vec();
-    bytes.push(5);
-    encode_ended_fields(&mut bytes, (termination, cause, ended_ms));
-    match incomplete {
-        IncompleteLog::SyncFailed => bytes.push(0),
-        IncompleteLog::TrailingGap(end) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&end.to_be_bytes());
-        }
-    }
-    write_bytes(directory, &bytes)
-}
-
 /// Reads the status record of a Process directory, or `None` when none was written.
 ///
 /// # Errors
 /// Returns an I/O error when the record exists but cannot be read or is malformed.
 pub fn read(directory: &Path) -> io::Result<Option<SupervisorStatus>> {
     match fs::read(directory.join(FILE)) {
-        Ok(bytes) => decode_record(&bytes).map(|(status, _)| Some(status)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Reads any persisted incomplete-log indication from the status record of a Process directory.
-pub(super) fn read_incomplete_log(directory: &Path) -> io::Result<Option<IncompleteLog>> {
-    match fs::read(directory.join(FILE)) {
-        Ok(bytes) => Ok(decode_record(&bytes)?.1),
+        Ok(bytes) => SupervisorStatus::from_bytes(&bytes).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

@@ -121,11 +121,7 @@ impl AgentManager {
             {
                 Ok(Some(read)) => read,
                 Ok(None) => return Linked::Ended,
-                Err(
-                    error @ (ServiceError::NotADirectory
-                    | ServiceError::IsADirectory
-                    | ServiceError::IntegrityMismatch),
-                ) => {
+                Err(error @ (ServiceError::NotADirectory | ServiceError::IsADirectory)) => {
                     eprintln!(
                         "agent {agent} instance {} log is unusable ({error}); concluding",
                         instance.generation

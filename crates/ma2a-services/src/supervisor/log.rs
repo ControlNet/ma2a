@@ -7,22 +7,16 @@
 
 mod format;
 mod read;
-mod retain;
 
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, Seek as _, SeekFrom},
+    io::{self, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
 };
 
-use format::{HEADER, content_len, name, parse, segments};
+use format::{HEADER, name, segments};
 use ma2a_core::service::{Channel, LogWindow};
-use retain::staging_name;
-
-use super::status::IncompleteLog;
 
 pub use read::{LogRead, read, window};
 
@@ -58,18 +52,8 @@ pub struct LogWriter {
     limit: u64,
     segments: VecDeque<Segment>,
     current: Option<File>,
-    staged: Option<u64>,
     end: u64,
     discarded: u64,
-    incomplete: Option<IncompleteLog>,
-    #[cfg(test)]
-    pub(super) blocked_deletes: BTreeSet<u64>,
-    #[cfg(test)]
-    pub(super) max_file_bytes: Option<u64>,
-    #[cfg(test)]
-    pub(super) fail_finish_marker: bool,
-    #[cfg(test)]
-    pub(super) fail_sync: bool,
 }
 
 impl LogWriter {
@@ -87,29 +71,18 @@ impl LogWriter {
             limit,
             segments: VecDeque::new(),
             current: None,
-            staged: None,
             end: 0,
             discarded: 0,
-            incomplete: None,
-            #[cfg(test)]
-            blocked_deletes: BTreeSet::new(),
-            #[cfg(test)]
-            max_file_bytes: None,
-            #[cfg(test)]
-            fail_finish_marker: false,
-            #[cfg(test)]
-            fail_sync: false,
         })
     }
 
     /// Returns the retained window.
     pub fn window(&self) -> LogWindow {
-        let end = match self.incomplete {
-            Some(IncompleteLog::TrailingGap(gap_end)) => self.end.max(gap_end),
-            _ => self.end,
-        };
-        let first = self.segments.front().map_or(end, |segment| segment.first);
-        LogWindow::new(first, end)
+        let first = self
+            .segments
+            .front()
+            .map_or(self.end, |segment| segment.first);
+        LogWindow::new(first, self.end)
     }
 
     /// Appends one record and returns the cursor after it.
@@ -127,16 +100,8 @@ impl LogWriter {
             .ok()
             .filter(|length| (1..=MAX_RECORD_LEN).contains(length))
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let record_len = u64::try_from(HEADER + bytes.len()).unwrap_or(u64::MAX);
-        if self.discarded > 0 || self.needs_rotate() || self.retention_blocked(record_len) {
+        if (self.discarded > 0 || self.needs_rotate()) && !self.segments.is_empty() {
             self.retain();
-            if self.retention_blocked(record_len) {
-                // Close the open segment before discarding so resumed output starts a new
-                // segment past the discarded cursor gap rather than appending across it.
-                self.seal();
-                self.discarded = self.discarded.saturating_add(u64::from(length));
-                return Ok(self.end);
-            }
         }
         if self.needs_rotate()
             && let Err(error) = self.rotate()
@@ -149,35 +114,23 @@ impl LogWriter {
         record.push(code);
         record.extend_from_slice(&length.to_be_bytes());
         record.extend_from_slice(bytes);
-        if let Err(error) = self.write_record(&record) {
+        let write = self
+            .current
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            .and_then(|file| file.write_all(&record));
+        if let Err(error) = write {
             self.rollback_append(u64::from(length));
             return Err(error);
         }
         let added = u64::from(length);
         let file_bytes = u64::try_from(record.len()).unwrap_or(u64::MAX);
-        if let Some(first) = self.staged {
-            if let Err(error) = fs::rename(
-                self.directory.join(staging_name(first)),
-                self.directory.join(name(first)),
-            ) {
-                self.rollback_append(added);
-                return Err(error);
-            }
-            self.staged = None;
-            self.discarded = 0;
-            self.end = first + added;
-            self.segments.push_back(Segment {
-                first,
-                content: added,
-                file_bytes,
-            });
-        } else {
-            if let Some(last) = self.segments.back_mut() {
-                last.content += added;
-                last.file_bytes += file_bytes;
-            }
-            self.end += added;
+        if let Some(last) = self.segments.back_mut() {
+            last.content += added;
+            last.file_bytes += file_bytes;
         }
+        self.end = self.end.saturating_add(self.discarded) + added;
+        self.discarded = 0;
         self.retain();
         Ok(self.end)
     }
@@ -187,55 +140,30 @@ impl LogWriter {
     /// # Errors
     /// Returns an I/O error when the current segment cannot be synced.
     pub fn sync(&mut self) -> io::Result<()> {
-        #[cfg(test)]
-        if self.fail_sync {
-            return Err(io::Error::other("injected sync failure"));
-        }
         self.current.as_ref().map_or(Ok(()), File::sync_all)
     }
 
-    /// Makes every written record durable and persists any unrecovered retention gap at exit.
+    /// Makes every written record durable and folds any trailing dropped bytes into the window.
     ///
     /// # Errors
-    /// Returns an I/O error when the current segment cannot be synced or the gap marker cannot
-    /// be created.
+    /// Returns an I/O error when the current segment or directory cannot be synced.
     pub fn finish(&mut self) -> io::Result<()> {
-        self.sync()?;
+        let synced = self.sync();
         self.retain();
-        if self.staged.is_some() {
-            self.seal();
-            let _dropped = self.drop_staged();
-        }
-        let next_end = self.end.saturating_add(self.discarded);
-        if next_end > self.end {
-            let staged_name = staging_name(next_end);
-            let staged_path = self.directory.join(&staged_name);
-            let marker = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&staged_path)?;
-            if let Err(error) = self.sync_finish_marker(&marker) {
-                drop(marker);
-                let _removed = self.remove_file(&staged_name, next_end);
-                return Err(error);
-            }
-            drop(marker);
-            if let Err(error) = fs::rename(&staged_path, self.directory.join(name(next_end))) {
-                let _removed = self.remove_file(&staged_name, next_end);
-                return Err(error);
-            }
-            if self.staged == Some(next_end) {
-                self.staged = None;
-            }
-            self.segments.push_back(Segment::empty(next_end));
-            self.end = next_end;
-            self.discarded = 0;
-        }
+        self.end = self.end.saturating_add(self.discarded);
         self.discarded = 0;
+        synced?;
         #[cfg(unix)]
         File::open(&self.directory)?.sync_all()?;
         Ok(())
+    }
+
+    fn needs_rotate(&self) -> bool {
+        self.current.is_none()
+            || self
+                .segments
+                .back()
+                .is_some_and(|last| last.file_bytes >= SEGMENT_BYTES)
     }
 
     fn seal(&mut self) {
@@ -247,68 +175,56 @@ impl LogWriter {
 
     fn rotate(&mut self) -> io::Result<()> {
         self.sync()?;
-        if self.discarded > 0 {
-            self.drop_staged()?;
-        }
         let next_end = self.end.saturating_add(self.discarded);
-        // A staged segment that lost its first record and could not be removed at this cursor
-        // is truncated and reused in place.
-        let again = self.discarded == 0 && self.staged == Some(next_end);
         // Written in place rather than appended: on Windows an append-only handle cannot be
         // truncated back after a failed write.
         let file = OpenOptions::new()
-            .create_new(!again)
+            .create_new(true)
             .write(true)
-            .truncate(again)
-            .open(self.directory.join(staging_name(next_end)))?;
+            .open(self.directory.join(name(next_end)))?;
         self.current = Some(file);
-        self.staged = Some(next_end);
-        #[cfg(test)]
-        run_after_rotate();
+        self.segments.push_back(Segment::empty(next_end));
         Ok(())
     }
 
     fn rollback_append(&mut self, length: u64) {
-        // Roll back any partly written record, seal the segment, and account the dropped chunk
-        // as a pending gap so the next segment or exit marker records a skip.
-        let whole = if self.staged.is_some() {
-            0
-        } else {
-            self.segments.back().map_or(0, |last| last.file_bytes)
-        };
+        let whole = self.segments.back().map_or(0, |last| last.file_bytes);
         if let Some(file) = self.current.as_mut() {
             let _cut = file
                 .set_len(whole)
                 .and_then(|()| file.seek(SeekFrom::Start(whole)));
         }
+        // Close the file handle before removing an empty segment so Windows allows deletion.
         self.seal();
-        if self.staged.is_some() {
-            let _removed = self.drop_staged();
+        if self
+            .segments
+            .back()
+            .is_some_and(|last| last.file_bytes == 0)
+            && let Some(empty) = self.segments.pop_back()
+        {
+            let _removed = fs::remove_file(self.directory.join(name(empty.first)));
         }
         self.discarded = self.discarded.saturating_add(length);
     }
-}
 
-#[cfg(test)]
-thread_local! {
-    static AFTER_ROTATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn set_after_rotate(hook: Box<dyn FnOnce()>) {
-    AFTER_ROTATE.with(|slot| *slot.borrow_mut() = Some(hook));
-}
-
-#[cfg(test)]
-fn run_after_rotate() {
-    let hook = AFTER_ROTATE.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
+    /// Deletes oldest segments while their files hold more than the limit, record headers
+    /// included. A segment leaves the window only once its file is gone; one that cannot be
+    /// deleted now stays first and is tried again after the next append.
+    fn retain(&mut self) {
+        let mut retained: u64 = self.segments.iter().map(|segment| segment.file_bytes).sum();
+        while retained > self.limit && self.segments.len() > 1 {
+            let Some(oldest) = self.segments.front().copied() else {
+                break;
+            };
+            match fs::remove_file(self.directory.join(name(oldest.first))) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => break,
+                _ => {}
+            }
+            self.segments.pop_front();
+            retained -= oldest.file_bytes;
+        }
     }
 }
 
-#[cfg(test)]
-mod rotate_tests;
 #[cfg(test)]
 mod tests;

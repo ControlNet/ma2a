@@ -317,21 +317,16 @@ The supervisor appends every chunk it reads from the child's stdout (channel 1) 
 - **Window.** `first_available` is the first cursor still retained, and `end` is the cursor after
   the last complete record.
 - **Retention.** When the retained segments hold more than `log_limit` bytes, record headers
-  included, whole oldest segments are deleted, but never the segment being written. Retention
-  never blocks the child. If an oldest segment cannot be deleted and the retained files already
-  reach `log_limit` plus one segment, further output is discarded until retention can reclaim
-  space, then recorded as a cursor gap when writing resumes or when the child ends. Output written in many small records
-  therefore keeps less than `log_limit` content bytes, but the disk it takes stays bounded.
+  included, whole oldest segments are deleted while leaving the current segment; retention deletes
+  what it can and never blocks the child. Output written in many small records therefore keeps less
+  than `log_limit` content bytes, but the disk it takes stays bounded.
 - **Skipped.** The `control` payload `[1, cursor: uint]` means that output before `cursor` was
   dropped by retention or a failed log write before this reader received it. The next byte has
   this cursor.
-- **Write failures.** If appending a valid chunk fails, any partly written record is rolled back,
-  the open segment is sealed, and the lost byte count is recorded as a cursor gap when the next
-  segment opens or when the child ends, rather than splicing bytes around the loss. If finalizing
-  the log at exit cannot write or sync the trailing gap marker, the supervisor still records the
-  child's real termination and carries the incomplete-log state in its live terminal log view and
-  persisted terminal status record so `attach` and disk-only `logs` reads report the gap (or an
-  I/O failure if final synchronization failed without a gap) instead of clean completion.
+- **Write failures.** If appending a valid chunk fails, any partly written record is cut back, the
+  open segment is sealed, and the dropped byte count is kept in memory. The next segment opens
+  past that gap, and at exit the live window folds in any trailing dropped bytes so `attach`
+  reports the skip while the supervisor still records the child's real termination.
 
 ## State machine
 
@@ -510,7 +505,7 @@ Other codes used by Process:
 | `concurrency_exceeded` | stream limits, `start` limits, and the ninth reader |
 | `conflict` | a RequestId reused with a different `start` body |
 | `unavailable` | a Runtime without hosting, the Store, a supervisor that is slow to answer or whose connection is lost, and a running `attach` or `stdin` stopped by shutdown or withdrawn authorization |
-| `io` | a log read failure in `inspect`, `logs`, and `attach`, or a log finalization failure in `logs` and `attach`; a Process with no log has an empty window instead |
+| `io` | a log read failure in `inspect`, `logs`, and `attach`; a Process with no log has an empty window instead |
 | `cancelled` | a detached `stdin` operation |
 | `outcome_unknown` | caller side only |
 
@@ -600,7 +595,6 @@ to a temporary file, fsynced, renamed, and the directory synced.
 | 2 | `ended` | termination kind u8, value u32, cause u8 (0 exited, 1 terminated), ended_ms u64 |
 | 3 | `spawn_failed` | ms u64 |
 | 4 | `never_started` | ms u64 |
-| 5 | `ended_incomplete_log` | same fields as `ended`, then log kind u8 (0 sync failed; 1 trailing gap followed by end cursor u64) |
 
 The recorded PID is never used as evidence.
 

@@ -130,7 +130,8 @@ fn failed_write_records_gap_for_reopened_readers_and_exit_marker() -> TestResult
     assert_eq!((after.start, after.truncated, after.next), (21, true, 28));
     assert_eq!(after.records, vec![(Channel::Output, b"commit\n".to_vec())]);
 
-    // And: when no further output arrives after a failed write, finish persists the gap marker.
+    // And: when no further output arrives after a failed write, finish folds the dropped tail
+    // into the writer window without writing an empty marker segment.
     let tail_root = TempRoot::new("log-failed-tail")?;
     let mut tail_writer = LogWriter::create(tail_root.path(), MIB)?;
     assert_eq!(tail_writer.append(Channel::Output, b"head")?, 4);
@@ -140,10 +141,11 @@ fn failed_write_records_gap_for_reopened_readers_and_exit_marker() -> TestResult
     tail_writer.finish()?;
 
     assert_eq!(tail_writer.window(), LogWindow::new(0, 13));
-    assert_eq!(log::window(tail_root.path())?, LogWindow::new(0, 13));
-    let tail = log::read(tail_root.path(), 4, 1024)?;
-    assert_eq!((tail.start, tail.truncated, tail.next), (13, true, 13));
-    assert!(tail.records.is_empty());
+    assert_eq!(log::window(tail_root.path())?, LogWindow::new(0, 4));
+    assert_eq!(
+        segment_files(tail_root.path())?,
+        vec![format!("{:020}.seg", 0)]
+    );
     Ok(())
 }
 
@@ -203,16 +205,9 @@ fn repeated_failed_first_writes_coalesce_into_single_exit_marker() -> TestResult
     // When: the writer finishes without any subsequent output.
     writer.finish()?;
 
-    // Then: a single exit marker records the 512-byte skip cursor.
-    assert_eq!(
-        segment_files(root.path())?,
-        vec![format!("{:020}.seg", 512)]
-    );
+    // Then: the dropped 512 bytes are reported in the writer window with no empty segment file.
+    assert!(segment_files(root.path())?.is_empty());
     assert_eq!(writer.window(), LogWindow::new(512, 512));
-    assert_eq!(log::window(root.path())?, LogWindow::new(512, 512));
-    let read = log::read(root.path(), 0, 1024)?;
-    assert_eq!((read.start, read.truncated, read.next), (512, true, 512));
-    assert!(read.records.is_empty());
     Ok(())
 }
 
@@ -239,13 +234,10 @@ fn failed_write_after_rotation_at_minimum_limit_preserves_retained_segment() -> 
     writer.finish()?;
     writer.finish()?;
 
-    // Then: S0 is preserved alongside the exit gap marker at total + 4.
-    assert_eq!(
-        segment_files(root.path())?,
-        vec![format!("{:020}.seg", 0), format!("{:020}.seg", total + 4)]
-    );
+    // Then: S0 is preserved and the writer window includes the trailing dropped bytes.
+    assert_eq!(segment_files(root.path())?, vec![format!("{:020}.seg", 0)]);
     assert_eq!(writer.window(), LogWindow::new(0, total + 4));
-    assert_eq!(log::window(root.path())?, LogWindow::new(0, total + 4));
+    assert_eq!(log::window(root.path())?, LogWindow::new(0, total));
 
     let retained = log::read(root.path(), 0, usize::MAX)?;
     assert_eq!(
@@ -253,13 +245,6 @@ fn failed_write_after_rotation_at_minimum_limit_preserves_retained_segment() -> 
         (0, false, total)
     );
     assert_eq!(joined(&retained).len(), usize::try_from(total)?);
-
-    let gap = log::read(root.path(), total, usize::MAX)?;
-    assert_eq!(
-        (gap.start, gap.truncated, gap.next),
-        (total + 4, true, total + 4)
-    );
-    assert!(gap.records.is_empty());
 
     // And: when output recovers after failed rotations instead of exiting, S1 persists past the
     // coalesced gap before S0 is retired.

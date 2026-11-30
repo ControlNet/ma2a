@@ -157,37 +157,3 @@ async fn dropped_terminate_releases_connection_without_cancelling_termination() 
     assert!(reply.is_closed());
     fixture.shutdown().await
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attach_over_socket_sends_explicit_reject_io_on_final_sync_failure() -> TestResult {
-    use ma2a_core::service::{Channel, LogFrom, ServiceError, Termination};
-
-    use super::super::status::EndCause;
-
-    // Given: a running supervisor server whose child writes a prefix and fails its final sync.
-    let fixture = ServerFixture::start("attach-sync-failed")?;
-    fixture.shared.append(Channel::Output, b"head");
-    fixture.shared.log.lock().unwrap().fail_sync = true;
-    fixture.shared.sync_log().await;
-    let ended = SupervisorStatus::Ended(Termination::Exited(7), EndCause::Exited, 12);
-    fixture.shared.record(ended).await;
-
-    // When: a client attaches over the supervisor socket from Start.
-    let (mut reader, mut writer) = fixture.address.connect(&fixture.shared.credentials).await?;
-    writer
-        .frame(
-            FrameKind::Open,
-            &SupervisorRequest::Attach(LogFrom::Start, false).to_bytes(),
-        )
-        .await?;
-    writer.flush().await?;
-
-    // Then: Accept and the readable prefix arrive, followed by an explicit Reject(Io).
-    assert_eq!(reader.expect().await?.kind(), FrameKind::Accept);
-    let data = reader.expect().await?;
-    assert_eq!(data.data()?, (Channel::Output, &b"head"[..]));
-    let reject = reader.expect().await?;
-    assert_eq!(reject.kind(), FrameKind::Reject);
-    assert_eq!(reject.rejection()?, ServiceError::Io);
-    fixture.shutdown().await
-}

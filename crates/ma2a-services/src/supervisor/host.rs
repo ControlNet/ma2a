@@ -109,27 +109,15 @@ impl Shared {
         log_directory(&self.directory)
     }
 
-    pub(super) fn incomplete_log(&self) -> Option<status::IncompleteLog> {
-        self.log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .incomplete()
-    }
-
     /// Records a status durably, then publishes it.
     ///
     /// The write and its syncs run on the blocking pool so a slow disk never stalls the
     /// connections that prove ownership to a daemon.
     pub(super) async fn record(&self, next: SupervisorStatus) {
         let directory = self.directory.clone();
-        let incomplete = matches!(next, SupervisorStatus::Ended(..))
-            .then(|| self.incomplete_log())
-            .flatten();
         // A status that cannot be written stays without durable evidence; watchers still
         // learn it so a live daemon is never misled.
-        let _written =
-            tokio::task::spawn_blocking(move || status::write_record(&directory, next, incomplete))
-                .await;
+        let _written = tokio::task::spawn_blocking(move || status::write(&directory, next)).await;
         self.status.send_replace(next);
     }
 
@@ -144,13 +132,14 @@ impl Shared {
         });
     }
 
-    /// Makes all appended output durable and finalizes any trailing retention gap, on the
-    /// blocking pool.
+    /// Makes all appended output durable and folds any trailing dropped bytes into the live
+    /// window, on the blocking pool.
     pub(super) async fn sync_log(self: &Arc<Self>) {
         let shared = Arc::clone(self);
         let _finished = tokio::task::spawn_blocking(move || {
             let mut log = shared.log.lock().unwrap_or_else(PoisonError::into_inner);
-            shared.publish_window(log.finish_or_mark_incomplete());
+            let _synced = log.finish();
+            shared.publish_window(log.window());
         })
         .await;
     }

@@ -127,21 +127,23 @@ fn read_all_output(log_dir: &std::path::Path) -> TestResult<Vec<u8>> {
 
 async fn run_blocked_drain_scenario(
     label: &str,
-    max_file_bytes_on_release: Option<u64>,
+    fail_writes: bool,
 ) -> TestResult<(TempDirectory, Arc<Shared>, Vec<u8>)> {
     let (directory, shared) = shared_fixture(label)?;
     let (locked_tx, locked_rx) = oneshot::channel();
     let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
     let blocker_shared = Arc::clone(&shared);
     let blocker = std::thread::spawn(move || {
-        let mut guard = blocker_shared
+        let guard = blocker_shared
             .log
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _sent = locked_tx.send(());
         let released = release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
-        if let Some(limit) = max_file_bytes_on_release {
-            guard.max_file_bytes = Some(limit);
+        if fail_writes {
+            let log_dir = blocker_shared.log_directory();
+            let _removed = std::fs::remove_dir_all(&log_dir);
+            let _blocked = std::fs::write(&log_dir, b"blocked");
         }
         drop(guard);
         released
@@ -218,7 +220,7 @@ async fn run_blocked_drain_scenario(
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn drain_deadline_preserves_every_consumed_chunk_when_writer_blocked_and_queue_full()
 -> TestResult {
-    let (directory, shared, expected) = run_blocked_drain_scenario("drain-full-ok", None).await?;
+    let (directory, shared, expected) = run_blocked_drain_scenario("drain-full-ok", false).await?;
     assert!(shared.status.borrow().is_final());
     let log_dir = directory.0.join("log");
     let expected_len = u64::try_from(expected.len())?;
@@ -231,18 +233,12 @@ async fn drain_deadline_preserves_every_consumed_chunk_when_writer_blocked_and_q
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn drain_deadline_covers_consumed_chunks_with_gap_before_ended_on_write_failure() -> TestResult
 {
-    let (directory, shared, expected) =
-        run_blocked_drain_scenario("drain-full-gap", Some(4)).await?;
-    let log_dir = directory.0.join("log");
+    let (_directory, shared, expected) = run_blocked_drain_scenario("drain-full-gap", true).await?;
     let expected_len = u64::try_from(expected.len())?;
-    assert_eq!(log::window(&log_dir)?.end, expected_len);
-    assert_eq!(*shared.output.borrow(), log::window(&log_dir)?);
-    let read = log::read(&log_dir, 0, usize::MAX)?;
     assert_eq!(
-        (read.start, read.truncated, read.next),
-        (expected_len, true, expected_len)
+        *shared.output.borrow(),
+        ma2a_core::service::LogWindow::new(expected_len, expected_len)
     );
-    assert!(read.records.is_empty());
 
     let (one, two) = tokio::io::duplex(MAX_DATA_CHUNK_LEN);
     let ((daemon_read, _), (host_read, host_write)) =

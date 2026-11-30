@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::super::{
     host::{Lifecycle, Shared},
     host_attach::{self, StdinRelay},
-    log::{self, LogWriter, SEGMENT_BYTES},
+    log::{self, LogWriter, MAX_RECORD_LEN, SEGMENT_BYTES},
     proof::Credentials,
     status::{EndCause, SupervisorStatus},
 };
@@ -79,13 +79,13 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
     )));
     std::fs::create_dir(&directory.0)?;
     let log_dir = directory.0.join("log");
-    let log = LogWriter::create(&log_dir, 1_048_576)?;
+    let log = LogWriter::create(&log_dir, 4 * SEGMENT_BYTES)?;
     let spec = ProcessSpec::new(Some("true".to_owned()), Vec::new(), None)?;
     let (requests, _receiver) = mpsc::channel(1);
     let shared = std::sync::Arc::new(Shared {
         credentials: Credentials::new(ProcessId::random()?, [7; 32]),
         directory: directory.0.clone(),
-        start: ProcessStart::new(spec, false, 1_048_576)?,
+        start: ProcessStart::new(spec, false, u32::try_from(4 * SEGMENT_BYTES)?)?,
         status: watch::Sender::new(SupervisorStatus::Awaiting),
         output: watch::Sender::new(log.window()),
         log: std::sync::Arc::new(std::sync::Mutex::new(log)),
@@ -102,12 +102,18 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
     );
     let reading = tokio::spawn(async move { read_attachment(&mut reader).await });
 
-    // When: a chunk commits, the next chunk hits a short write and rolls back, writing resumes,
-    // and the child exits.
-    shared.append(Channel::Output, b"result: should ");
-    shared.log.lock().unwrap().max_file_bytes = Some(27);
+    // When: segment 0 fills to the rotation boundary, the next rotation fails so output is
+    // dropped, then the directory recovers and writing resumes before the child exits.
+    let filler = vec![b'x'; usize::try_from(MAX_RECORD_LEN)?];
+    let mut prefix_bytes = 0_u64;
+    for _ in 0..16 {
+        shared.append(Channel::Output, &filler);
+        prefix_bytes += u64::try_from(filler.len())?;
+    }
+    let blocked = log_dir.join(format!("{prefix_bytes:020}.seg"));
+    std::fs::create_dir(&blocked)?;
     shared.append(Channel::Output, b"never ");
-    shared.log.lock().unwrap().max_file_bytes = None;
+    std::fs::remove_dir(&blocked)?;
     shared.append(Channel::Output, b"commit\n");
     shared.sync_log().await;
     shared
@@ -123,15 +129,15 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
 
     // Then: the live attachment received the skip before the resumed chunk.
     assert!(live_status.is_final(), "{live_status:?}");
-    assert_eq!(live_bytes, 22);
-    assert_eq!(live_skipped, Some(21));
+    assert_eq!(live_bytes, prefix_bytes + 7);
+    assert_eq!(live_skipped, Some(prefix_bytes + 6));
 
-    // And: a reopened attachment from cursor 15 also sees the skip and resumed chunk.
+    // And: a reopened attachment from prefix_bytes also sees the skip and resumed chunk.
     let (mut reopened_reader, mut r_host_reader, mut r_host_writer) = duplex_ends();
     let reopened = host_attach::attach(
         (&mut r_host_reader, &mut r_host_writer),
         &shared,
-        (LogFrom::Cursor(15), StdinRelay::Disabled),
+        (LogFrom::Cursor(prefix_bytes), StdinRelay::Disabled),
     );
     let reopened_read = tokio::spawn(async move { read_attachment(&mut reopened_reader).await });
     tokio::time::timeout(Duration::from_secs(5), reopened).await??;
@@ -139,10 +145,13 @@ async fn failed_write_seals_segment_so_live_and_reopened_readers_see_skip() -> T
         tokio::time::timeout(Duration::from_secs(5), reopened_read).await???;
     assert!(reopened_status.is_final(), "{reopened_status:?}");
     assert_eq!(reopened_bytes, 7);
-    assert_eq!(reopened_skipped, Some(21));
-    assert_eq!(log::window(&log_dir)?.end, 28);
-    let after = log::read(&log_dir, 15, usize::MAX)?;
-    assert_eq!((after.start, after.truncated, after.next), (21, true, 28));
+    assert_eq!(reopened_skipped, Some(prefix_bytes + 6));
+    assert_eq!(log::window(&log_dir)?.end, prefix_bytes + 13);
+    let after = log::read(&log_dir, prefix_bytes, usize::MAX)?;
+    assert_eq!(
+        (after.start, after.truncated, after.next),
+        (prefix_bytes + 6, true, prefix_bytes + 13)
+    );
     assert_eq!(after.records, vec![(Channel::Output, b"commit\n".to_vec())]);
     Ok(())
 }

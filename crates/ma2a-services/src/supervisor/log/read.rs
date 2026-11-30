@@ -1,7 +1,6 @@
 //! Reads of a log directory, independent of its writer.
 
 use std::{
-    ffi::OsStr,
     fs::{self, File},
     io::{self, Read as _},
     path::Path,
@@ -9,25 +8,10 @@ use std::{
 
 use ma2a_core::service::LogWindow;
 
-use super::{LogRecord, content_len, name, parse, segments};
-use crate::supervisor::status::{self, IncompleteLog};
-
-fn sibling_incomplete_log(directory: &Path) -> io::Result<Option<IncompleteLog>> {
-    if directory.file_name() != Some(OsStr::new("log")) {
-        return Ok(None);
-    }
-    let Some(process_dir) = directory.parent() else {
-        return Ok(None);
-    };
-    status::read_incomplete_log(process_dir)
-}
-
-fn sync_failed() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "process log finalization failed",
-    )
-}
+use super::{
+    LogRecord,
+    format::{content_len, name, parse, segments},
+};
 
 /// Output read from a log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,20 +40,12 @@ pub fn window(directory: &Path) -> io::Result<LogWindow> {
             }
             Err(error) => return Err(error),
         };
-        let incomplete = sibling_incomplete_log(directory)?;
-        let trailing_gap = match incomplete {
-            Some(IncompleteLog::TrailingGap(gap_end)) => Some(gap_end),
-            _ => None,
-        };
         let (Some(first), Some(last)) = (firsts.first(), firsts.last()) else {
-            return Ok(trailing_gap.map_or_else(LogWindow::default, |gap_end| {
-                LogWindow::new(gap_end, gap_end)
-            }));
+            return Ok(LogWindow::default());
         };
         match fs::read(directory.join(name(*last))) {
             Ok(bytes) => {
                 let end = last + content_len(&parse(&bytes));
-                let end = trailing_gap.map_or(end, |gap_end| end.max(gap_end));
                 return Ok(LogWindow::new(*first, end));
             }
             // Retention deleted the segment between listing and reading: list again.
@@ -97,7 +73,6 @@ pub fn read(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
 
 fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
     let firsts = segments(directory)?;
-    let incomplete = sibling_incomplete_log(directory)?;
     let window_start = firsts.first().copied().unwrap_or(0);
     let start = from.max(window_start);
     let mut output = LogRead {
@@ -156,20 +131,9 @@ fn read_once(directory: &Path, from: u64, max: usize) -> io::Result<LogRead> {
             output.records.push((channel, taken.to_vec()));
         }
     }
-    if max > 0 && output.records.is_empty() {
-        match incomplete {
-            Some(IncompleteLog::SyncFailed) => return Err(sync_failed()),
-            Some(IncompleteLog::TrailingGap(gap_end)) if gap_end > output.next => {
-                output.start = gap_end;
-                output.next = gap_end;
-                output.truncated = true;
-            }
-            _ => {}
-        }
-    }
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "read_tests.rs"]
 mod tests;

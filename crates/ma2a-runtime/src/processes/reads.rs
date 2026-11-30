@@ -159,22 +159,6 @@ impl ProcessManager {
         };
         // Everything was read once the Process ended and no byte is left after `next`.
         let ended = record.state.is_terminal() && next >= window.end;
-        if ended && budget > 0 && sent == u64::try_from(budget).unwrap_or(u64::MAX) {
-            let path = log_directory(&self.directory(id));
-            let tail = tokio::task::spawn_blocking(move || log::read(&path, next, 1))
-                .await
-                .map_err(|_| ServiceError::Internal);
-            match tail {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return finish(writer, Err(error)).await.with_bytes(0, sent),
-                Ok(Err(_)) => {
-                    return finish(writer, Err(ServiceError::Io))
-                        .await
-                        .with_bytes(0, sent);
-                }
-            }
-        }
         let report = finish(writer, Ok(ProcessReply::Logs(next, ended))).await;
         report.with_bytes(0, sent)
     }

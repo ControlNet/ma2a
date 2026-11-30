@@ -11,7 +11,7 @@ use super::{
     host_stdin::{Lease, relay_stdin},
     log,
     protocol::encode_reading,
-    status::{IncompleteLog, SupervisorStatus},
+    status::SupervisorStatus,
 };
 use crate::{FrameReader, FrameWriter};
 
@@ -158,9 +158,6 @@ async fn follow<W: AsyncWrite + Unpin>(
             }
         }
         if ended {
-            if matches!(shared.incomplete_log(), Some(IncompleteLog::SyncFailed)) {
-                return reject(writer, ServiceError::Io).await;
-            }
             let last = status.borrow().to_bytes();
             return writer.frame(FrameKind::Outcome, &last).await;
         }
