@@ -1,5 +1,8 @@
 use ma2a_core::RequestId;
-use ma2a_store::{MutationReplayRecord, MutationReplayRequest, MutationReplayState, Repository};
+use ma2a_store::{
+    MutationReplayAdmission, MutationReplayRecord, MutationReplayRequest, MutationReplayState,
+    Repository,
+};
 use tokio::sync::oneshot;
 
 use crate::error::RuntimeError;
@@ -9,10 +12,10 @@ pub(crate) enum MutationReplayCommand {
         request_id: RequestId,
         reply: oneshot::Sender<Result<Option<MutationReplayState>, RuntimeError>>,
     },
-    Reserve {
+    Admit {
         request: MutationReplayRequest,
-        retryable: bool,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
+        initial_retryable: bool,
+        reply: oneshot::Sender<Result<MutationReplayAdmission, RuntimeError>>,
     },
     Abort {
         request_id: RequestId,
@@ -34,18 +37,18 @@ pub(super) fn dispatch(repository: &mut Repository, command: MutationReplayComma
         MutationReplayCommand::Lookup { request_id, reply } => {
             drop(reply.send(repository.mutation_replay(request_id).map_err(Into::into)));
         }
-        MutationReplayCommand::Reserve {
+        MutationReplayCommand::Admit {
             request,
-            retryable,
+            initial_retryable,
             reply,
         } => {
-            let outcome = if retryable {
-                repository
-                    .reserve_retryable_mutation_replay(request.request_id(), request.fingerprint())
-            } else {
-                repository.reserve_mutation_replay(request.request_id(), request.fingerprint())
-            };
-            drop(reply.send(outcome.map_err(Into::into)));
+            drop(
+                reply.send(
+                    repository
+                        .admit_mutation_replay(request, initial_retryable)
+                        .map_err(Into::into),
+                ),
+            );
         }
         MutationReplayCommand::Abort {
             request_id,

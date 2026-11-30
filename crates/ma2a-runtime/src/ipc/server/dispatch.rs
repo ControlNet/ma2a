@@ -2,10 +2,10 @@
 //!
 //! Two planes meet here and are kept apart on purpose. A lifecycle call is
 //! answered from the identity record the daemon fixed at startup and returns
-//! before touching the Runtime at all: no replay lock, no actor mailbox, no
-//! store, no network. Everything else is a business command and keeps the
-//! existing durable-replay and actor path. A caller asking whether the daemon is
-//! alive must never queue behind the work that made it doubt.
+//! before touching the Runtime at all: no actor mailbox, no store, no network.
+//! Everything else is a business command and keeps the existing durable-replay
+//! and actor path. A caller asking whether the daemon is alive must never queue
+//! behind the work that made it doubt.
 
 use ma2a_core::ProtocolError;
 use serde_json::Value;
@@ -131,15 +131,21 @@ async fn answer(
     }
 }
 
+/// Mutations that read state before validating and writing in a separate Store/Actor step.
+fn needs_rmw_serialization(operation: &str) -> bool {
+    matches!(
+        operation,
+        "service_expose"
+            | "service_unexpose"
+            | "private_relay_configure"
+            | "private_relay_disable"
+            | "public_relay_configure"
+            | "public_relay_disable"
+    )
+}
+
 async fn dispatch(input: &[u8], context: &ConnectionContext) -> Result<(Vec<u8>, bool), IpcError> {
     let command = api::decode_command(input)?;
-    // Only durable mutations (commands carrying a RequestId) serialize on the replay lock;
-    // read-only queries, handshake, and UI lifecycle never queue behind slow mutations.
-    let mut replay = if command.request_id().is_some() {
-        Some(context.replay.lock().await)
-    } else {
-        None
-    };
     let fingerprint = match command.request_id() {
         Some(request_id) => Some((request_id, api::command_fingerprint(&command)?)),
         None => None,
@@ -158,24 +164,12 @@ async fn dispatch(input: &[u8], context: &ConnectionContext) -> Result<(Vec<u8>,
                 had_retryable_fence = retryable_fence;
             }
         }
-        // Remote network mutations and blocking Process/Agent supervisor waits can hold for up
-        // to 70 s. They keep their durable reservation, which already refuses the same request as
-        // pending, but release the lock so other local mutations are still answered meanwhile.
-        if matches!(
-            command.operation(),
-            "space_leave"
-                | "space_redeem"
-                | "echo_call"
-                | "control_sync_trigger"
-                | "process_terminate"
-                | "agent_define"
-                | "agent_undefine"
-                | "agent_stop"
-                | "agent_start"
-        ) {
-            drop(replay.take());
-        }
     }
+    let _rmw = if needs_rmw_serialization(command.operation()) {
+        Some(context.rmw_lock.lock().await)
+    } else {
+        None
+    };
     let status = context.handle.status().await?;
     let (result, response_revision) = match fingerprint {
         Some((request_id, value)) => {

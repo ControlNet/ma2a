@@ -95,8 +95,8 @@ pub use key_store::{KeyKind, KeyMaterial, KeyReference, KeyStore, ProtectedSecre
 pub use migrations::SCHEMA_VERSION;
 pub use mutation_replay::{
     LOCAL_MUTATION_REPLAY_MAX_BYTES, LOCAL_MUTATION_REPLAY_MAX_ENTRIES,
-    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayRecord, MutationReplayRequest,
-    MutationReplayState,
+    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayAdmission, MutationReplayRecord,
+    MutationReplayRequest, MutationReplayState,
 };
 pub use owned_spaces::{AdvancedOwnedSpace, CreatedSpace, OwnedSpaceUpdate, SpaceCreation};
 pub use permissions::{

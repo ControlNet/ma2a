@@ -7,8 +7,8 @@ use rusqlite::OptionalExtension as _;
 use crate::{Repository, StoreError};
 pub use models::{
     LOCAL_MUTATION_REPLAY_MAX_BYTES, LOCAL_MUTATION_REPLAY_MAX_ENTRIES,
-    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayRecord, MutationReplayRequest,
-    MutationReplayState,
+    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayAdmission, MutationReplayRecord,
+    MutationReplayRequest, MutationReplayState,
 };
 
 impl Repository {
@@ -20,81 +20,42 @@ impl Repository {
         &self,
         request_id: RequestId,
     ) -> Result<Option<MutationReplayState>, StoreError> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT fingerprint, revision, response, 0 AS retryable FROM local_mutation_replay
-                 WHERE request_id = ?1
-                 UNION ALL
-                 SELECT fingerprint, NULL, NULL, retryable FROM local_mutation_fences
-                 WHERE request_id = ?1 AND NOT EXISTS (
-                    SELECT 1 FROM local_mutation_replay WHERE request_id = ?1
-                 )",
-                [request_id.as_bytes().as_slice()],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Option<u64>>(1)?,
-                        row.get::<_, Option<Vec<u8>>>(2)?,
-                        row.get::<_, u8>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map_or(Ok(None), |(fingerprint, revision, response, retryable)| {
-            let fingerprint =
-                <[u8; 32]>::try_from(fingerprint).map_err(|_| StoreError::SchemaMismatch {
-                    detail: "local mutation replay fingerprint is malformed",
-                })?;
-            match (revision, response, retryable) {
-                (None, None, 0) => Ok(Some(MutationReplayState::Pending(fingerprint))),
-                (None, None, 1) => Ok(Some(MutationReplayState::Retryable(fingerprint))),
-                (Some(revision), Some(response), 0) => {
-                    Self::validate_replay_response(&response)?;
-                    Ok(Some(MutationReplayState::Completed(MutationReplayRecord {
-                        request_id,
-                        fingerprint,
-                        revision,
-                        response,
-                    })))
-                }
-                _ => Err(StoreError::SchemaMismatch {
-                    detail: "local mutation replay completion is inconsistent",
-                }),
-            }
-        })
+        load_replay(&self.connection, request_id)
     }
 
-    /// Durably reserves one request before any mutation or external side effect begins.
+    /// Atomically checks any prior decision and, when eligible, durably reserves `request`.
+    ///
+    /// A fresh request reserves a new slot (marking its crash fence retryable when
+    /// `initial_retryable` is `true`, returning `retryable_fence: false`). An exact retry of an
+    /// existing retryable fence re-reserves a slot while preserving the retryable fence
+    /// (`retryable_fence: true`). Completed, pending, and conflicting requests return their
+    /// decision without writing.
     ///
     /// # Errors
     /// Returns [`StoreError`] when capacity cannot be reclaimed or `SQLite` rejects the transaction.
-    pub fn reserve_mutation_replay(
-        &mut self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), StoreError> {
-        self.reserve_with_fence(MutationReplayRequest::new(request_id, fingerprint), false)
-    }
-
-    /// Durably reserves one request whose initial crash fence permits exact retry.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when capacity cannot be reclaimed or `SQLite` rejects the transaction.
-    pub fn reserve_retryable_mutation_replay(
-        &mut self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), StoreError> {
-        self.reserve_with_fence(MutationReplayRequest::new(request_id, fingerprint), true)
-    }
-
-    fn reserve_with_fence(
+    pub fn admit_mutation_replay(
         &mut self,
         request: MutationReplayRequest,
-        retryable: bool,
-    ) -> Result<(), StoreError> {
+        initial_retryable: bool,
+    ) -> Result<MutationReplayAdmission, StoreError> {
         let transaction = self.immediate()?;
+        let retryable_fence = match load_replay(&transaction, request.request_id())? {
+            None => false,
+            Some(MutationReplayState::Completed(record))
+                if record.fingerprint() == request.fingerprint() =>
+            {
+                return Ok(MutationReplayAdmission::Completed(record));
+            }
+            Some(MutationReplayState::Retryable(found)) if found == request.fingerprint() => true,
+            Some(MutationReplayState::Pending(found)) if found == request.fingerprint() => {
+                return Ok(MutationReplayAdmission::Pending);
+            }
+            Some(
+                MutationReplayState::Pending(_)
+                | MutationReplayState::Retryable(_)
+                | MutationReplayState::Completed(_),
+            ) => return Ok(MutationReplayAdmission::Conflict),
+        };
         let sequence = transaction.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM local_mutation_replay",
             [],
@@ -110,7 +71,7 @@ impl Repository {
                 sequence,
             ),
         )?;
-        if retryable {
+        if !retryable_fence && initial_retryable {
             transaction.execute(
                 "UPDATE local_mutation_fences SET retryable = 1
                  WHERE request_id = ?1 AND fingerprint = ?2",
@@ -122,7 +83,7 @@ impl Repository {
         }
         enforce_retention(&transaction)?;
         transaction.commit()?;
-        Ok(())
+        Ok(MutationReplayAdmission::Proceed { retryable_fence })
     }
 
     /// Removes an in-flight reservation after a known no-effect refusal.
@@ -253,15 +214,63 @@ impl Repository {
         transaction.commit()?;
         Ok(())
     }
+}
 
-    const fn validate_replay_response(response: &[u8]) -> Result<(), StoreError> {
-        if response.is_empty() || response.len() > LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES {
-            Err(StoreError::SchemaMismatch {
-                detail: "local mutation replay response is malformed",
-            })
-        } else {
-            Ok(())
+fn load_replay(
+    connection: &rusqlite::Connection,
+    request_id: RequestId,
+) -> Result<Option<MutationReplayState>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT fingerprint, revision, response, 0 AS retryable FROM local_mutation_replay
+             WHERE request_id = ?1
+             UNION ALL
+             SELECT fingerprint, NULL, NULL, retryable FROM local_mutation_fences
+             WHERE request_id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM local_mutation_replay WHERE request_id = ?1
+             )",
+            [request_id.as_bytes().as_slice()],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Option<u64>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, u8>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map_or(Ok(None), |(fingerprint, revision, response, retryable)| {
+        let fingerprint =
+            <[u8; 32]>::try_from(fingerprint).map_err(|_| StoreError::SchemaMismatch {
+                detail: "local mutation replay fingerprint is malformed",
+            })?;
+        match (revision, response, retryable) {
+            (None, None, 0) => Ok(Some(MutationReplayState::Pending(fingerprint))),
+            (None, None, 1) => Ok(Some(MutationReplayState::Retryable(fingerprint))),
+            (Some(revision), Some(response), 0) => {
+                validate_replay_response(&response)?;
+                Ok(Some(MutationReplayState::Completed(MutationReplayRecord {
+                    request_id,
+                    fingerprint,
+                    revision,
+                    response,
+                })))
+            }
+            _ => Err(StoreError::SchemaMismatch {
+                detail: "local mutation replay completion is inconsistent",
+            }),
         }
+    })
+}
+
+const fn validate_replay_response(response: &[u8]) -> Result<(), StoreError> {
+    if response.is_empty() || response.len() > LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES {
+        Err(StoreError::SchemaMismatch {
+            detail: "local mutation replay response is malformed",
+        })
+    } else {
+        Ok(())
     }
 }
 

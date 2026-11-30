@@ -124,15 +124,15 @@ async fn conflicting_shutdown_request_keeps_live_server_available() -> TestResul
         CommandResult::shutting_down(),
     ))?;
     let fingerprint = api::command_fingerprint(&seeded)?;
+    let request = MutationReplayRequest::new(request_id, fingerprint);
+    assert_eq!(
+        handle.admit_mutation_replay(request, false).await?,
+        ma2a_store::MutationReplayAdmission::Proceed {
+            retryable_fence: false,
+        }
+    );
     handle
-        .reserve_mutation_replay(request_id, fingerprint)
-        .await?;
-    handle
-        .record_mutation_replay(MutationReplayRecord::new(
-            MutationReplayRequest::new(request_id, fingerprint),
-            0,
-            response,
-        )?)
+        .record_mutation_replay(MutationReplayRecord::new(request, 0, response)?)
         .await?;
     let live_server = LiveServer::spawn(server);
     let client = LocalApiClient::new(paths);

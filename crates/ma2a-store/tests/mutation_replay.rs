@@ -6,14 +6,31 @@ mod support;
 use ma2a_core::RequestId;
 use ma2a_store::{
     LOCAL_MUTATION_REPLAY_MAX_BYTES, LOCAL_MUTATION_REPLAY_MAX_ENTRIES,
-    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayRecord, MutationReplayRequest,
-    Repository, StoreConfig,
+    LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES, MutationReplayAdmission, MutationReplayRecord,
+    MutationReplayRequest, Repository, StoreConfig,
 };
 use rusqlite::Connection;
 use support::{TempState, TestResult};
 
 fn request_id(value: u16) -> Result<RequestId, ma2a_core::ProtocolError> {
     RequestId::try_from(value.to_be_bytes().repeat(8).as_slice())
+}
+
+fn admit_fresh(
+    repository: &mut Repository,
+    (id, fingerprint): (RequestId, [u8; 32]),
+    initial_retryable: bool,
+) -> TestResult {
+    assert_eq!(
+        repository.admit_mutation_replay(
+            MutationReplayRequest::new(id, fingerprint),
+            initial_retryable
+        )?,
+        MutationReplayAdmission::Proceed {
+            retryable_fence: false,
+        }
+    );
+    Ok(())
 }
 
 fn record(
@@ -35,7 +52,11 @@ fn replay_entries_survive_reopen_and_evict_oldest_by_count() -> TestResult {
     let mut repository = Repository::open(&config)?;
     for value in 0..=u16::try_from(LOCAL_MUTATION_REPLAY_MAX_ENTRIES)? {
         let replay = record(value, vec![b'x'])?;
-        repository.reserve_mutation_replay(replay.request_id(), replay.fingerprint())?;
+        admit_fresh(
+            &mut repository,
+            (replay.request_id(), replay.fingerprint()),
+            false,
+        )?;
         repository.record_mutation_replay(&replay)?;
     }
     drop(repository);
@@ -70,7 +91,11 @@ fn replay_entries_evict_oldest_until_byte_budget_is_met() -> TestResult {
         .ok_or("invalid replay byte budget")?;
     for value in 0..=u16::try_from(entry_count)? {
         let replay = record(value, vec![b'y'; LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES])?;
-        repository.reserve_mutation_replay(replay.request_id(), replay.fingerprint())?;
+        admit_fresh(
+            &mut repository,
+            (replay.request_id(), replay.fingerprint()),
+            false,
+        )?;
         repository.record_mutation_replay(&replay)?;
     }
     drop(repository);
@@ -99,12 +124,20 @@ fn replay_insert_and_required_eviction_are_one_transaction() -> TestResult {
         .ok_or("invalid replay byte budget")?;
     for value in 0..u16::try_from(full_entries)? {
         let replay = record(value, vec![b'z'; LOCAL_MUTATION_REPLAY_MAX_RESULT_BYTES])?;
-        repository.reserve_mutation_replay(replay.request_id(), replay.fingerprint())?;
+        admit_fresh(
+            &mut repository,
+            (replay.request_id(), replay.fingerprint()),
+            false,
+        )?;
         repository.record_mutation_replay(&replay)?;
     }
     let rejected_id = u16::try_from(full_entries)?;
     let rejected = record(rejected_id, vec![b'z'])?;
-    repository.reserve_mutation_replay(rejected.request_id(), rejected.fingerprint())?;
+    admit_fresh(
+        &mut repository,
+        (rejected.request_id(), rejected.fingerprint()),
+        false,
+    )?;
     drop(repository);
     let connection = Connection::open(config.database_path())?;
     connection.execute_batch(
@@ -140,7 +173,7 @@ fn pending_replay_survives_reopen_without_a_success_result() -> TestResult {
     let config = StoreConfig::new(state.path());
     let mut repository = Repository::open(&config)?;
     let id = request_id(9)?;
-    repository.reserve_mutation_replay(id, [9; 32])?;
+    admit_fresh(&mut repository, (id, [9; 32]), false)?;
     drop(repository);
 
     // When
@@ -162,11 +195,14 @@ fn reclaiming_abandoned_reservations_frees_capacity_but_keeps_their_fences() -> 
     let mut repository = Repository::open(&config)?;
     let limit = u16::try_from(LOCAL_MUTATION_REPLAY_MAX_ENTRIES)?;
     for value in 0..limit {
-        repository.reserve_mutation_replay(request_id(value)?, [3; 32])?;
+        admit_fresh(&mut repository, (request_id(value)?, [3; 32]), false)?;
     }
     assert!(
         repository
-            .reserve_mutation_replay(request_id(limit)?, [4; 32])
+            .admit_mutation_replay(
+                MutationReplayRequest::new(request_id(limit)?, [4; 32]),
+                false
+            )
             .is_err()
     );
     repository.record_mutation_replay(&record(3, vec![1])?)?;
@@ -177,7 +213,7 @@ fn reclaiming_abandoned_reservations_frees_capacity_but_keeps_their_fences() -> 
     // Then: capacity is back, and every abandoned request still answers as pending.
     assert_eq!(reclaimed, LOCAL_MUTATION_REPLAY_MAX_ENTRIES - 1);
     assert_eq!(replay_count(&config)?, 1);
-    repository.reserve_mutation_replay(request_id(limit)?, [4; 32])?;
+    admit_fresh(&mut repository, (request_id(limit)?, [4; 32]), false)?;
     assert_eq!(
         repository.mutation_replay(request_id(5)?)?,
         Some(ma2a_store::MutationReplayState::Pending([3; 32]))
@@ -211,9 +247,13 @@ fn schema_five_replay_rows_gain_permanent_fences() -> TestResult {
     let config = StoreConfig::new(state.path());
     let mut repository = Repository::open(&config)?;
     let completed = record(7, b"terminal".to_vec())?;
-    repository.reserve_mutation_replay(completed.request_id(), completed.fingerprint())?;
+    admit_fresh(
+        &mut repository,
+        (completed.request_id(), completed.fingerprint()),
+        false,
+    )?;
     repository.record_mutation_replay(&completed)?;
-    repository.reserve_mutation_replay(request_id(8)?, [8; 32])?;
+    admit_fresh(&mut repository, (request_id(8)?, [8; 32]), false)?;
     drop(repository);
     // Reconstruct the real schema-5 replay layout, retaining both row states.
     let connection = Connection::open(config.database_path())?;
@@ -239,10 +279,12 @@ fn schema_five_replay_rows_gain_permanent_fences() -> TestResult {
             completed.fingerprint()
         ))
     );
-    assert!(
-        reopened
-            .reserve_mutation_replay(completed.request_id(), completed.fingerprint())
-            .is_err()
+    assert_eq!(
+        reopened.admit_mutation_replay(
+            MutationReplayRequest::new(completed.request_id(), completed.fingerprint()),
+            false,
+        )?,
+        MutationReplayAdmission::Pending
     );
     Ok(())
 }
@@ -256,7 +298,7 @@ fn retryable_fence_rejects_changed_fingerprint_and_completes_on_exact_retry() ->
     let fp = [0x42; 32];
     let other_fp = [0x99; 32];
 
-    repository.reserve_mutation_replay(id, fp)?;
+    admit_fresh(&mut repository, (id, fp), false)?;
     repository.defer_mutation_replay(id)?;
     drop(repository);
 
@@ -265,10 +307,18 @@ fn retryable_fence_rejects_changed_fingerprint_and_completes_on_exact_retry() ->
         reopened.mutation_replay(id)?,
         Some(ma2a_store::MutationReplayState::Retryable(fp))
     );
-    assert!(reopened.reserve_mutation_replay(id, other_fp).is_err());
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, other_fp), false)?,
+        MutationReplayAdmission::Conflict
+    );
 
     // Exact retry re-reserves to Pending, and a transient abort keeps the retryable fence.
-    reopened.reserve_mutation_replay(id, fp)?;
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, fp), false)?,
+        MutationReplayAdmission::Proceed {
+            retryable_fence: true,
+        }
+    );
     assert_eq!(
         reopened.mutation_replay(id)?,
         Some(ma2a_store::MutationReplayState::Pending(fp))
@@ -280,7 +330,12 @@ fn retryable_fence_rejects_changed_fingerprint_and_completes_on_exact_retry() ->
     );
 
     // Reclaiming an abandoned in-flight retry preserves Retryable.
-    reopened.reserve_mutation_replay(id, fp)?;
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, fp), false)?,
+        MutationReplayAdmission::Proceed {
+            retryable_fence: true,
+        }
+    );
     assert_eq!(reopened.reclaim_abandoned_mutation_replays()?, 1);
     assert_eq!(
         reopened.mutation_replay(id)?,
@@ -288,9 +343,18 @@ fn retryable_fence_rejects_changed_fingerprint_and_completes_on_exact_retry() ->
     );
 
     // Completing clears retryable so later eviction stays non-retryable Pending.
-    reopened.reserve_mutation_replay(id, fp)?;
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, fp), false)?,
+        MutationReplayAdmission::Proceed {
+            retryable_fence: true,
+        }
+    );
     let done = MutationReplayRecord::new(MutationReplayRequest::new(id, fp), 9, b"ok".to_vec())?;
     reopened.record_mutation_replay(&done)?;
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, fp), false)?,
+        MutationReplayAdmission::Completed(done.clone())
+    );
     assert_eq!(
         reopened.mutation_replay(id)?,
         Some(ma2a_store::MutationReplayState::Completed(done))
@@ -303,7 +367,10 @@ fn retryable_fence_rejects_changed_fingerprint_and_completes_on_exact_retry() ->
         reopened.mutation_replay(id)?,
         Some(ma2a_store::MutationReplayState::Pending(fp))
     );
-    assert!(reopened.reserve_mutation_replay(id, fp).is_err());
+    assert_eq!(
+        reopened.admit_mutation_replay(MutationReplayRequest::new(id, fp), false)?,
+        MutationReplayAdmission::Pending
+    );
     Ok(())
 }
 
@@ -319,7 +386,7 @@ fn initial_retryable_reservation_survives_reclaim_but_releases_on_initial_no_eff
     let other_fp = [0x52; 32];
 
     // An initial retryable reservation looks Pending while in flight, and becomes Retryable on reclaim.
-    repository.reserve_retryable_mutation_replay(crashed_id, fp)?;
+    admit_fresh(&mut repository, (crashed_id, fp), true)?;
     assert_eq!(
         repository.mutation_replay(crashed_id)?,
         Some(ma2a_store::MutationReplayState::Pending(fp))
@@ -329,16 +396,15 @@ fn initial_retryable_reservation_survives_reclaim_but_releases_on_initial_no_eff
         repository.mutation_replay(crashed_id)?,
         Some(ma2a_store::MutationReplayState::Retryable(fp))
     );
-    assert!(
-        repository
-            .reserve_mutation_replay(crashed_id, other_fp)
-            .is_err()
+    assert_eq!(
+        repository.admit_mutation_replay(MutationReplayRequest::new(crashed_id, other_fp), true)?,
+        MutationReplayAdmission::Conflict
     );
 
     // An initial retryable reservation that gets a known no-effect refusal releases completely.
-    repository.reserve_retryable_mutation_replay(released_id, fp)?;
+    admit_fresh(&mut repository, (released_id, fp), true)?;
     repository.release_mutation_replay(released_id)?;
     assert_eq!(repository.mutation_replay(released_id)?, None);
-    repository.reserve_mutation_replay(released_id, other_fp)?;
+    admit_fresh(&mut repository, (released_id, other_fp), false)?;
     Ok(())
 }

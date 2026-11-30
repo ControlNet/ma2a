@@ -1,12 +1,14 @@
 //! Durable replay for side-effecting stream-plane operations.
 //!
-//! The replay lock is held only while a decision is made, never while streaming.
+//! Admission is atomic in the serial Store thread, so streams never queue on an IPC lock.
 
 use ma2a_core::{
     RequestId,
     service::{FrameKind, ServiceError, failed_outcome},
 };
-use ma2a_store::{MutationReplayRecord, MutationReplayRequest, MutationReplayState};
+use ma2a_store::{
+    MutationReplayAdmission, MutationReplayRecord, MutationReplayRequest, MutationReplayState,
+};
 
 use crate::{
     RuntimeHandle,
@@ -63,51 +65,45 @@ fn reject(error: ServiceError) -> Admission {
     Admission::Answer(encoded(FrameKind::Reject, &[error.code()]).unwrap_or_default())
 }
 
-/// Decides one side-effecting request under the shared replay lock.
+/// Decides one side-effecting request through atomic Store admission.
 pub(super) async fn admit(
     context: &ConnectionContext,
     (request_id, fingerprint): (RequestId, [u8; 32]),
     revision: u64,
 ) -> Admission {
-    let _replay = context.replay.lock().await;
-    match context.handle.mutation_replay(request_id).await {
-        Ok(None) => {
-            let Some(running) = context.in_flight.begin(request_id) else {
-                return reject(ServiceError::Unavailable);
-            };
-            if context
-                .handle
-                .reserve_mutation_replay(request_id, fingerprint)
-                .await
-                .is_err()
+    // Claim the in-flight marker before Store admission so a concurrent duplicate never
+    // mistakes a live reservation for an abandoned crash fence.
+    let Some(running) = context.in_flight.begin(request_id) else {
+        return match context.handle.mutation_replay(request_id).await {
+            Ok(Some(MutationReplayState::Completed(entry)))
+                if entry.fingerprint() == fingerprint =>
             {
-                return reject(ServiceError::Unavailable);
+                Admission::Answer(entry.response().to_vec())
             }
-            Admission::Proceed(Reservation {
-                handle: context.handle.clone(),
-                request: MutationReplayRequest::new(request_id, fingerprint),
-                revision,
-                _running: running,
-            })
-        }
-        Ok(Some(MutationReplayState::Completed(entry))) if entry.fingerprint() == fingerprint => {
+            Ok(Some(MutationReplayState::Completed(_))) => reject(ServiceError::Conflict),
+            Ok(Some(
+                MutationReplayState::Pending(found) | MutationReplayState::Retryable(found),
+            )) if found != fingerprint => reject(ServiceError::Conflict),
+            _ => reject(ServiceError::Unavailable),
+        };
+    };
+    let request = MutationReplayRequest::new(request_id, fingerprint);
+    match context.handle.admit_mutation_replay(request, false).await {
+        Ok(MutationReplayAdmission::Proceed { .. }) => Admission::Proceed(Reservation {
+            handle: context.handle.clone(),
+            request,
+            revision,
+            _running: running,
+        }),
+        Ok(MutationReplayAdmission::Completed(entry)) => {
             Admission::Answer(entry.response().to_vec())
         }
-        Ok(Some(MutationReplayState::Pending(found))) if found == fingerprint => {
-            if context.in_flight.contains(request_id) {
-                reject(ServiceError::Unavailable)
-            } else {
-                // Reserved by an earlier process that never settled it, or retained only as a
-                // fence after its response was evicted: either way the effect is unknown.
-                Admission::Answer(outcome_unknown())
-            }
+        Ok(MutationReplayAdmission::Pending) => {
+            // Reserved by an earlier process that never settled it, or retained only as a
+            // fence after its response was evicted: either way the effect is unknown.
+            Admission::Answer(outcome_unknown())
         }
-        Ok(Some(MutationReplayState::Retryable(found))) if found != fingerprint => {
-            reject(ServiceError::Conflict)
-        }
-        Ok(Some(MutationReplayState::Pending(_) | MutationReplayState::Completed(_))) => {
-            reject(ServiceError::Conflict)
-        }
-        Err(_) | Ok(Some(_)) => reject(ServiceError::Unavailable),
+        Ok(MutationReplayAdmission::Conflict) => reject(ServiceError::Conflict),
+        Ok(_) | Err(_) => reject(ServiceError::Unavailable),
     }
 }

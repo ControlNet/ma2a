@@ -35,12 +35,19 @@ struct Wedged {
     slots: Arc<Semaphore>,
 }
 
-/// A durable mutation, which queues behind the held mutation lock; a read never waits for it.
+/// A durable RMW mutation that queues behind the held RMW lock; each call uses a fresh request ID
+/// so admission proceeds and every business slot genuinely blocks on the lock.
 async fn stuck_mutation(client: &LocalApiClient) -> Result<Vec<u8>, crate::ipc::IpcError> {
-    let create = crate::api::decode_command(
-        br#"{"version":1,"operation":"space_create","request_id":"05050505050505050505050505050505","name":"stuck"}"#,
+    let id = crate::api::encode_hex(
+        ma2a_core::RequestId::random()
+            .map_err(|_| crate::ipc::IpcError::InvalidFrame)?
+            .as_bytes(),
+    );
+    let command = crate::api::decode_command(
+        format!(r#"{{"version":1,"operation":"public_relay_disable","request_id":"{id}"}}"#)
+            .as_bytes(),
     )?;
-    client.call(&create).await
+    client.call(&command).await
 }
 
 async fn wedged(name: &str) -> Result<Wedged, Box<dyn std::error::Error + Send + Sync>> {
@@ -56,9 +63,9 @@ async fn wedged(name: &str) -> Result<Wedged, Box<dyn std::error::Error + Send +
     let server =
         LocalApiServer::bind_for_launch(paths.clone(), runtime.handle(), control, None).await?;
     let slots = server.business_slots();
-    // Holding this is exactly what a Runtime part-way through a long mutation
+    // Holding this is exactly what a Runtime part-way through a long RMW mutation
     // does, without needing one that takes an unpredictable amount of time.
-    let lock = server.business_lock();
+    let lock = Arc::clone(&server.rmw_lock);
     let (acquired, taken) = oneshot::channel();
     let _holder = tokio::spawn(async move {
         let _held = lock.lock().await;

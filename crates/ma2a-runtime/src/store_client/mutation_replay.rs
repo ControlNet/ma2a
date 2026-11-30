@@ -1,5 +1,7 @@
 use ma2a_core::RequestId;
-use ma2a_store::{MutationReplayRecord, MutationReplayRequest, MutationReplayState};
+use ma2a_store::{
+    MutationReplayAdmission, MutationReplayRecord, MutationReplayRequest, MutationReplayState,
+};
 use tokio::sync::oneshot;
 
 use super::channel_error;
@@ -21,37 +23,17 @@ impl StoreClient {
         response.await.map_err(channel_error)?
     }
 
-    pub(crate) async fn reserve_mutation_replay(
-        &self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), RuntimeError> {
-        self.reserve_with_fence(MutationReplayRequest::new(request_id, fingerprint), false)
-            .await
-    }
-
-    pub(crate) async fn reserve_retryable_mutation_replay(
-        &self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), RuntimeError> {
-        self.reserve_with_fence(MutationReplayRequest::new(request_id, fingerprint), true)
-            .await
-    }
-
-    async fn reserve_with_fence(
+    pub(crate) async fn admit_mutation_replay(
         &self,
         request: MutationReplayRequest,
-        retryable: bool,
-    ) -> Result<(), RuntimeError> {
+        initial_retryable: bool,
+    ) -> Result<MutationReplayAdmission, RuntimeError> {
         let (reply, response) = oneshot::channel();
-        self.send(StoreCommand::MutationReplay(
-            MutationReplayCommand::Reserve {
-                request,
-                retryable,
-                reply,
-            },
-        ))
+        self.send(StoreCommand::MutationReplay(MutationReplayCommand::Admit {
+            request,
+            initial_retryable,
+            reply,
+        }))
         .await?;
         response.await.map_err(channel_error)?
     }

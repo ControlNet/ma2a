@@ -9,10 +9,15 @@ async fn a_restart_reclaims_the_capacity_of_abandoned_reservations() -> TestResu
     let limit = u16::try_from(ma2a_store::LOCAL_MUTATION_REPLAY_MAX_ENTRIES)?;
     for value in 0..limit {
         let request = ma2a_core::RequestId::try_from(value.to_be_bytes().repeat(8).as_slice())?;
-        first
-            .handle()
-            .reserve_mutation_replay(request, [1; 32])
-            .await?;
+        assert_eq!(
+            first
+                .handle()
+                .admit_mutation_replay(MutationReplayRequest::new(request, [1; 32]), false)
+                .await?,
+            ma2a_store::MutationReplayAdmission::Proceed {
+                retryable_fence: false,
+            }
+        );
     }
     first.shutdown().await?;
     let second = Runtime::start(config).await?;
@@ -57,10 +62,15 @@ async fn pending_mutation_fails_closed_after_runtime_restart() -> TestResult {
     let request_id = command.request_id().ok_or("request id missing")?;
     let fingerprint = api::command_fingerprint(&command)?;
     let first_runtime = Runtime::start(StoreConfig::new(&state.0)).await?;
-    first_runtime
-        .handle()
-        .reserve_mutation_replay(request_id, fingerprint)
-        .await?;
+    assert_eq!(
+        first_runtime
+            .handle()
+            .admit_mutation_replay(MutationReplayRequest::new(request_id, fingerprint), false)
+            .await?,
+        ma2a_store::MutationReplayAdmission::Proceed {
+            retryable_fence: false,
+        }
+    );
     first_runtime.shutdown().await?;
     let second_runtime = Runtime::start(StoreConfig::new(&state.0)).await?;
     let control = CurrentUserRuntime::open_at(

@@ -4,7 +4,7 @@ use ma2a_store::{OwnedSpaceUpdate, Repository};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handshake_never_waits_for_a_mutation_in_progress() -> TestResult {
-    // Given: a revoke paused while it holds the replay lock.
+    // Given: a revoke paused mid-execution.
     let state = TempState::new()?;
     let config = StoreConfig::new(&state.0);
     let runtime = Runtime::start(config.clone()).await?;

@@ -38,6 +38,23 @@ pub enum MutationReplayState {
     Completed(MutationReplayRecord),
 }
 
+/// Atomic outcome of looking up and, when eligible, reserving one local mutation `RequestId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MutationReplayAdmission {
+    /// The request was durably reserved and may now execute.
+    Proceed {
+        /// Whether this admission re-entered an existing retryable fence.
+        retryable_fence: bool,
+    },
+    /// The request already completed with the same fingerprint; replay this exact record.
+    Completed(MutationReplayRecord),
+    /// The request is already pending (in flight or abandoned/evicted) with the same fingerprint.
+    Pending,
+    /// The request identifier was previously admitted with a different canonical fingerprint.
+    Conflict,
+}
+
 impl MutationReplayRequest {
     /// Creates one replay request identity from validated typed command data.
     pub const fn new(request_id: RequestId, fingerprint: [u8; 32]) -> Self {

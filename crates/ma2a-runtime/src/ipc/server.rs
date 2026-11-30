@@ -50,7 +50,8 @@ pub struct LocalApiServer {
     paths: IpcPaths,
     handle: RuntimeHandle,
     control: CurrentUserRuntime,
-    replay: Arc<Mutex<()>>,
+    /// Serializes multi-step read-modify-write local mutations (exposure bounds and relay config).
+    rmw_lock: Arc<Mutex<()>>,
     web: Option<crate::web::WebLifecycle>,
     identity: Arc<DaemonIdentity>,
     #[cfg(test)]
@@ -90,7 +91,7 @@ impl LocalApiServer {
             paths,
             handle,
             control,
-            replay: Arc::new(Mutex::new(())),
+            rmw_lock: Arc::new(Mutex::new(())),
             web: None,
             identity: Arc::new(identity),
             #[cfg(test)]
@@ -136,12 +137,6 @@ impl LocalApiServer {
         Arc::clone(&self.permits)
     }
 
-    /// Returns the lock every business command must take before it can execute.
-    #[cfg(test)]
-    pub(super) fn business_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.replay)
-    }
-
     /// Associates the explicitly controlled daemon Web UI service.
     #[must_use]
     pub fn with_web_lifecycle(mut self, web: crate::web::WebLifecycle) -> Self {
@@ -182,7 +177,7 @@ impl LocalApiServer {
                         paths: self.paths.clone(),
                         handle: self.handle.clone(),
                         control: self.control.clone(),
-                        replay: Arc::clone(&self.replay),
+                        rmw_lock: Arc::clone(&self.rmw_lock),
                         shutdown_sender: shutdown_sender.clone(),
                         web: self.web.clone(),
                         identity: Arc::clone(&self.identity),
@@ -253,7 +248,7 @@ struct ConnectionContext {
     paths: IpcPaths,
     handle: RuntimeHandle,
     control: CurrentUserRuntime,
-    replay: Arc<Mutex<()>>,
+    rmw_lock: Arc<Mutex<()>>,
     shutdown_sender: mpsc::Sender<()>,
     web: Option<crate::web::WebLifecycle>,
     identity: Arc<DaemonIdentity>,

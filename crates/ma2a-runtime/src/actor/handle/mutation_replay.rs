@@ -1,5 +1,7 @@
 use ma2a_core::RequestId;
-use ma2a_store::{MutationReplayRecord, MutationReplayState};
+use ma2a_store::{
+    MutationReplayAdmission, MutationReplayRecord, MutationReplayRequest, MutationReplayState,
+};
 
 use super::RuntimeHandle;
 use crate::error::RuntimeError;
@@ -12,23 +14,13 @@ impl RuntimeHandle {
         self.store.mutation_replay(request_id).await
     }
 
-    pub(crate) async fn reserve_mutation_replay(
+    pub(crate) async fn admit_mutation_replay(
         &self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), RuntimeError> {
+        request: MutationReplayRequest,
+        initial_retryable: bool,
+    ) -> Result<MutationReplayAdmission, RuntimeError> {
         self.store
-            .reserve_mutation_replay(request_id, fingerprint)
-            .await
-    }
-
-    pub(crate) async fn reserve_retryable_mutation_replay(
-        &self,
-        request_id: RequestId,
-        fingerprint: [u8; 32],
-    ) -> Result<(), RuntimeError> {
-        self.store
-            .reserve_retryable_mutation_replay(request_id, fingerprint)
+            .admit_mutation_replay(request, initial_retryable)
             .await
     }
 

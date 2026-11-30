@@ -49,14 +49,6 @@ impl InFlight {
                 request_id,
             })
     }
-
-    /// Returns whether one request is running in this process.
-    pub(crate) fn contains(&self, request_id: RequestId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&request_id)
-    }
 }
 
 /// Keeps one request marked running until dropped.
@@ -99,9 +91,7 @@ mod tests {
         let id = RequestId::try_from([9_u8; 16].as_slice()).expect("request id");
         let guard = running.begin(id).expect("first begin");
         assert!(running.begin(id).is_none());
-        assert!(running.contains(id));
         drop(guard);
-        assert!(!running.contains(id));
         assert!(running.begin(id).is_some());
     }
 

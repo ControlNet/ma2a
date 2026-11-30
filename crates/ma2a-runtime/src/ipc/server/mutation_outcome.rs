@@ -9,48 +9,27 @@ pub(super) enum ReplayAdmission {
     Proceed { retryable_fence: bool },
 }
 
-/// Answers a request ID that was already admitted, or durably reserves a new one and returns
+/// Atomically answers an already-admitted request ID, or durably reserves a new one and returns
 /// `Proceed` so that it executes.
 pub(super) async fn admit(
     context: &super::ConnectionContext,
     (request_id, fingerprint): (RequestId, [u8; 32]),
     initial_retryable: bool,
 ) -> Result<ReplayAdmission, super::IpcError> {
-    let Some(entry) = context.handle.mutation_replay(request_id).await? else {
-        if initial_retryable {
-            context
-                .handle
-                .reserve_retryable_mutation_replay(request_id, fingerprint)
-                .await?;
-        } else {
-            context
-                .handle
-                .reserve_mutation_replay(request_id, fingerprint)
-                .await?;
+    let request = ma2a_store::MutationReplayRequest::new(request_id, fingerprint);
+    let refusal = match context
+        .handle
+        .admit_mutation_replay(request, initial_retryable)
+        .await?
+    {
+        ma2a_store::MutationReplayAdmission::Proceed { retryable_fence } => {
+            return Ok(ReplayAdmission::Proceed { retryable_fence });
         }
-        return Ok(ReplayAdmission::Proceed {
-            retryable_fence: false,
-        });
-    };
-    let refusal = match entry {
-        ma2a_store::MutationReplayState::Completed(entry) if entry.fingerprint() == fingerprint => {
+        ma2a_store::MutationReplayAdmission::Completed(entry) => {
             return Ok(ReplayAdmission::Answer(entry.response().to_vec()));
         }
-        ma2a_store::MutationReplayState::Retryable(found) if found == fingerprint => {
-            context
-                .handle
-                .reserve_mutation_replay(request_id, fingerprint)
-                .await?;
-            return Ok(ReplayAdmission::Proceed {
-                retryable_fence: true,
-            });
-        }
-        ma2a_store::MutationReplayState::Pending(found) if found == fingerprint => {
-            ProtocolError::UNAVAILABLE
-        }
-        ma2a_store::MutationReplayState::Pending(_)
-        | ma2a_store::MutationReplayState::Retryable(_)
-        | ma2a_store::MutationReplayState::Completed(_) => ProtocolError::CONFLICT,
+        ma2a_store::MutationReplayAdmission::Conflict => ProtocolError::CONFLICT,
+        // Pending and any future non-executable state fail closed as unavailable.
         _ => ProtocolError::UNAVAILABLE,
     };
     Ok(ReplayAdmission::Answer(api::encode_error(ApiError::new(
