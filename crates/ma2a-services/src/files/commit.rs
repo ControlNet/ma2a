@@ -5,7 +5,7 @@ use std::{
     io::{ErrorKind, Write as _},
 };
 
-use ma2a_core::service::{FileKind, ServiceError, WriteMode};
+use ma2a_core::service::{ServiceError, WriteMode};
 
 use super::resolve::Directory;
 use crate::fs_error;
@@ -64,37 +64,24 @@ impl TempFile {
     }
 
     /// Flushes content to stable storage and moves it to `destination` in the same directory.
-    pub(crate) fn finalize(self, destination: &str, mode: WriteMode) -> Result<(), ServiceError> {
-        self.finalize_reporting_cleanup(destination, mode).0
-    }
-
-    /// Flushes content to stable storage, publishes it to `destination`, and returns both the
-    /// publication result and whether the staging name is confirmed absent in this directory.
-    pub(crate) fn finalize_reporting_cleanup(
+    pub(crate) fn finalize(
         mut self,
         destination: &str,
         mode: WriteMode,
-    ) -> (Result<(), ServiceError>, bool) {
-        let Some(file) = self.file.take() else {
-            return (Err(ServiceError::Internal), self.remove());
-        };
-        if let Err(error) = fs_error::map(file.sync_all()) {
-            drop(file);
-            return (Err(error), self.remove());
-        }
+    ) -> Result<(), ServiceError> {
+        let file = self.file.take().ok_or(ServiceError::Internal)?;
+        fs_error::map(file.sync_all())?;
         drop(file);
-        let published = match mode {
-            WriteMode::Replace => replace(&self.directory, (&self.name, destination)),
-            WriteMode::CreateNew => create_new_checked(&self.directory, (&self.name, destination)),
-        };
-        match published {
-            Ok(staging_gone) => {
-                self.finalized = true;
-                self.directory.sync();
-                (Ok(()), staging_gone)
+        let directory = &self.directory;
+        match mode {
+            WriteMode::Replace => {
+                fs_error::map(directory.rename(&self.name, (directory, destination)))?;
             }
-            Err(error) => (Err(error), self.remove()),
+            WriteMode::CreateNew => create_new(directory, (&self.name, destination))?,
         }
+        self.finalized = true;
+        directory.sync();
+        Ok(())
     }
 }
 
@@ -111,113 +98,24 @@ impl Drop for TempFile {
 ///
 /// A hard link claims the name atomically; filesystems without hard links fall back to the
 /// platform no-clobber rename.
-fn remove_staging(directory: &Directory, temporary: &str) -> std::io::Result<()> {
-    #[cfg(test)]
-    if test_hooks::take_fail_unlink(directory.path()) {
-        return Err(std::io::Error::from(ErrorKind::PermissionDenied));
-    }
-    directory.remove_file(temporary)
-}
-
 fn create_new(
     directory: &Directory,
     (temporary, destination): (&str, &str),
-) -> Result<bool, ServiceError> {
+) -> Result<(), ServiceError> {
     match directory.hard_link(temporary, destination) {
         Ok(()) => {
-            let staging_gone = match remove_staging(directory, temporary) {
-                Ok(()) => true,
-                Err(error) if error.kind() == ErrorKind::NotFound => true,
-                Err(_) => false,
-            };
-            Ok(staging_gone)
+            let _removed = directory.remove_file(temporary);
+            Ok(())
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(ServiceError::AlreadyExists),
-        Err(_) => directory
-            .rename_no_clobber(temporary, (directory, destination))
-            .map(|()| true),
+        Err(_) => directory.rename_no_clobber(temporary, (directory, destination)),
     }
 }
 
-fn create_new_checked(
-    directory: &Directory,
-    (temporary, destination): (&str, &str),
-) -> Result<bool, ServiceError> {
-    match create_new(directory, (temporary, destination)) {
-        Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
-            // Re-check a collision so a late Windows 8.3 alias of a reserved entry reports
-            // InvalidPath and a colliding entry reports AlreadyExists, while a real permission
-            // refusal on an absent destination stays PermissionDenied.
-            let existing = directory.entry(destination)?;
-            Err(if existing.is_some() {
-                ServiceError::AlreadyExists
-            } else {
-                error
-            })
-        }
-        result => result,
-    }
-}
-
-/// Publishes `temporary` under `destination`, using a no-clobber claim first and revalidating any
-/// late collision against reserved names, non-regular entries, and short-name aliases.
-fn replace(
-    directory: &Directory,
-    (temporary, destination): (&str, &str),
-) -> Result<bool, ServiceError> {
-    let mut last_error = ServiceError::AlreadyExists;
-    for _ in 0..4 {
-        let error = match create_new(directory, (temporary, destination)) {
-            Ok(staging_gone) => return Ok(staging_gone),
-            Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => error,
-            Err(error) => return Err(error),
-        };
-        last_error = error;
-        #[cfg(unix)]
-        {
-            let Some((entry, resolved)) = directory.entry_resolved(destination)? else {
-                if error == ServiceError::PermissionDenied {
-                    return Err(ServiceError::PermissionDenied);
-                }
-                continue;
-            };
-            entry.require(FileKind::File)?;
-            return fs_error::map(directory.rename(temporary, (directory, &resolved)))
-                .map(|()| true);
-        }
-        #[cfg(windows)]
-        {
-            if directory.replace_verified((temporary, directory, destination), |entry| {
-                entry.require(FileKind::File)
-            })? {
-                return Ok(true);
-            }
-            if error == ServiceError::PermissionDenied && directory.entry(destination)?.is_none() {
-                return Err(ServiceError::PermissionDenied);
-            }
-        }
-    }
-    Err(last_error)
-}
-
-#[cfg(test)]
-impl TempFile {
-    /// Causes the next post-hard-link staging unlink in `directory` to fail with permission denied.
-    pub(crate) fn fail_next_staging_unlink(
-        directory: &std::path::Path,
-    ) -> test_hooks::FailUnlinkGuard {
-        test_hooks::fail_next_staging_unlink(directory)
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[path = "commit_hooks.rs"]
 pub(super) mod test_hooks;
 
 #[cfg(test)]
 #[path = "commit_tests.rs"]
 mod tests;
-
-#[cfg(all(test, windows))]
-#[path = "commit_windows_tests.rs"]
-mod windows_tests;

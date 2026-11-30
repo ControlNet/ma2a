@@ -16,11 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{Directory, reject_reserved_handle};
 use crate::{
-    files::{
-        entry::Entry,
-        rename_windows::{no_clobber_io, rename_handle_no_clobber},
-        resolve::is_reserved_os_name,
-    },
+    files::{entry::Entry, rename_windows::rename_handle_no_clobber, resolve::is_reserved_os_name},
     fs_error,
     windows_files::{replace_verified, unique_backup_path},
 };
@@ -76,24 +72,6 @@ fn replace_with_mover(
 }
 
 impl Directory {
-    /// Replaces an existing verified entry at `destination` in `to` with `from` in `self`.
-    ///
-    /// Holds the destination open without delete sharing while validating it, moves that verified
-    /// handle aside to a temporary sibling, and publishes `from` with a no-clobber rename so a
-    /// name change after validation can never overwrite a different or reserved entry.
-    ///
-    /// Returns `Ok(true)` when replaced and `Ok(false)` when the destination disappeared or
-    /// changed before publication so the caller should retry its no-clobber claim.
-    pub(crate) fn replace_verified(
-        &self,
-        (from, to, destination): (&str, &Self, &str),
-        validate: impl FnOnce(Entry) -> Result<(), ServiceError>,
-    ) -> Result<bool, ServiceError> {
-        replace_with_mover((to, destination), validate, |target_resolved| {
-            no_clobber_io(&self.at(from), &to.at(target_resolved))
-        })
-    }
-
     /// Renames a verified entry in `self` to `destination` in `to`, binding both source and
     /// replaced destination handles so late 8.3 alias changes cannot touch reserved entries.
     pub(crate) fn rename_verified(
