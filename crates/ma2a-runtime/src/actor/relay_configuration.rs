@@ -6,15 +6,76 @@ use super::{
 };
 use crate::error::{RuntimeError, RuntimeErrorKind};
 
+/// Independent half of [`ma2a_store::RelayConfiguration`] applied inside the actor loop.
+#[derive(Clone, Debug)]
+pub(crate) enum RelayConfigurationPart {
+    Private {
+        enabled: bool,
+        listener_address: Option<String>,
+        private_relay_url: Option<String>,
+        served_spaces: Vec<ma2a_core::SpaceId>,
+        transport: Option<ma2a_store::RelayTransportConfiguration>,
+    },
+    Public {
+        enabled: bool,
+        urls: Vec<String>,
+    },
+}
+
+impl RelayConfigurationPart {
+    pub(crate) fn apply(
+        self,
+        mut configuration: ma2a_store::RelayConfiguration,
+    ) -> ma2a_store::RelayConfiguration {
+        match self {
+            Self::Private {
+                enabled,
+                listener_address,
+                private_relay_url,
+                served_spaces,
+                transport,
+            } => {
+                configuration.private_provider_enabled = enabled;
+                configuration.listener_address = listener_address;
+                configuration.private_relay_url = private_relay_url;
+                configuration.served_spaces = served_spaces;
+                configuration.transport = transport;
+            }
+            Self::Public { enabled, urls } => {
+                configuration.public_fallback_enabled = enabled;
+                configuration.public_relay_urls = urls;
+            }
+        }
+        configuration
+    }
+
+    pub(crate) fn into_standalone(self) -> ma2a_store::RelayConfiguration {
+        self.apply(ma2a_store::RelayConfiguration {
+            public_fallback_enabled: false,
+            public_relay_urls: Vec::new(),
+            private_provider_enabled: false,
+            listener_address: None,
+            private_relay_url: None,
+            served_spaces: Vec::new(),
+            transport: None,
+        })
+    }
+}
+
 impl Actor {
     pub(super) async fn set_relay_configuration(
         &mut self,
-        configuration: ma2a_store::RelayConfiguration,
+        part: RelayConfigurationPart,
         mode: PrivateRelayApply,
     ) -> Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError> {
+        let current = self
+            .store
+            .relay_configuration()
+            .await
+            .map_err(RuntimeError::into_pre_commit_store)?;
+        let configuration = part.apply(current.clone());
         let runtime = RuntimeRelayConfiguration::try_from(configuration.clone())
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
-        let current = self.store.relay_configuration().await?;
         let private_changed = mode == PrivateRelayApply::Reload
             || !same_private_configuration(&current, &configuration);
         let preloaded_tls = if private_changed {

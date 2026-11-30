@@ -116,19 +116,16 @@ impl Actor {
                         let result = self.publish_local_relay_until(config, expires_at_ms).await;
                         let _unsent = reply.send(result);
                     }
-                    Some(Command::RelayConfiguration { reply }) => {
-                        let _unsent = reply.send(self.store.relay_configuration().await);
-                    }
                     Some(Command::RelayStatus { reply }) => {
                         let _unsent = reply.send(self.relay_runtime_status().await);
                     }
                     Some(Command::SetRelayConfiguration {
-                        configuration,
+                        part,
                         mode,
                         reply,
                     }) => {
                         let _unsent = reply.send(
-                            self.set_relay_configuration(configuration, mode).await,
+                            self.set_relay_configuration(part, mode).await,
                         );
                     }
                     Some(Command::Echo { request_id, target, payload, reply }) => {

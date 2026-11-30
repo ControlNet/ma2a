@@ -2,7 +2,7 @@ use tokio::sync::oneshot;
 
 use crate::error::{RuntimeError, RuntimeErrorKind};
 
-use super::{Command, RuntimeHandle};
+use super::{Command, RelayConfigurationPart, RuntimeHandle};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RelayRuntimeStatus {
@@ -15,19 +15,6 @@ pub(crate) struct RelayRuntimeStatus {
 }
 
 impl RuntimeHandle {
-    pub(crate) async fn relay_configuration(
-        &self,
-    ) -> Result<ma2a_store::RelayConfiguration, RuntimeError> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::RelayConfiguration { reply })
-            .await
-            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))?;
-        response
-            .await
-            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))?
-    }
-
     pub(crate) async fn relay_status(&self) -> Result<RelayRuntimeStatus, RuntimeError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -44,50 +31,58 @@ impl RuntimeHandle {
         &self,
         configuration: ma2a_store::RelayConfiguration,
     ) -> Result<u64, RuntimeError> {
+        assert!(
+            !configuration.public_fallback_enabled && configuration.public_relay_urls.is_empty(),
+            "actor tests configure only the private relay half via set_relay_configuration"
+        );
         Ok(self
-            .set_relay_configuration_committed(configuration)
+            .apply_relay_configuration(
+                private_part(configuration),
+                super::relay_server::PrivateRelayApply::IfChanged,
+            )
             .await?
             .revision())
     }
 
-    pub(crate) async fn set_relay_configuration_committed(
-        &self,
-        configuration: ma2a_store::RelayConfiguration,
-    ) -> Result<ma2a_store::Committed<RelayRuntimeStatus>, RuntimeError> {
-        self.apply_relay_configuration(
-            configuration,
-            super::relay_server::PrivateRelayApply::IfChanged,
-        )
-        .await
-    }
-
+    #[cfg(test)]
     pub(crate) async fn reconfigure_private_relay(
         &self,
         configuration: ma2a_store::RelayConfiguration,
     ) -> Result<ma2a_store::Committed<RelayRuntimeStatus>, RuntimeError> {
+        assert!(
+            !configuration.public_fallback_enabled && configuration.public_relay_urls.is_empty(),
+            "actor tests configure only the private relay half via reconfigure_private_relay"
+        );
         self.apply_relay_configuration(
-            configuration,
+            private_part(configuration),
             super::relay_server::PrivateRelayApply::Reload,
         )
         .await
     }
 
-    async fn apply_relay_configuration(
+    pub(crate) async fn apply_relay_configuration(
         &self,
-        configuration: ma2a_store::RelayConfiguration,
+        part: RelayConfigurationPart,
         mode: super::relay_server::PrivateRelayApply,
     ) -> Result<ma2a_store::Committed<RelayRuntimeStatus>, RuntimeError> {
         let (reply, response) = oneshot::channel();
         self.commands
-            .send(Command::SetRelayConfiguration {
-                configuration,
-                mode,
-                reply,
-            })
+            .send(Command::SetRelayConfiguration { part, mode, reply })
             .await
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))?;
         response
             .await
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Channel))?
+    }
+}
+
+#[cfg(test)]
+fn private_part(configuration: ma2a_store::RelayConfiguration) -> RelayConfigurationPart {
+    RelayConfigurationPart::Private {
+        enabled: configuration.private_provider_enabled,
+        listener_address: configuration.listener_address,
+        private_relay_url: configuration.private_relay_url,
+        served_spaces: configuration.served_spaces,
+        transport: configuration.transport,
     }
 }

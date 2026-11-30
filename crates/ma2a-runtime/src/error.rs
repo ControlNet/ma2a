@@ -43,6 +43,8 @@ pub struct RuntimeError(RuntimeErrorKind, Option<u64>);
 #[derive(Debug)]
 pub(crate) enum RuntimeErrorKind {
     Store(StoreError),
+    /// Store read before a relay mutation committed or touched its listener.
+    PreCommitStore(StoreError),
     Network(NetError),
     PrivateRelay(ma2a_net::PrivateRelayServerError),
     InvalidEndpointKey(InvalidEndpointSecret),
@@ -149,12 +151,23 @@ impl RuntimeError {
         matches!(self.0, RuntimeErrorKind::Channel)
     }
 
-    /// Pre-commit native TLS loading or relay configuration validation failed before any commit.
+    /// Marks an uncommitted Store error as pre-commit so relay callers release the request ID.
+    pub(crate) fn into_pre_commit_store(self) -> Self {
+        match self {
+            Self(RuntimeErrorKind::Store(error), None) => {
+                Self(RuntimeErrorKind::PreCommitStore(error), None)
+            }
+            other => other,
+        }
+    }
+
+    /// Pre-commit native TLS loading, Store read, or relay validation failed before any commit.
     pub(crate) const fn is_pre_commit_relay(&self) -> bool {
         self.1.is_none()
             && matches!(
                 self.0,
                 RuntimeErrorKind::Control
+                    | RuntimeErrorKind::PreCommitStore(_)
                     | RuntimeErrorKind::PrivateRelay(PrivateRelayServerError::Tls(_))
             )
     }
@@ -165,7 +178,9 @@ impl RuntimeError {
             RuntimeErrorKind::Store(StoreError::SpaceOwnerCannotBeRemoved) => {
                 ErrorCodeKind::SpaceOwnerCannotBeRemoved
             }
-            RuntimeErrorKind::Store(_) => ErrorCodeKind::Store,
+            RuntimeErrorKind::Store(_) | RuntimeErrorKind::PreCommitStore(_) => {
+                ErrorCodeKind::Store
+            }
             RuntimeErrorKind::Network(_) | RuntimeErrorKind::PrivateRelay(_) => {
                 ErrorCodeKind::Network
             }
@@ -196,7 +211,9 @@ impl fmt::Display for RuntimeError {
             )?;
         }
         match &self.0 {
-            RuntimeErrorKind::Store(error) => write!(formatter, "Runtime storage failed: {error}"),
+            RuntimeErrorKind::Store(error) | RuntimeErrorKind::PreCommitStore(error) => {
+                write!(formatter, "Runtime storage failed: {error}")
+            }
             RuntimeErrorKind::PrivateRelay(error) => error.fmt(formatter),
             RuntimeErrorKind::Network(error) => {
                 write!(formatter, "Runtime network failed: {error}")
@@ -240,7 +257,7 @@ impl fmt::Display for RuntimeError {
 impl Error for RuntimeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.0 {
-            RuntimeErrorKind::Store(error) => Some(error),
+            RuntimeErrorKind::Store(error) | RuntimeErrorKind::PreCommitStore(error) => Some(error),
             RuntimeErrorKind::Network(error) => Some(error),
             RuntimeErrorKind::PrivateRelay(error) => Some(error),
             RuntimeErrorKind::InvalidEndpointKey(error) => Some(error),

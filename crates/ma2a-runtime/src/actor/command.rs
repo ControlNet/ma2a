@@ -75,14 +75,11 @@ pub(crate) enum Command {
         expires_at_ms: u64,
         reply: oneshot::Sender<Result<u64, RuntimeError>>,
     },
-    RelayConfiguration {
-        reply: oneshot::Sender<Result<ma2a_store::RelayConfiguration, RuntimeError>>,
-    },
     RelayStatus {
         reply: oneshot::Sender<Result<super::RelayRuntimeStatus, RuntimeError>>,
     },
     SetRelayConfiguration {
-        configuration: ma2a_store::RelayConfiguration,
+        part: super::relay_configuration::RelayConfigurationPart,
         mode: super::relay_server::PrivateRelayApply,
         reply:
             oneshot::Sender<Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError>>,

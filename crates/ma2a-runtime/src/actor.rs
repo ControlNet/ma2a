@@ -68,6 +68,7 @@ pub(crate) use command::Command;
 pub(crate) use echo::{OutboundEchoError, OutboundEchoResult};
 pub use handle::RuntimeHandle;
 pub(crate) use handle_relay::RelayRuntimeStatus;
+pub(crate) use relay_configuration::RelayConfigurationPart;
 pub(crate) use shutdown::ShutdownAck;
 
 pub(crate) const COMMAND_CAPACITY: usize = 32;

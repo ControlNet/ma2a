@@ -3,7 +3,10 @@ use std::net::SocketAddr;
 use ma2a_core::ProtocolError;
 use ma2a_store::{RelayConfiguration, RelayTransportConfiguration};
 
-use crate::api::{ApiError, CommandResult, PrivateRelayView, PublicRelayView, RelayAddress};
+use crate::{
+    actor::{RelayConfigurationPart, relay_server::PrivateRelayApply},
+    api::{ApiError, CommandResult, PrivateRelayView, PublicRelayView, RelayAddress},
+};
 
 use super::super::ConnectionContext;
 
@@ -14,14 +17,7 @@ pub(super) async fn private_configure(
     let requested = command
         .private_relay_configuration()
         .ok_or_else(ApiError::invalid_input)?;
-    let mut configuration = current(context).await?;
-    configuration.private_provider_enabled = true;
-    configuration.listener_address = Some(requested.listen.as_str().to_owned());
-    configuration.private_relay_url = Some(requested.public_url.as_str().to_owned());
-    configuration
-        .served_spaces
-        .clone_from(&requested.served_spaces);
-    configuration.transport = Some(match requested.mode {
+    let transport = match requested.mode {
         crate::api::PrivateRelayMode::NativeTls => RelayTransportConfiguration::NativeTls {
             certificate_path: requested
                 .certificate_path
@@ -42,11 +38,18 @@ pub(super) async fn private_configure(
             }
             RelayTransportConfiguration::ExternalTlsTermination
         }
-    });
-    refuse_unusable(&configuration)?;
+    };
+    let part = RelayConfigurationPart::Private {
+        enabled: true,
+        listener_address: Some(requested.listen.as_str().to_owned()),
+        private_relay_url: Some(requested.public_url.as_str().to_owned()),
+        served_spaces: requested.served_spaces.clone(),
+        transport: Some(transport),
+    };
+    refuse_unusable(&part.clone().into_standalone())?;
     let committed = context
         .handle
-        .reconfigure_private_relay(configuration.clone())
+        .apply_relay_configuration(part, PrivateRelayApply::Reload)
         .await
         .map_err(|error| relay_error(&error, true))?;
     Ok(CommandResult::private_relay_configured(after_commit(
@@ -59,15 +62,16 @@ pub(super) async fn private_configure(
 pub(super) async fn private_disable(
     context: &ConnectionContext,
 ) -> Result<CommandResult, ApiError> {
-    let mut configuration = current(context).await?;
-    configuration.private_provider_enabled = false;
-    configuration.listener_address = None;
-    configuration.private_relay_url = None;
-    configuration.served_spaces.clear();
-    configuration.transport = None;
+    let part = RelayConfigurationPart::Private {
+        enabled: false,
+        listener_address: None,
+        private_relay_url: None,
+        served_spaces: Vec::new(),
+        transport: None,
+    };
     let committed = context
         .handle
-        .set_relay_configuration_committed(configuration.clone())
+        .apply_relay_configuration(part, PrivateRelayApply::IfChanged)
         .await
         .map_err(|error| relay_error(&error, true))?;
     Ok(CommandResult::private_relay_status(after_commit(
@@ -92,21 +96,14 @@ pub(super) async fn public_configure(
     context: &ConnectionContext,
     url: &str,
 ) -> Result<CommandResult, ApiError> {
-    refuse_unusable(&RelayConfiguration {
-        public_fallback_enabled: true,
-        public_relay_urls: vec![url.to_owned()],
-        private_provider_enabled: false,
-        listener_address: None,
-        private_relay_url: None,
-        served_spaces: Vec::new(),
-        transport: None,
-    })?;
-    let mut configuration = current(context).await?;
-    configuration.public_fallback_enabled = true;
-    configuration.public_relay_urls = vec![url.to_owned()];
+    let part = RelayConfigurationPart::Public {
+        enabled: true,
+        urls: vec![url.to_owned()],
+    };
+    refuse_unusable(&part.clone().into_standalone())?;
     let committed = context
         .handle
-        .set_relay_configuration_committed(configuration)
+        .apply_relay_configuration(part, PrivateRelayApply::IfChanged)
         .await
         .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_configured(after_commit(
@@ -117,12 +114,13 @@ pub(super) async fn public_configure(
 }
 
 pub(super) async fn public_disable(context: &ConnectionContext) -> Result<CommandResult, ApiError> {
-    let mut configuration = current(context).await?;
-    configuration.public_fallback_enabled = false;
-    configuration.public_relay_urls.clear();
+    let part = RelayConfigurationPart::Public {
+        enabled: false,
+        urls: Vec::new(),
+    };
     let committed = context
         .handle
-        .set_relay_configuration_committed(configuration)
+        .apply_relay_configuration(part, PrivateRelayApply::IfChanged)
         .await
         .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_status(after_commit(
@@ -189,15 +187,6 @@ fn refuse_unusable(configuration: &RelayConfiguration) -> Result<(), ApiError> {
     ma2a_net::RuntimeRelayConfiguration::try_from(configuration.clone())
         .map(drop)
         .map_err(|_| ApiError::invalid_input())
-}
-
-/// The stored configuration a change starts from, read before anything runs.
-async fn current(context: &ConnectionContext) -> Result<RelayConfiguration, ApiError> {
-    context
-        .handle
-        .relay_configuration()
-        .await
-        .map_err(|_| ApiError::new(ProtocolError::INTERNAL))
 }
 
 /// A view that fails after its configuration committed still reports that commit.
