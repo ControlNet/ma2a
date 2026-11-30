@@ -13,8 +13,11 @@ use ma2a_store::{
 };
 use tokio::sync::oneshot;
 
-use super::StoreBackend;
-use crate::error::RuntimeError;
+use super::{
+    StoreBackend,
+    exposure_bound::{ExposeError, check_exposure_bounds},
+};
+use crate::{api::ExposureSpec, error::RuntimeError};
 
 /// What a successful authorization lets the host touch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,12 +53,12 @@ pub(crate) enum ServiceStoreCommand {
     Expose {
         space_id: SpaceId,
         exposure: LocalExposure,
-        reply: oneshot::Sender<Result<Committed<()>, StoreError>>,
+        reply: oneshot::Sender<Result<Committed<()>, ExposeError>>,
     },
     Unexpose {
         space_id: SpaceId,
-        exposure: LocalExposure,
-        reply: oneshot::Sender<Result<Committed<bool>, StoreError>>,
+        spec: ExposureSpec,
+        reply: oneshot::Sender<Result<Committed<Option<LocalExposure>>, StoreError>>,
     },
     Exposures(oneshot::Sender<Result<Committed<Vec<ExposureRecord>>, StoreError>>),
     Process(ProcessJob),
@@ -145,12 +148,27 @@ impl StoreBackend {
                 space_id,
                 exposure,
                 reply,
-            } => drop(reply.send(self.repository.expose_service(space_id, &exposure))),
+            } => {
+                let outcome = match self
+                    .repository
+                    .expose_service_checked((space_id, &exposure), check_exposure_bounds)
+                {
+                    Ok(Ok(committed)) => Ok(committed),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(ExposeError::Store(error)),
+                };
+                drop(reply.send(outcome));
+            }
             ServiceStoreCommand::Unexpose {
                 space_id,
-                exposure,
+                spec,
                 reply,
-            } => drop(reply.send(self.repository.unexpose_service(space_id, &exposure))),
+            } => drop(
+                reply.send(
+                    self.repository
+                        .unexpose_matching(space_id, |exposure| same_exposure(exposure, &spec)),
+                ),
+            ),
             ServiceStoreCommand::Exposures(reply) => {
                 drop(reply.send(self.repository.service_exposures()));
             }
@@ -172,6 +190,21 @@ impl StoreBackend {
             self.repository.remove_transfer_staging(path)?;
         }
         Ok(paths.len())
+    }
+}
+
+fn same_exposure(exposure: &LocalExposure, spec: &ExposureSpec) -> bool {
+    match (exposure, spec) {
+        (LocalExposure::FilesRoot(stored), ExposureSpec::FilesRoot { root, .. }) => {
+            stored.name() == root
+        }
+        (LocalExposure::Exec, ExposureSpec::Exec)
+        | (LocalExposure::Shell, ExposureSpec::Shell)
+        | (LocalExposure::Process, ExposureSpec::Process) => true,
+        (LocalExposure::Proxy(stored), ExposureSpec::Proxy(rule)) => stored == rule,
+        (LocalExposure::Agent(stored), ExposureSpec::Agent(agent)) => stored == agent,
+        (LocalExposure::Service(stored), ExposureSpec::Service(service)) => stored == service,
+        _ => false,
     }
 }
 

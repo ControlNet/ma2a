@@ -5,7 +5,7 @@ use ma2a_store::{Committed, ExposureRecord, LocalExposure, StoreError};
 use tokio::sync::oneshot;
 
 use super::{Command, RuntimeHandle};
-use crate::error::RuntimeError;
+use crate::{api::ExposureSpec, error::RuntimeError, store::ExposeError};
 
 impl RuntimeHandle {
     /// Returns the registry of active and recently completed streaming operations.
@@ -85,7 +85,7 @@ impl RuntimeHandle {
         &self,
         space_id: SpaceId,
         exposure: LocalExposure,
-    ) -> Result<Result<Committed<()>, StoreError>, RuntimeError> {
+    ) -> Result<Result<Committed<()>, ExposeError>, RuntimeError> {
         self.store.expose_service(space_id, exposure).await
     }
 
@@ -93,9 +93,9 @@ impl RuntimeHandle {
     pub(crate) async fn unexpose_service(
         &self,
         space_id: SpaceId,
-        exposure: LocalExposure,
-    ) -> Result<Result<Committed<bool>, StoreError>, RuntimeError> {
-        self.store.unexpose_service(space_id, exposure).await
+        spec: ExposureSpec,
+    ) -> Result<Result<Committed<Option<LocalExposure>>, StoreError>, RuntimeError> {
+        self.store.unexpose_service(space_id, spec).await
     }
 
     /// Lists every local exposure.

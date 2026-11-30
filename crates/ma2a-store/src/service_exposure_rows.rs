@@ -1,14 +1,14 @@
 //! Row decoding for persisted service exposures.
 
 use ma2a_core::{
-    SpaceId,
+    ProtocolError, SpaceId,
     service::{
         AgentId, ExportedRoot, ProxyHost, ProxyHostPattern, ProxyRule, RootAccess, RootName,
         ServiceName, SpaceExposureView,
     },
 };
 
-use rusqlite::OptionalExtension as _;
+use rusqlite::{OptionalExtension as _, params};
 
 use crate::{ExposureRecord, FileRootExposure, LocalExposure, Repository, StoreError};
 
@@ -132,5 +132,84 @@ impl Repository {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+}
+
+pub(crate) fn delete_exposure(
+    transaction: &rusqlite::Transaction<'_>,
+    space_id: SpaceId,
+    exposure: &LocalExposure,
+) -> Result<bool, StoreError> {
+    Ok(transaction.execute(
+        "DELETE FROM service_exposures WHERE space_id = ?1 AND kind = ?2 AND exposure_selector = ?3",
+        params![
+            space_id.as_bytes().as_slice(),
+            exposure.kind(),
+            exposure.key()
+        ],
+    )? > 0)
+}
+
+pub(crate) fn bind_root(
+    transaction: &rusqlite::Transaction<'_>,
+    root: &FileRootExposure,
+) -> Result<(), StoreError> {
+    let existing: Option<String> = transaction
+        .query_row(
+            "SELECT path FROM file_roots WHERE name = ?1",
+            [root.name().as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(path) if path != root.path() => Err(StoreError::Protocol(ProtocolError::CONFLICT)),
+        Some(_) => Ok(()),
+        None => {
+            transaction.execute(
+                "INSERT INTO file_roots(name, path) VALUES (?1, ?2)",
+                params![root.name().as_str(), root.path()],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// Withdraws every exposure of a Space whose stored chain no longer lists this Endpoint, and
+/// forgets file roots no exposure binds any more.
+///
+/// Consent to serve a Space lasts only while this Endpoint belongs to it; a later rejoin
+/// needs fresh consent. Nothing is withdrawn before this Runtime has an identity.
+pub(crate) fn withdraw_departed(
+    transaction: &rusqlite::Transaction<'_>,
+    space_id: SpaceId,
+) -> Result<(), StoreError> {
+    let withdrawn = transaction.execute(
+        "DELETE FROM service_exposures WHERE space_id = ?1
+         AND EXISTS (SELECT 1 FROM endpoints)
+         AND NOT EXISTS (SELECT 1 FROM members JOIN endpoints
+             ON members.endpoint_id = endpoints.endpoint_id WHERE members.space_id = ?1)",
+        [space_id.as_bytes().as_slice()],
+    )?;
+    if withdrawn > 0 {
+        forget_unbound_roots(transaction)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn forget_unbound_roots(
+    transaction: &rusqlite::Transaction<'_>,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "DELETE FROM file_roots WHERE name NOT IN
+         (SELECT root_name FROM service_exposures WHERE root_name IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) const fn access_code(access: RootAccess) -> u8 {
+    match access {
+        RootAccess::ReadOnly => 0,
+        RootAccess::ReadWrite => 1,
     }
 }

@@ -1,22 +1,19 @@
 //! Service grants, local exposure, and operation status.
 
-use ma2a_core::{Capability, ProtocolError, SpaceId};
+use ma2a_core::{Capability, ProtocolError};
 use ma2a_services::OperationEnd;
 use ma2a_store::{ExposureRecord, FileRootExposure, LocalExposure, StoreError};
 
 use crate::{
     api::{
         ApiError, Command, CommandResult, ExposureSpec, OperationEndView, OperationIdentity,
-        OperationRecordView, OperationsView, ServiceExposureView, SpaceMemberView,
+        OperationRecordView, OperationsView, SpaceMemberView,
     },
-    store::{GrantRefusal, SERVICE_CAPABILITIES},
+    store::{ExposeError, GrantRefusal, SERVICE_CAPABILITIES, exposure_view},
     stream_host::operations::{Direction, OperationKey, OperationRecord},
 };
 
 use super::super::ConnectionContext;
-
-/// Most exposures one Runtime holds across all Spaces, the local API collection bound.
-const MAX_EXPOSURES: usize = 256;
 
 pub(super) async fn grant(
     context: &ConnectionContext,
@@ -55,39 +52,29 @@ pub(super) async fn expose(
         .service_exposure()
         .ok_or_else(ApiError::invalid_input)?;
     let exposure = local_exposure(spec).await?;
-    let existing = context
-        .handle
-        .service_exposures()
-        .await
-        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE))?;
-    // Every exposure kept beside this one; the one it replaces, if any, is left out.
-    let mut views = existing
-        .value()
-        .iter()
-        .filter(|record| !(record.space_id == space_id && same_exposure(&record.exposure, spec)))
-        .map(|record| exposure_view(record.space_id, &record.exposure))
-        .collect::<Result<Vec<_>, _>>()?;
-    if views.len() >= MAX_EXPOSURES {
-        return Err(ApiError::with_remediation(
-            ProtocolError::INVALID_INPUT,
-            "at most 256 exposures; remove one first",
-        ));
-    }
-    // A canonical path can be longer than the one requested, as a Windows `\\?\` prefix is.
-    views.push(exposure_view(space_id, &exposure)?);
-    super::exposure_bound::ensure_listable(views)?;
     let committed = context
         .handle
         .expose_service(space_id, exposure.clone())
         .await
         .map_err(|error| runtime_error(&error))?
         .map_err(|error| match error {
-            StoreError::SpaceNotFound => ApiError::new(ProtocolError::NOT_FOUND),
-            StoreError::Protocol(ProtocolError::CONFLICT) => ApiError::with_remediation(
-                ProtocolError::CONFLICT,
-                "this root name already names a different directory",
+            ExposeError::Store(StoreError::SpaceNotFound) => ApiError::new(ProtocolError::NOT_FOUND),
+            ExposeError::Store(StoreError::Protocol(ProtocolError::CONFLICT)) => {
+                ApiError::with_remediation(
+                    ProtocolError::CONFLICT,
+                    "this root name already names a different directory",
+                )
+            }
+            ExposeError::TooManyExposures => ApiError::with_remediation(
+                ProtocolError::INVALID_INPUT,
+                "at most 256 exposures; remove one first",
             ),
-            _ => ApiError::new(ProtocolError::INTERNAL),
+            ExposeError::ResponseTooLarge => ApiError::with_remediation(
+                ProtocolError::INVALID_INPUT,
+                "the exposure list would exceed one response; remove an exposure or use a shorter path",
+            ),
+            ExposeError::InvalidView => ApiError::invalid_input(),
+            ExposeError::Store(_) => ApiError::new(ProtocolError::INTERNAL),
         })?;
     let view = exposure_view(space_id, &exposure)
         .map_err(|error| error.after_commit(committed.revision()))?;
@@ -101,25 +88,18 @@ pub(super) async fn unexpose(
     let (space_id, spec) = command
         .service_exposure()
         .ok_or_else(ApiError::invalid_input)?;
-    let existing = context
-        .handle
-        .service_exposures()
-        .await
-        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE))?;
-    let record = existing
-        .into_value()
-        .into_iter()
-        .find(|record| record.space_id == space_id && same_exposure(&record.exposure, spec))
-        .ok_or_else(|| ApiError::new(ProtocolError::NOT_FOUND))?;
     let committed = context
         .handle
-        .unexpose_service(space_id, record.exposure.clone())
+        .unexpose_service(space_id, spec.clone())
         .await
         .map_err(|error| runtime_error(&error))?
         .map_err(|_| ApiError::new(ProtocolError::INTERNAL))?;
-    let view = exposure_view(space_id, &record.exposure)
-        .map_err(|error| error.after_commit(committed.revision()))?;
-    Ok(CommandResult::service_unexposed(view).at_revision(committed.revision()))
+    let revision = committed.revision();
+    let exposure = committed
+        .into_value()
+        .ok_or_else(|| ApiError::new(ProtocolError::NOT_FOUND))?;
+    let view = exposure_view(space_id, &exposure).map_err(|error| error.after_commit(revision))?;
+    Ok(CommandResult::service_unexposed(view).at_revision(revision))
 }
 
 pub(super) async fn list(context: &ConnectionContext) -> Result<CommandResult, ApiError> {
@@ -219,41 +199,6 @@ async fn local_exposure(spec: &ExposureSpec) -> Result<LocalExposure, ApiError> 
         ExposureSpec::Agent(agent) => LocalExposure::Agent(agent.clone()),
         ExposureSpec::Service(service) => LocalExposure::Service(service.clone()),
         ExposureSpec::Proxy(rule) => LocalExposure::Proxy(rule.clone()),
-    })
-}
-
-/// Returns whether a stored exposure is the one a command names.
-fn same_exposure(exposure: &LocalExposure, spec: &ExposureSpec) -> bool {
-    match (exposure, spec) {
-        (LocalExposure::FilesRoot(stored), ExposureSpec::FilesRoot { root, .. }) => {
-            stored.name() == root
-        }
-        (LocalExposure::Exec, ExposureSpec::Exec)
-        | (LocalExposure::Shell, ExposureSpec::Shell)
-        | (LocalExposure::Process, ExposureSpec::Process) => true,
-        (LocalExposure::Proxy(stored), ExposureSpec::Proxy(rule)) => stored == rule,
-        (LocalExposure::Agent(stored), ExposureSpec::Agent(agent)) => stored == agent,
-        (LocalExposure::Service(stored), ExposureSpec::Service(service)) => stored == service,
-        _ => false,
-    }
-}
-
-fn exposure_view(
-    space_id: SpaceId,
-    exposure: &LocalExposure,
-) -> Result<ServiceExposureView, ApiError> {
-    Ok(match exposure {
-        LocalExposure::FilesRoot(root) => ServiceExposureView::files_root(
-            space_id,
-            (root.name().as_str(), root.path()),
-            root.access(),
-        )?,
-        LocalExposure::Exec => ServiceExposureView::exec(space_id),
-        LocalExposure::Shell => ServiceExposureView::shell(space_id),
-        LocalExposure::Process => ServiceExposureView::process(space_id),
-        LocalExposure::Proxy(rule) => ServiceExposureView::proxy(space_id, rule.clone()),
-        LocalExposure::Agent(agent) => ServiceExposureView::agent(space_id, agent.clone()),
-        LocalExposure::Service(service) => ServiceExposureView::service(space_id, service.clone()),
     })
 }
 

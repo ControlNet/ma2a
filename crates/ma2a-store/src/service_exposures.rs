@@ -1,14 +1,18 @@
 //! Durable per-Space local service exposure and upload staging records.
 
 use ma2a_core::{
-    ProtocolError, SpaceId,
+    SpaceId,
     service::{AgentId, ProxyHostPattern, ProxyRule, RootAccess, RootName, ServiceName},
 };
 use rusqlite::{OptionalExtension as _, params};
 
+pub(crate) use crate::service_exposure_rows::withdraw_departed;
 use crate::{
-    Committed, Repository, StoreError, repository::increment_revision,
-    service_exposure_rows::load_exposures,
+    Committed, Repository, StoreError,
+    repository::increment_revision,
+    service_exposure_rows::{
+        access_code, bind_root, delete_exposure, forget_unbound_roots, load_exposures,
+    },
 };
 
 /// One exported file root: a Runtime-wide name, its local directory, and per-Space access.
@@ -65,7 +69,7 @@ pub enum LocalExposure {
 }
 
 impl LocalExposure {
-    const fn kind(&self) -> u8 {
+    pub(crate) const fn kind(&self) -> u8 {
         match self {
             Self::FilesRoot(_) => 0,
             Self::Exec => 1,
@@ -107,17 +111,17 @@ pub struct ExposureRecord {
 }
 
 impl Repository {
-    /// Adds or updates one exposure for a Space this Endpoint currently belongs to.
+    /// Adds or updates one exposure after checking the resulting list inside one write transaction.
     ///
     /// # Errors
     /// Returns [`StoreError::SpaceNotFound`] for an unknown Space or one whose stored chain no
     /// longer lists this Endpoint, and a conflict when a root name is already bound to a
     /// different local directory.
-    pub fn expose_service(
+    pub fn expose_service_checked<E>(
         &mut self,
-        space_id: SpaceId,
-        exposure: &LocalExposure,
-    ) -> Result<Committed<()>, StoreError> {
+        (space_id, exposure): (SpaceId, &LocalExposure),
+        check: impl FnOnce(&[ExposureRecord]) -> Result<(), E>,
+    ) -> Result<Result<Committed<()>, E>, StoreError> {
         let transaction = self.immediate()?;
         // The same membership test as `withdraw_departed`, so consent is never recorded for
         // a Space it would withdraw.
@@ -171,9 +175,32 @@ impl Repository {
                 proxy.map(|rule| rule.ports().1),
             ],
         )?;
+        let records = load_exposures(&transaction)?;
+        if let Err(error) = check(&records) {
+            return Ok(Err(error));
+        }
         let revision = increment_revision(&transaction)?;
         transaction.commit()?;
-        Ok(Committed::new(revision, ()))
+        Ok(Ok(Committed::new(revision, ())))
+    }
+
+    /// Adds or updates one exposure for a Space this Endpoint currently belongs to.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::SpaceNotFound`] for an unknown Space or one whose stored chain no
+    /// longer lists this Endpoint, and a conflict when a root name is already bound to a
+    /// different local directory.
+    pub fn expose_service(
+        &mut self,
+        space_id: SpaceId,
+        exposure: &LocalExposure,
+    ) -> Result<Committed<()>, StoreError> {
+        match self.expose_service_checked((space_id, exposure), |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(committed) => Ok(committed),
+            Err(never) => match never {},
+        }
     }
 
     /// Removes one exposure; an unreferenced file root is forgotten with its last exposure.
@@ -186,14 +213,7 @@ impl Repository {
         exposure: &LocalExposure,
     ) -> Result<Committed<bool>, StoreError> {
         let transaction = self.immediate()?;
-        let removed = transaction.execute(
-            "DELETE FROM service_exposures WHERE space_id = ?1 AND kind = ?2 AND exposure_selector = ?3",
-            params![
-                space_id.as_bytes().as_slice(),
-                exposure.kind(),
-                exposure.key()
-            ],
-        )? > 0;
+        let removed = delete_exposure(&transaction, space_id, exposure)?;
         let revision = if removed {
             forget_unbound_roots(&transaction)?;
             increment_revision(&transaction)?
@@ -202,6 +222,32 @@ impl Repository {
         };
         transaction.commit()?;
         Ok(Committed::new(revision, removed))
+    }
+
+    /// Removes the matching exposure in one write transaction and returns what was removed.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] when the exposure list cannot be read or the delete fails.
+    pub fn unexpose_matching(
+        &mut self,
+        space_id: SpaceId,
+        matches: impl Fn(&LocalExposure) -> bool,
+    ) -> Result<Committed<Option<LocalExposure>>, StoreError> {
+        let transaction = self.immediate()?;
+        let found = load_exposures(&transaction)?
+            .into_iter()
+            .find(|record| record.space_id == space_id && matches(&record.exposure))
+            .map(|record| record.exposure);
+        let Some(exposure) = found else {
+            let revision = current_revision(&transaction)?;
+            transaction.commit()?;
+            return Ok(Committed::new(revision, None));
+        };
+        delete_exposure(&transaction, space_id, &exposure)?;
+        forget_unbound_roots(&transaction)?;
+        let revision = increment_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(Committed::new(revision, Some(exposure)))
     }
 
     /// Lists every exposure in canonical order with the revision of the same read.
@@ -214,68 +260,6 @@ impl Repository {
         let records = load_exposures(&transaction)?;
         transaction.commit()?;
         Ok(Committed::new(revision, records))
-    }
-}
-
-fn bind_root(
-    transaction: &rusqlite::Transaction<'_>,
-    root: &FileRootExposure,
-) -> Result<(), StoreError> {
-    let existing: Option<String> = transaction
-        .query_row(
-            "SELECT path FROM file_roots WHERE name = ?1",
-            [root.name.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match existing {
-        Some(path) if path != root.path => Err(StoreError::Protocol(ProtocolError::CONFLICT)),
-        Some(_) => Ok(()),
-        None => {
-            transaction.execute(
-                "INSERT INTO file_roots(name, path) VALUES (?1, ?2)",
-                params![root.name.as_str(), root.path],
-            )?;
-            Ok(())
-        }
-    }
-}
-
-/// Withdraws every exposure of a Space whose stored chain no longer lists this Endpoint, and
-/// forgets file roots no exposure binds any more.
-///
-/// Consent to serve a Space lasts only while this Endpoint belongs to it; a later rejoin
-/// needs fresh consent. Nothing is withdrawn before this Runtime has an identity.
-pub(crate) fn withdraw_departed(
-    transaction: &rusqlite::Transaction<'_>,
-    space_id: SpaceId,
-) -> Result<(), StoreError> {
-    let withdrawn = transaction.execute(
-        "DELETE FROM service_exposures WHERE space_id = ?1
-         AND EXISTS (SELECT 1 FROM endpoints)
-         AND NOT EXISTS (SELECT 1 FROM members JOIN endpoints
-             ON members.endpoint_id = endpoints.endpoint_id WHERE members.space_id = ?1)",
-        [space_id.as_bytes().as_slice()],
-    )?;
-    if withdrawn > 0 {
-        forget_unbound_roots(transaction)?;
-    }
-    Ok(())
-}
-
-fn forget_unbound_roots(transaction: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-    transaction.execute(
-        "DELETE FROM file_roots WHERE name NOT IN
-         (SELECT root_name FROM service_exposures WHERE root_name IS NOT NULL)",
-        [],
-    )?;
-    Ok(())
-}
-
-const fn access_code(access: RootAccess) -> u8 {
-    match access {
-        RootAccess::ReadOnly => 0,
-        RootAccess::ReadWrite => 1,
     }
 }
 

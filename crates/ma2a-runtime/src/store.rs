@@ -1,5 +1,6 @@
 mod backend_state;
 mod command;
+mod exposure_bound;
 mod grant;
 mod identity;
 mod local_control;
@@ -17,6 +18,7 @@ use tokio::sync::mpsc;
 pub(crate) use crate::store_client::channel_error;
 
 pub(crate) use command::StoreCommand;
+pub(crate) use exposure_bound::{ExposeError, exposure_view};
 pub(crate) use grant::{GrantRefusal, GrantResult, OwnedMemberGrant, SERVICE_CAPABILITIES};
 pub(crate) use identity::Identity;
 pub(crate) use membership::{OwnedMemberRevocation, RemovedMember};

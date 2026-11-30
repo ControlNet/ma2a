@@ -6,8 +6,9 @@ use ma2a_store::{Committed, ExposureRecord, LocalExposure, StoreError};
 use tokio::sync::oneshot;
 
 use crate::{
+    api::ExposureSpec,
     error::RuntimeError,
-    store::{ServiceGrant, ServiceStoreCommand, StoreClient, StoreCommand},
+    store::{ExposeError, ServiceGrant, ServiceStoreCommand, StoreClient, StoreCommand},
 };
 
 impl StoreClient {
@@ -83,7 +84,7 @@ impl StoreClient {
         &self,
         space_id: SpaceId,
         exposure: LocalExposure,
-    ) -> Result<Result<Committed<()>, StoreError>, RuntimeError> {
+    ) -> Result<Result<Committed<()>, ExposeError>, RuntimeError> {
         self.services(|reply| ServiceStoreCommand::Expose {
             space_id,
             exposure,
@@ -93,15 +94,15 @@ impl StoreClient {
         .ok_or_else(|| crate::store::channel_error(()))
     }
 
-    /// Removes one local exposure; the value says whether it existed.
+    /// Removes one local exposure; returns the removed exposure if it existed.
     pub(crate) async fn unexpose_service(
         &self,
         space_id: SpaceId,
-        exposure: LocalExposure,
-    ) -> Result<Result<Committed<bool>, StoreError>, RuntimeError> {
+        spec: ExposureSpec,
+    ) -> Result<Result<Committed<Option<LocalExposure>>, StoreError>, RuntimeError> {
         self.services(|reply| ServiceStoreCommand::Unexpose {
             space_id,
-            exposure,
+            spec,
             reply,
         })
         .await
