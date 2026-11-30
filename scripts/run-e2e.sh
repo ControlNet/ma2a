@@ -8,105 +8,18 @@ output=${MA2A_E2E_OUTPUT:-target/e2e-evidence}
 # maintained here, so adding a test cannot silently fail the harness.
 expected_records=13
 
-# A run count is a decimal integer from 1 to 9999 without leading zeros; an empty value means
-# the default. Anything else, `00` and numbers too long for shell arithmetic included, is
-# refused before the output directory is touched.
-case "$runs" in
-  ''|*[!0-9]*|0*|?????*)
-    printf 'MA2A_E2E_RUNS must be an integer from 1 to 9999 without leading zeros\n' >&2; exit 2 ;;
-esac
-# Trailing separators and `.` components are dropped, so `dir`, `dir/` and `dir/.` name the same
-# directory in every check and share one claim. A name ending in `.` or `..`, and the root
-# directory, have no sibling to hold that claim and are refused.
-while :; do
-  case "$output" in
-    ?*/.) output=${output%/.} ;;
-    ?*/) output=${output%/} ;;
-    *) break ;;
-  esac
-done
-case "$output" in
-  /|/.|.|..|*/..)
-    printf 'MA2A_E2E_OUTPUT must name the evidence directory itself, not . or ..\n' >&2; exit 2 ;;
-esac
 command -v jq >/dev/null 2>&1 || { printf 'jq is required\n' >&2; exit 2; }
-# A run claims its output directory before looking into it and keeps the claim until its
-# evidence is checked, so two runs given one directory never remove or mix each other's files.
-# Runs given different directories still take turns on the shared JUnit report below.
-claim="$output.lock"
-claimed=false
-held=false
-release() { if [ "$held" = true ]; then rmdir "$lock" 2>/dev/null || true; held=false; fi; }
-cleanup() {
-  release
-  if [ "$claimed" = true ]; then rmdir "$claim" 2>/dev/null || true; claimed=false; fi
-}
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT; trap 'cleanup; exit 143' TERM; trap 'cleanup; exit 129' HUP
-mkdir -p "$(dirname "$output")"
-if ! mkdir "$claim" 2>/dev/null; then
-  printf '%s is in use by another E2E run; remove %s if none is active\n' "$output" "$claim" >&2
-  exit 2
-fi
-claimed=true
-# An existing output directory is reused only when it is empty, or carries this script's marker
-# and holds nothing but files this script writes. Exactly the files found in that check are
-# removed, so a mistyped MA2A_E2E_OUTPUT, a file someone added to an evidence directory, or one
-# that appears while the check runs is never deleted.
-marker=.ma2a-e2e-evidence
-# Whether the file name $1 is one this script writes: a fixed name, or run-N plus a suffix,
-# where N is digits only.
-ours() {
-  case "$1" in
-    "$marker"|inventory.json|inventory.txt|inventory.txt.unsorted|summary.txt|provenance.txt)
-      return 0 ;;
-    run-*) ;;
-    *) return 1 ;;
-  esac
-  rest=${1#run-}
-  number=${rest%%.*}
-  case "$number" in ''|*[!0-9]*) return 1 ;; esac
-  case "${rest#"$number"}" in
-    .log|.jsonl|.junit.xml|.tests.txt|.tests.txt.unsorted|.sha256) return 0 ;;
-  esac
-  return 1
-}
 if [ -e "$output" ] || [ -L "$output" ]; then
-  reusable=false
-  if [ -d "$output" ] && [ ! -L "$output" ]; then
-    entries=$(find "$output" -mindepth 1 -maxdepth 1 -print)
-    reusable=true
-    if [ -n "$entries" ] && [ ! -f "$output/$marker" ]; then
-      reusable=false
-    fi
-    saved_ifs=$IFS
-    IFS='
-'
-    set -f
-    for entry in $entries; do
-      # A name holding a newline splits into lines that lack the directory prefix.
-      case "$entry" in "$output"/*) ;; *) reusable=false; break ;; esac
-      if [ ! -f "$entry" ] || [ -L "$entry" ] || ! ours "${entry#"$output"/}"; then
-        reusable=false
-        break
-      fi
-    done
-    if [ "$reusable" = true ]; then
-      for entry in $entries; do
-        rm -f -- "$entry"
-      done
-    fi
-    set +f
-    IFS=$saved_ifs
-  fi
-  if [ "$reusable" != true ]; then
-    printf '%s is not an E2E evidence directory written by this script; refusing to reuse it\n' \
-      "$output" >&2
+  if [ ! -d "$output" ] || [ -L "$output" ] || [ -n "$(ls -A "$output")" ]; then
+    printf '%s exists and is not an empty directory\n' "$output" >&2
     exit 2
   fi
 fi
 mkdir -p "$output"
-: > "$output/$marker"
+held=false
+release() { if [ "$held" = true ]; then rmdir "$lock" 2>/dev/null || true; held=false; fi; }
+trap release EXIT
+trap 'release; exit 130' INT; trap 'release; exit 143' TERM; trap 'release; exit 129' HUP
 # nextest writes the JUnit report to one fixed place under the target directory, which may
 # be set elsewhere, so it is read from Cargo. Runs sharing that directory take turns from
 # removing the report to copying it, so each run copies its own.
