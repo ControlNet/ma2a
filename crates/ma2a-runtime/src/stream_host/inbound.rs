@@ -187,12 +187,16 @@ async fn dispatch(
                 store: context.store.clone(),
                 request_id,
             };
-            ma2a_services::serve_transfer(
-                (root, request_id),
-                (request, &journal, stop),
-                (reader, writer),
-            )
-            .await
+            let served = tokio::select! {
+                biased;
+                () = stop.cancelled() => None,
+                served = ma2a_services::serve_transfer(
+                    (root, request_id),
+                    (request, &journal),
+                    (reader, writer),
+                ) => Some(served),
+            };
+            served.unwrap_or_else(|| stopped(writer, ServiceError::Unavailable))
         }
         (OpenBody::Exec(request), None) => {
             ma2a_services::serve_exec(request, shutdown, (reader, writer)).await

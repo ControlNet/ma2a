@@ -178,9 +178,11 @@ survives any daemon restart.
    confirms the staging file is absent, the journal record is dropped.
 
 Failures, cancellations, and stalls remove the staging file through the bounded blocking worker
-pool; if the pool is saturated, the operation is dropped before hand-off, or removal cannot be
-confirmed, the staging file and its journal record stay for startup recovery. Startup removes every
-recorded staging file before the Runtime serves any stream. Upload resume is not supported in v1.
+pool; if the pool is saturated or removal cannot be confirmed, the staging file and its journal
+record stay for startup recovery. If the upload task is dropped on shutdown or withdrawn
+authorization, the staging file is unlinked on drop and any remaining journal record or crash-left
+staging file is swept on startup before the Runtime serves any stream. Upload resume is not
+supported in v1.
 While an upload runs, its staging file is an ordinary entry of the destination directory on the
 host, but no remote caller can list, read, or replace it: Files and Transfer leave `.ma2a-upload-*`
 names out of `list` and answer `invalid_path` for any path that names one.
