@@ -128,12 +128,12 @@ mod tests {
         let result = serve_after_daemon(&dir, paths, (listen, Some(token_file.clone()))).await;
 
         let kept = std::fs::read_to_string(&token_file);
-        let locks_exists = dir.join(".ma2a-a2a-locks").exists();
+        let lock_exists = dir.join("existing-token.lock").exists();
         let _cleanup = std::fs::remove_dir_all(&dir);
 
         assert!(result.is_err(), "bind to occupied address must fail");
         assert_eq!(kept?, "keep-existing");
-        assert!(!locks_exists);
+        assert!(!lock_exists);
         Ok(())
     }
 }
