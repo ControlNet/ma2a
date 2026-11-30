@@ -226,19 +226,7 @@ fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, R
     .map_err(|_| error)
 }
 
-#[cfg(windows)]
-fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, RelayTlsError> {
-    if !ma2a_store::is_local_absolute(path) {
-        return Err(error);
-    }
-    let file = File::open(path).map_err(|_| error)?;
-    if !crate::relay_tls_windows::is_disk_file(&file) {
-        return Err(error);
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, RelayTlsError> {
     File::open(path).map_err(|_| error)
 }
