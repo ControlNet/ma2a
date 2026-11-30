@@ -48,9 +48,8 @@ impl SpaceDepartureErrorCode {
     pub const REJECTED: Self = Self(DepartureErrorKind::Rejected);
     /// A departure of the same Space is still waiting on the authority; nothing was sent.
     pub const IN_FLIGHT: Self = Self(DepartureErrorKind::InFlight);
-    /// Too many departures are already waiting on their Space authorities, or the authority was
-    /// serving as many enrollment connections as it allows; nothing was done, so the same
-    /// departure can be retried once one ends.
+    /// The authority was serving as many enrollment connections as it allows; nothing was done, so
+    /// the same departure can be retried once a slot frees.
     pub const BUSY: Self = Self(DepartureErrorKind::Busy);
     /// The local Runtime failed before or after the exchange.
     pub const INTERNAL: Self = Self(DepartureErrorKind::Internal);
@@ -140,7 +139,7 @@ impl fmt::Display for SpaceDepartureError {
             DepartureErrorKind::Rejected => "the Space authority rejected the departure request",
             DepartureErrorKind::InFlight => "a departure of this Space is already in progress",
             DepartureErrorKind::Busy => {
-                "too many Space departures are pending; retry once one ends"
+                "the Space authority is busy serving enrollment connections; retry once a slot frees"
             }
             DepartureErrorKind::Internal => "Space departure failed",
         })

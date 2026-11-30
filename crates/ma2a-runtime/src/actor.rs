@@ -45,15 +45,11 @@ mod membership;
 #[cfg(test)]
 mod membership_event_test;
 #[cfg(test)]
-mod outbound_bound_test;
-#[cfg(test)]
 mod owner_invariant_test;
 #[cfg(test)]
 mod private_server_test;
 #[cfg(test)]
 mod publication_rollback_test;
-#[cfg(test)]
-mod redemption_bound_test;
 #[cfg(test)]
 mod redemption_test;
 #[cfg(test)]
@@ -89,8 +85,6 @@ pub(crate) struct Actor {
     pub(crate) control_tasks: JoinSet<crate::control_actor::inbound::InboundControlCompletion>,
     echo_calls: mpsc::Receiver<EchoCall>,
     echo_tasks: JoinSet<echo::EchoTaskCompletion>,
-    /// Outbound Echo calls among `echo_tasks`.
-    outbound_echoes: usize,
     pub(crate) departure_tasks: JoinSet<crate::departure_actor::DepartureCompletion>,
     /// Spaces whose departure exchange is still in flight.
     pub(crate) departing: BTreeSet<ma2a_core::SpaceId>,

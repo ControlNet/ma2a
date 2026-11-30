@@ -61,9 +61,8 @@ impl EnrollmentErrorCode {
     /// The Space owner had no usable published address while building the bootstrap response after
     /// committing or replaying the invitation; only an exact retry of the same `RequestId` is safe.
     pub const BOOTSTRAP_UNAVAILABLE: Self = Self(EnrollmentErrorKind::BootstrapUnavailable);
-    /// Too many redemptions are already waiting on their Space owners, or the owner was serving
-    /// as many enrollments as it allows; nothing was done, so the same redemption can be retried
-    /// once one of them ends.
+    /// The Space owner was serving as many enrollments as it allows; nothing was done, so the same
+    /// redemption can be retried once a slot frees.
     pub const BUSY: Self = Self(EnrollmentErrorKind::Busy);
 }
 
@@ -178,7 +177,7 @@ impl fmt::Display for EnrollmentError {
                 "Space owner bootstrap address is unavailable after redemption; retry the exact same request once available"
             }
             EnrollmentErrorKind::Busy => {
-                "too many invitation redemptions are pending; retry once one ends"
+                "the Space owner is busy serving enrollment connections; retry once a slot frees"
             }
             EnrollmentErrorKind::Internal => "enrollment exchange failed",
         })
