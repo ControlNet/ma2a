@@ -19,10 +19,6 @@ impl Repository {
     /// Returns [`StoreError`] when the destination already exists, backup I/O fails, or the
     /// completed backup fails its integrity check.
     pub fn backup_to(&self, destination: &Path) -> Result<(), StoreError> {
-        #[cfg(windows)]
-        let destination = permissions::verbatim_path(destination)?;
-        #[cfg(windows)]
-        let destination = destination.as_path();
         create_private(destination)?;
         let written = self.write_backup(destination);
         if written.is_err() {

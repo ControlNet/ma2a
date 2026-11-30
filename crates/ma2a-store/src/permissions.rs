@@ -67,7 +67,8 @@ pub(crate) fn create_new_private_dir(path: &Path) -> Result<(), StoreError> {
     }
     #[cfg(windows)]
     {
-        windows_acl::create_private_dir(path)?;
+        fs::create_dir(path)?;
+        apply_windows_acl(path, "private directory", PathKind::Directory)?;
         validate_private_path(path, "private directory", PathKind::Directory)
     }
 }
@@ -148,14 +149,14 @@ fn validate_local_absolute(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Whether `path` is absolute and names a local volume, the only state path the Store accepts.
+/// Whether `path` is absolute, free of `..` components, and not a UNC share.
 #[must_use]
 pub fn is_local_absolute(path: &Path) -> bool {
     path.is_absolute()
         && !path
             .components()
             .any(|component| matches!(component, std::path::Component::ParentDir))
-        && !is_remote(path)
+        && !is_unc(path)
 }
 
 #[cfg(unix)]
@@ -169,7 +170,8 @@ fn create_private_dir(path: &Path, _target: &'static str) -> Result<(), StoreErr
 
 #[cfg(windows)]
 fn create_private_dir(path: &Path, target: &'static str) -> Result<(), StoreError> {
-    windows_ops::create_private_dir(path, target)
+    fs::create_dir_all(path)?;
+    apply_windows_acl(path, target, PathKind::Directory)
 }
 
 #[cfg(unix)]
@@ -249,24 +251,25 @@ fn apply_windows_acl(path: &Path, target: &'static str, kind: PathKind) -> Resul
 }
 
 #[cfg(not(windows))]
-const fn is_remote(_path: &Path) -> bool {
+const fn is_unc(_path: &Path) -> bool {
     false
 }
 
 #[cfg(windows)]
-fn is_remote(path: &Path) -> bool {
-    windows_ops::is_remote(path)
+fn is_unc(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+    )
 }
 
 #[derive(Clone, Copy)]
 enum PathKind {
     Directory,
     File,
-}
-
-#[cfg(windows)]
-pub(crate) fn verbatim_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    windows_ops::verbatim_path(path)
 }
 
 #[cfg(windows)]

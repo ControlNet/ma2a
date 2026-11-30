@@ -11,26 +11,15 @@ fn missing_levels_of_a_state_directory_are_created_private()
     std::fs::create_dir(&base)?;
     let state = base.join("one").join("two").join("state");
     ensure_private_dir(&state, "state directory")?;
-    // Every level made here is private, not only the last one, and a second start accepts it.
-    for level in [
-        base.join("one"),
-        base.join("one").join("two"),
-        state.clone(),
-    ] {
-        ma2a_store::ensure_private_directory(&level, "created level")?;
-    }
+    ma2a_store::ensure_private_directory(&state, "created state")?;
     ensure_private_dir(&state, "state directory")?;
     std::fs::remove_dir_all(&base)?;
     Ok(())
 }
 
 #[test]
-fn a_state_directory_off_a_drive_letter_is_refused_before_anything_is_created() {
-    for path in [
-        r"\\?\Volume{00000000-0000-0000-0000-000000000000}\state",
-        r"\\?\GLOBALROOT\Device\Mup\server\share\state",
-        r"\\server\share\state",
-    ] {
+fn a_unc_state_directory_is_refused_before_anything_is_created() {
+    for path in [r"\\server\share\state", r"\\?\UNC\server\share\state"] {
         let result = ensure_private_dir(std::path::Path::new(path), "state directory");
         assert!(
             matches!(result, Err(IpcError::InvalidPath)),
@@ -130,34 +119,6 @@ async fn peer_disconnected_fires_with_unread_bytes_buffered()
     drop(listener);
     std::fs::remove_dir_all(&base)?;
     assert!(closed.is_ok(), "terminated peer process was not detected");
-    Ok(())
-}
-
-#[test]
-fn long_state_path_cold_start_creates_private_state_and_runtime_dirs()
--> Result<(), Box<dyn std::error::Error>> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let base = std::env::temp_dir().join(format!("ma2a-ipc-long-{}", std::process::id()));
-    if let Ok(canon) = std::fs::canonicalize(&base) {
-        let _stale = std::fs::remove_dir_all(&canon);
-    }
-    let _stale = std::fs::remove_dir_all(&base);
-    std::fs::create_dir(&base)?;
-    let canon_base = std::fs::canonicalize(&base)?;
-    let pad_len = 244_usize
-        .saturating_sub(base.as_os_str().encode_wide().count())
-        .max(32);
-    let state = base.join("s".repeat(pad_len)).join("state");
-    assert!(state.as_os_str().encode_wide().count() > 245);
-    let paths = IpcPaths::new(&state)?;
-    assert!(paths.runtime_dir().as_os_str().encode_wide().count() > 255);
-
-    prepare(&paths)?;
-    ma2a_store::ensure_private_directory(&state, "created long state")?;
-    ma2a_store::ensure_private_directory(paths.runtime_dir(), "created long runtime")?;
-
-    std::fs::remove_dir_all(&canon_base)?;
     Ok(())
 }
 

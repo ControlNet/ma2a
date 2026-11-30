@@ -7,7 +7,10 @@ use std::{
     fs::File,
     io,
     mem::{self, offset_of},
-    os::windows::io::{AsRawHandle as _, FromRawHandle as _},
+    os::windows::{
+        ffi::OsStrExt as _,
+        io::{AsRawHandle as _, FromRawHandle as _},
+    },
     path::Path,
     ptr,
 };
@@ -18,87 +21,39 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
         AddAccessAllowedAceEx,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
         GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
-        InitializeSecurityDescriptor, IsValidAcl, IsValidSid, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        InitializeSecurityDescriptor, IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-        GetDriveTypeW, GetFullPathNameW, READ_CONTROL,
+        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, READ_CONTROL,
     },
-    System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
-        WindowsProgramming::DRIVE_REMOTE,
-    },
+    System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
 };
 
 use super::{
-    windows_ops::{check_bool, private_acl, status_result, verbatim_wide},
+    windows_ops::{check_bool, private_acl, status_result},
     windows_sid::{Sid, administrators, aligned_storage, current_user, local_system},
 };
-
-/// Whether the drive named by `letter` is a network share, as a mapped network drive is.
-pub(super) fn is_remote_drive(letter: u8) -> bool {
-    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
-    // SAFETY: [Category 8 - FFI boundary] `root` is a NUL-terminated UTF-16 string that outlives
-    // this synchronous call.
-    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
-}
 
 /// Creates a new regular file at `path` atomically under a protected current-user-and-SYSTEM
 /// DACL so it never exists on disk with inherited permissions.
 pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
-    with_private_attributes(path, 0, |wide, attributes| {
-        // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes`
-        // points to the live initialized security descriptor and ACL above.
-        let handle = unsafe {
-            CreateFileW(
-                wide,
-                GENERIC_WRITE | READ_CONTROL,
-                0,
-                attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: [Category 8 - FFI boundary] `handle` is an owned handle returned by CreateFileW.
-        Ok(unsafe { File::from_raw_handle(handle) })
-    })
-}
-
-/// Creates a new directory at `path` atomically under a protected current-user-and-SYSTEM DACL.
-pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
-    with_private_attributes(
-        path,
-        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
-        |wide, attributes| {
-            // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes`
-            // points to the live initialized security descriptor and ACL above.
-            check_bool(unsafe { CreateDirectoryW(wide, attributes) })
-        },
-    )
-}
-
-fn with_private_attributes<T>(
-    path: &Path,
-    inherit: ACE_FLAGS,
-    work: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,
-) -> io::Result<T> {
-    let wide = verbatim_wide(path, full_path_wide)?;
-    let (_user, mut storage) = private_acl(inherit)?;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    let (_user, mut storage) = private_acl(0)?;
     let acl = storage.as_mut_ptr().cast::<ACL>();
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let sd = ptr::from_mut(&mut descriptor).cast::<c_void>();
     // SAFETY: [Category 8 - FFI boundary] `sd` points to writable SECURITY_DESCRIPTOR storage.
     check_bool(unsafe { InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) })?;
-    // SAFETY: [Category 8 - FFI boundary] `sd` is initialized and `acl` outlives `work`.
+    // SAFETY: [Category 8 - FFI boundary] `sd` is initialized and `acl` outlives CreateFileW.
     check_bool(unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) })?;
     // SAFETY: [Category 8 - FFI boundary] `sd` is initialized; SE_DACL_PROTECTED blocks inheritance.
     check_bool(unsafe { SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) })?;
@@ -107,36 +62,24 @@ fn with_private_attributes<T>(
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    work(wide.as_ptr(), &attributes)
-}
-
-pub(super) fn full_path_wide(wide: &[u16]) -> io::Result<Vec<u16>> {
-    let mut buffer = vec![0_u16; wide.len().max(260) + 16];
-    loop {
-        let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-        // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `buffer` has
-        // `capacity` writable UTF-16 code units.
-        let length = unsafe {
-            GetFullPathNameW(
-                wide.as_ptr(),
-                capacity,
-                buffer.as_mut_ptr(),
-                ptr::null_mut(),
-            )
-        };
-        if length == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let needed = usize::try_from(length).unwrap_or(usize::MAX);
-        if needed < buffer.len() {
-            buffer.truncate(needed);
-            return Ok(buffer);
-        }
-        if needed > 65_536 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        buffer.resize(needed, 0);
+    // SAFETY: [Category 8 - FFI boundary] `wide` is NUL-terminated UTF-16 and `attributes`
+    // points to the live initialized security descriptor and ACL above.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: [Category 8 - FFI boundary] `handle` is an owned handle returned by CreateFileW.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 pub(super) fn apply_owner_and_dacl(file: &File, owner: &Sid, acl: *mut ACL) -> io::Result<()> {
