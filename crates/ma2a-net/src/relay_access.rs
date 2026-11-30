@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeSet, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use iroh_base::EndpointId as IrohEndpointId;
@@ -9,8 +10,7 @@ use ma2a_core::{EndpointId, SpaceAuthorizationView, SpaceId};
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-mod pending;
-pub(crate) use pending::{PendingDisconnects, apply_space_authorizations};
+pub(crate) const DELAYED_DISCONNECT_DELAY: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 type OnConnectGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -27,16 +27,10 @@ impl DisconnectClients for Clients {
 
 #[derive(Debug, Default)]
 struct AccessState {
-    generation: u64,
     allowed: BTreeSet<EndpointId>,
     connections: HashSet<(IrohEndpointId, ConnectionId)>,
     #[cfg(test)]
     on_connect_gate: Option<OnConnectGate>,
-}
-
-enum DisconnectAttempt {
-    DoneAt(u64),
-    Deferred,
 }
 
 /// Current provider eligibility and admitted relay connections.
@@ -62,13 +56,6 @@ impl PrivateRelayAccess {
         &self,
         authorizations: &[SpaceAuthorizationView],
     ) -> Vec<(IrohEndpointId, ConnectionId)> {
-        self.replace_from_spaces_with_generation(authorizations).1
-    }
-
-    fn replace_from_spaces_with_generation(
-        &self,
-        authorizations: &[SpaceAuthorizationView],
-    ) -> (u64, Vec<(IrohEndpointId, ConnectionId)>) {
         let allowed = authorizations
             .iter()
             .filter(|authorization| {
@@ -78,11 +65,10 @@ impl PrivateRelayAccess {
             .flat_map(SpaceAuthorizationView::member_endpoint_ids)
             .collect::<BTreeSet<_>>();
         let Ok(mut state) = self.state.lock() else {
-            return (0, Vec::new());
+            return Vec::new();
         };
-        state.generation = state.generation.wrapping_add(1);
         // Keep tracked connections until on_disconnect fires so a revocation during an in-flight
-        // handshake remains visible to retries and later updates.
+        // handshake remains visible to the delayed disconnect attempt and later updates.
         let revoked = state
             .connections
             .iter()
@@ -90,7 +76,7 @@ impl PrivateRelayAccess {
             .filter(|connection| !allowed.contains(&EndpointId::from(connection.0)))
             .collect();
         state.allowed = allowed;
-        (state.generation, revoked)
+        revoked
     }
 
     /// Returns whether the authenticated Endpoint is in the current effective snapshot.
@@ -103,26 +89,17 @@ impl PrivateRelayAccess {
     fn try_disconnect_revoked<C: DisconnectClients>(
         &self,
         clients: &C,
-        (endpoint_id, connection_id, expected_generation): (
-            IrohEndpointId,
-            ConnectionId,
-            Option<u64>,
-        ),
-    ) -> DisconnectAttempt {
+        (endpoint_id, connection_id): (IrohEndpointId, ConnectionId),
+    ) -> bool {
         let Ok(state) = self.state.lock() else {
-            return DisconnectAttempt::Deferred;
+            return false;
         };
-        if expected_generation.is_some_and(|generation| state.generation != generation)
-            || !state.connections.contains(&(endpoint_id, connection_id))
+        if !state.connections.contains(&(endpoint_id, connection_id))
             || state.allowed.contains(&EndpointId::from(endpoint_id))
         {
-            return DisconnectAttempt::DoneAt(state.generation);
+            return true;
         }
-        if clients.disconnect(endpoint_id, Some(connection_id)) {
-            DisconnectAttempt::DoneAt(state.generation)
-        } else {
-            DisconnectAttempt::Deferred
-        }
+        clients.disconnect(endpoint_id, Some(connection_id))
     }
 
     #[cfg(test)]
@@ -133,6 +110,28 @@ impl PrivateRelayAccess {
             state.on_connect_gate = Some((entered_tx, release_rx));
         }
         (entered_rx, release_tx)
+    }
+}
+
+pub(crate) fn apply_space_authorizations<C: DisconnectClients + Clone>(
+    access: &PrivateRelayAccess,
+    clients: &C,
+    authorizations: &[SpaceAuthorizationView],
+) {
+    let deferred = access
+        .replace_from_spaces(authorizations)
+        .into_iter()
+        .filter(|&connection| !access.try_disconnect_revoked(clients, connection))
+        .collect::<Vec<_>>();
+    if !deferred.is_empty() {
+        let access = access.clone();
+        let clients = clients.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DELAYED_DISCONNECT_DELAY).await;
+            for connection in deferred {
+                access.try_disconnect_revoked(&clients, connection);
+            }
+        });
     }
 }
 

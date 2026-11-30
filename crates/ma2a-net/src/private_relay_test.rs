@@ -217,7 +217,7 @@ async fn readmitting_member_during_in_flight_handshake_cancels_pending_disconnec
     let _released = release_tx.send(());
 
     let mut client = tokio::time::timeout(Duration::from_secs(5), connecting).await???;
-    let stay_open = tokio::time::timeout(Duration::from_millis(150), client.next()).await;
+    let stay_open = tokio::time::timeout(Duration::from_millis(1200), client.next()).await;
     assert!(
         stay_open.is_err(),
         "re-admitted client should stay connected"
