@@ -151,7 +151,7 @@ fn validate_local_absolute(path: &Path) -> Result<(), StoreError> {
 
 /// Whether `path` is absolute, free of `..` components, and not a UNC share.
 #[must_use]
-pub fn is_local_absolute(path: &Path) -> bool {
+fn is_local_absolute(path: &Path) -> bool {
     path.is_absolute()
         && !path
             .components()
