@@ -71,8 +71,6 @@ struct Coordination {
     settling: HashSet<ProcessId>,
     /// Why this Runtime asked a Process to terminate, until that end is recorded.
     terminating: HashMap<ProcessId, Terminating>,
-    /// `starting` Processes whose `go` dispatch was aborted by withdrawal or hold expiry.
-    aborted_starting: HashMap<ProcessId, go::AbortCause>,
     /// Attached readers per Process.
     readers: HashMap<ProcessId, usize>,
 }
@@ -93,8 +91,6 @@ struct Inner {
     admit: tokio::sync::watch::Sender<bool>,
     tasks: TaskTracker,
     coordination: Mutex<Coordination>,
-    #[cfg(test)]
-    gates: go::GoTestGates,
 }
 
 /// Every Process this Runtime hosts; cheap to clone.
@@ -185,8 +181,6 @@ impl ProcessManager {
             admit: tokio::sync::watch::Sender::new(true),
             tasks: TaskTracker::new(),
             coordination: Mutex::new(Coordination::default()),
-            #[cfg(test)]
-            gates: go::GoTestGates::default(),
         }))
     }
 

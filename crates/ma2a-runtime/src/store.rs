@@ -1,6 +1,5 @@
 mod backend_state;
 mod command;
-mod go_lease;
 mod grant;
 mod identity;
 mod local_control;
@@ -19,7 +18,6 @@ use tokio::sync::mpsc;
 pub(crate) use crate::store_client::channel_error;
 
 pub(crate) use command::StoreCommand;
-pub(crate) use go_lease::GoDispatchLease;
 pub(crate) use grant::{GrantRefusal, GrantResult, OwnedMemberGrant, SERVICE_CAPABILITIES};
 pub(crate) use identity::Identity;
 #[cfg(test)]
@@ -73,6 +71,4 @@ pub(crate) struct StoreBackend {
     pending_relay_publication: Option<pending_relay::PendingRelayPublication>,
     #[cfg(test)]
     relay_publication_fail_after: Option<usize>,
-    #[cfg(all(test, unix))]
-    go_dispatch_hold: Option<std::time::Duration>,
 }

@@ -5,16 +5,10 @@
 use std::time::Duration;
 
 use ma2a_core::service::{FrameKind, ProcessId, ProcessState, ServiceError};
-use ma2a_services::{
-    FrameReader,
-    supervisor::{Channel, Credentials, SupervisorRequest, SupervisorStatus},
-};
+use ma2a_services::supervisor::{Channel, Credentials, SupervisorRequest, SupervisorStatus};
 use ma2a_store::ProcessRecord;
 
-use super::{
-    ProcessManager, credentials,
-    go::{AbortOutcome, GoDispatch},
-};
+use super::{ProcessManager, credentials, go::GoDispatch};
 
 /// Longest pause between attempts to reach a supervisor that answered too slowly.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -129,23 +123,9 @@ impl ProcessManager {
     ) -> Result<Option<Channel>, ServiceError> {
         let address = self.address(credentials.id());
         if record.state == ProcessState::Starting {
-            if let Some(cause) = self.starting_abort_cause(record) {
-                self.record_aborted_starting(record.id, cause);
-                if record.starting_abort != Some(cause) {
-                    let _persisted = self.persist_aborted_starting(record.id, cause).await;
-                }
-                let channel = address.connect(credentials).await?;
-                return self
-                    .settle_starting_abort(((record.id, record.creator), cause), channel)
-                    .await
-                    .and_then(|outcome| match outcome {
-                        AbortOutcome::Aborted => Ok(None),
-                        AbortOutcome::StillAuthorizedActive => Err(ServiceError::Unavailable),
-                    });
-            }
             let channel = address.connect(credentials).await?;
             match self
-                .dispatch_go((credentials, record.creator), channel)
+                .dispatch_go((credentials.id(), record.creator), channel)
                 .await
             {
                 GoDispatch::Reported(reported) => {
@@ -205,16 +185,6 @@ async fn pause(backoff: Duration) -> Duration {
 
 /// Longest wait for a supervisor's answer beyond the time its request may take by design.
 pub(super) const ANSWER_MARGIN: Duration = Duration::from_secs(10);
-
-pub(super) async fn read_supervisor_status<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut FrameReader<R>,
-    deadline: Duration,
-) -> Result<SupervisorStatus, ServiceError> {
-    let frame = tokio::time::timeout(deadline, reader.expect())
-        .await
-        .map_err(|_| ServiceError::Unavailable)??;
-    decode_supervisor_status(&frame)
-}
 
 fn decode_supervisor_status(
     frame: &ma2a_services::Frame,

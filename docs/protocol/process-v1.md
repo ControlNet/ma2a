@@ -430,7 +430,7 @@ has a deadline: `terminate` waits its grace period plus 10 s, and every other re
 | Stored state | Supervisor proven | Supervisor proven gone |
 | --- | --- | --- |
 | `created` | send `abort`; the Process becomes `failed(interrupted)` | `failed(interrupted)` |
-| `starting` | send `go` again (idempotent), then follow its reports; if an abort decision was persisted on `starting`, send `abort` instead | a recorded end decides; otherwise `lost(supervisor_lost)` |
+| `starting` | check authorization; if authorized send `go` again (idempotent) and follow its reports, otherwise send `abort` (or terminate if the child already started) | a recorded end decides; otherwise `lost(supervisor_lost)` |
 | `running` | re-adopt and keep watching | a recorded end decides; otherwise `lost(supervisor_lost)` |
 
 A recorded end maps to a state as follows:
@@ -469,17 +469,13 @@ is terminated with a 5 s grace period and reason `unauthorized`.
   fails after reaching the supervisor or storing the end).
 - A `created` Process is not checked by the periodic sweep: it has no child, and it is decided at
   bring-up or at the next start. A remote `start` waiting on startup recovery honors authorization
-  withdrawal, and current authorization is rechecked before recording a new remote start and ordered
-  with dispatching `go` on the Store (both on initial bring-up and when resuming a `starting`
-  Process) so a withdrawal that completes before `go` is sent cannot start a child. If authorization
-  was lost or the Store dispatch hold expired before `go` was written, the Runtime persists the
-  abort intent on the `starting` record before retrying settlement, aborts the supervisor
-  (`failed(interrupted)`) without starting a child, and honors that persisted abort decision across
-  transient settlement failures and daemon restarts; if a resumed `starting` supervisor already has
-  a running child (`process_active`), a confirmed withdrawal terminates it
-  (`terminated(unauthorized)`), whereas a hold expiry rechecks authorization and clears the
-  persisted intent to re-adopt the child if still authorized. If the
-  authorization check is temporarily unavailable, the Runtime retries without sending `go`.
+  withdrawal, and current authorization is checked before recording a new remote start and once
+  right before dispatching `go` (both on initial bring-up and when resuming a `starting` Process).
+  If authorization was lost, the Runtime aborts the supervisor (`failed(interrupted)`) without
+  starting a child, or terminates it (`terminated(unauthorized)`) if a resumed `starting`
+  supervisor already started the child (`process_active`). If the authorization check is
+  temporarily unavailable, the Runtime retries without sending `go`; a withdrawal that commits
+  after the check is ended by the next convergence sweep.
 
 The same sweep restarts the follower of any live Process that lost it.
 
