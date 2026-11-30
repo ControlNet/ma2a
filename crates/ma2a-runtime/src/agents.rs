@@ -39,7 +39,10 @@ mod ready_deadline_tests;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -76,13 +79,8 @@ struct Coordination {
     calls: HashSet<(AgentTaskId, String)>,
     /// Listeners that live as long as their task.
     listeners: HashMap<AgentTaskId, Vec<CancellationToken>>,
-    /// Monotonic cancellation grace deadlines for live tasks, immune to wall-clock steps.
-    cancel_deadlines: HashMap<AgentTaskId, tokio::time::Instant>,
     /// Per-Agent lock serializing lifecycle changes through process termination.
     lifecycle: HashMap<AgentId, Weak<tokio::sync::Mutex<()>>>,
-    /// Last usable wall-clock reading paired with its monotonic instant, so a failing clock
-    /// still advances timestamps monotonically instead of stalling at zero.
-    clock_anchor: Option<(u64, tokio::time::Instant)>,
 }
 
 #[derive(Debug)]
@@ -103,6 +101,8 @@ struct Inner {
     coordination: Mutex<Coordination>,
     /// Serializes placing and referencing a blob against collecting unreferenced ones.
     blob_lock: tokio::sync::Mutex<()>,
+    /// Highest millisecond timestamp returned in this run so `now_ms` never moves backwards.
+    last_now_ms: AtomicU64,
 }
 
 /// Every Agent this Runtime hosts; cheap to clone.
@@ -134,6 +134,7 @@ impl AgentManager {
             changes: signal::Sender::new(0),
             coordination: Mutex::new(Coordination::default()),
             blob_lock: tokio::sync::Mutex::new(()),
+            last_now_ms: AtomicU64::new(0),
         }))
     }
 
@@ -181,30 +182,17 @@ impl AgentManager {
     }
 
     fn now_ms(&self) -> u64 {
-        self.now_with_wall().0
-    }
-
-    fn now_with_wall(&self) -> (u64, Option<u64>) {
-        let wall = self
+        let raw = self
             .0
             .clock
             .now_ms()
             .ok()
-            .and_then(|now| u64::try_from(now).ok());
-        let monotonic = tokio::time::Instant::now();
-        let mut coordination = self.coordination();
-        if let Some(wall) = wall {
-            coordination.clock_anchor = Some((wall, monotonic));
-            return (wall, Some(wall));
-        }
-        let (base, since) = *coordination.clock_anchor.get_or_insert((0, monotonic));
-        drop(coordination);
-        let elapsed = u64::try_from(monotonic.saturating_duration_since(since).as_millis())
-            .unwrap_or(u64::MAX);
-        (
-            base.saturating_add(elapsed).min(i64::MAX.cast_unsigned()),
-            None,
-        )
+            .and_then(|now| u64::try_from(now).ok())
+            .unwrap_or(0);
+        self.0
+            .last_now_ms
+            .fetch_max(raw, Ordering::Relaxed)
+            .max(raw)
     }
 
     /// Wakes every link, watcher, and waiter to re-read durable state.

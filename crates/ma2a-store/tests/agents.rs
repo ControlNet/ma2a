@@ -362,7 +362,7 @@ fn cancellation_expiry_preserves_stamp_and_avoids_overflow_at_extremes() -> Test
     );
     assert_eq!(
         repository
-            .expire_cancelled_agent_tasks(&[near_zero, rollback], 1_000)?
+            .expire_agent_cancels((10_010_000, 10_000))?
             .into_value(),
         [near_zero]
     );

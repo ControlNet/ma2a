@@ -11,8 +11,6 @@ use ma2a_core::service::{AgentTaskReason, ServiceAccess, ServiceError};
 
 use super::AgentManager;
 
-#[path = "maintain_cancels.rs"]
-mod cancels;
 #[path = "maintain_starts.rs"]
 mod starts;
 
@@ -24,6 +22,8 @@ const TICK: Duration = Duration::from_secs(1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 /// How often ended tasks and unreferenced blobs are removed.
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(60);
+/// How long an instance has to confirm a cancellation before the task ends anyway.
+const CANCEL_GRACE_MS: u64 = 10_000;
 /// Bound on links and tool calls observing shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -148,6 +148,22 @@ impl AgentManager {
         self.drain_starts(starts);
     }
 
+    /// Ends every task whose instance did not confirm its cancellation in time.
+    pub(in crate::agents) async fn expire_cancels(&self) {
+        let now_ms = self.now_ms();
+        let ended = self
+            .store(move |repository| repository.expire_agent_cancels((now_ms, CANCEL_GRACE_MS)))
+            .await
+            .map(ma2a_store::Committed::into_value)
+            .unwrap_or_default();
+        if !ended.is_empty() {
+            self.changed();
+        }
+        for task in ended {
+            self.task_ended(task);
+        }
+    }
+
     /// Releases what a task held once it ended, however it ended: an Agent stop or a
     /// limit ends a task without passing through the paths that release it at once.
     async fn release_ended(&self) {
@@ -186,8 +202,12 @@ impl AgentManager {
                 .authorize_service((self.0.local, summary.creator), access)
                 .await;
             if decision.is_err_and(|error| error == ServiceError::Unauthorized) {
+                let (task, at_ms) = (summary.id, self.now_ms());
+                let reason = AgentTaskReason::Unauthorized;
                 let _cancelled = self
-                    .commit_cancel(summary.id, AgentTaskReason::Unauthorized)
+                    .commit(move |repository| {
+                        repository.request_agent_cancel(task, (reason, at_ms))
+                    })
                     .await;
             }
         }
