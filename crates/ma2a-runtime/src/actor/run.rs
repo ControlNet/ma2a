@@ -125,12 +125,10 @@ impl Actor {
                     Some(Command::SetRelayConfiguration {
                         configuration,
                         mode,
-                        preloaded_tls,
                         reply,
                     }) => {
                         let _unsent = reply.send(
-                            self.set_relay_configuration(configuration, (mode, preloaded_tls))
-                                .await,
+                            self.set_relay_configuration(configuration, mode).await,
                         );
                     }
                     Some(Command::SetPublicRelayConfiguration {
@@ -202,16 +200,8 @@ impl Actor {
                         self.schedule_control_projection();
                     }
                 },
-                joined = self.maintenance.relay_tls_loads.join_next(), if !self.maintenance.relay_tls_loads.is_empty() => {
-                    if let Some(loaded) = joined {
-                        let applied = self
-                            .finish_relay_tls_load(loaded.map_err(RuntimeError::from)?)
-                            .await;
-                        Self::absorb_background("relay server configuration", applied)?;
-                    }
-                },
                 _ = periodic.tick() => {
-                    let configured = self.reconcile_relay_configuration_maintenance().await;
+                    let configured = self.reconcile_relay_configuration().await;
                     Self::absorb_background("relay server configuration", configured)?;
                     let membership = self.reconcile_membership_completion().await;
                     Self::absorb_background("membership completion", membership)?;

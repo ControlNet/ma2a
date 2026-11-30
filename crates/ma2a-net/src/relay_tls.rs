@@ -46,16 +46,6 @@ impl NativeRelayTlsConfig {
         }
     }
 
-    /// Returns the certificate chain path.
-    pub fn certificate_path(&self) -> &std::path::Path {
-        &self.certificate_path
-    }
-
-    /// Returns the TLS private-key path.
-    pub fn private_key_path(&self) -> &std::path::Path {
-        &self.private_key_path
-    }
-
     /// Loads bounded current TLS material and verifies key correspondence.
     ///
     /// # Errors
@@ -94,23 +84,20 @@ impl NativeRelayTlsConfig {
             .map_err(|_| RelayTlsError::KeyMismatch)
     }
 
-    /// Loads validated TLS material as an opaque handle for [`crate::PrivateRelayServer`].
-    ///
-    /// # Errors
-    /// Returns [`RelayTlsError`] for unreadable, expired, malformed, mismatched, or insecure files.
-    pub fn load_tls(&self) -> Result<LoadedRelayTls, RelayTlsError> {
-        self.load_server_config().map(Box::new).map(LoadedRelayTls)
-    }
-
     /// Loads validated TLS material on Tokio's blocking thread pool.
     ///
     /// # Errors
     /// Returns [`RelayTlsError`] when loading fails or the blocking task cannot join.
     pub async fn load_tls_async(&self) -> Result<LoadedRelayTls, RelayTlsError> {
         let config = self.clone();
-        tokio::task::spawn_blocking(move || config.load_tls())
-            .await
-            .map_err(|_| RelayTlsError::TlsConfiguration)?
+        tokio::task::spawn_blocking(move || {
+            config
+                .load_server_config()
+                .map(Box::new)
+                .map(LoadedRelayTls)
+        })
+        .await
+        .map_err(|_| RelayTlsError::TlsConfiguration)?
     }
 }
 

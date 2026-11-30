@@ -34,60 +34,57 @@ async fn invalid_tls_reconfiguration_preserves_desired_and_applied_server() -> T
     Ok(())
 }
 
-#[tokio::test]
-async fn native_tls_loading_does_not_stall_runtime_status() -> TestResult {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+#[tokio::test(start_paused = true)]
+async fn late_tls_file_error_stays_pending_and_retries() -> TestResult {
+    let state = TempState::new("tls-late-file-error")?;
+    let transport = super::support::write_tls_fixture(&state)?;
+    let ma2a_store::RelayTransportConfiguration::NativeTls {
+        ref certificate_path,
+        ..
+    } = transport
+    else {
+        return Err("expected native TLS transport".into());
     };
+    let cert_backup = std::fs::read(certificate_path)?;
 
-    let _gate_guard = crate::actor::relay_configuration::TLS_LOAD_GATE_TEST_LOCK
-        .lock()
-        .await;
-    let state = TempState::new("tls-nonblocking")?;
     let runtime = Runtime::start(StoreConfig::new(&state.0)).await?;
     let handle = runtime.handle();
-    let space = handle.create_owned_space("tls-blocking".to_owned()).await?;
-    let mut desired = enabled_configuration(vec![space]);
-    desired.transport = Some(ma2a_store::RelayTransportConfiguration::NativeTls {
-        certificate_path: state.0.join("missing.cert.pem").display().to_string(),
-        private_key_path: state.0.join("missing.key.pem").display().to_string(),
-    });
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let released_in_time = Arc::new(AtomicBool::new(false));
-    *crate::actor::relay_configuration::TLS_LOAD_GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(crate::actor::relay_configuration::TlsLoadGate {
-            certificate_path: state.0.join("missing.cert.pem"),
-            entered: entered_tx,
-            release: release_rx,
-            released_in_time: Arc::clone(&released_in_time),
-            done: done_tx,
-        });
+    let space = handle.create_owned_space("tls-late-err".to_owned()).await?;
+    handle
+        .set_relay_configuration(enabled_configuration(vec![space]))
+        .await?;
+    let old_addr = handle
+        .relay_status()
+        .await?
+        .private_listen_addr
+        .ok_or("missing initial private relay listener")?;
 
-    let configuring = tokio::spawn({
-        let handle = handle.clone();
-        async move { handle.reconfigure_private_relay(desired).await }
-    });
-    // Wait until TLS loading has actually started, then prove status still answers on this
-    // single-threaded Tokio runtime before releasing the blocked TLS load.
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(std::time::Duration::from_secs(2)))
-        .await??;
-    let status = tokio::time::timeout(std::time::Duration::from_millis(500), handle.status())
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let new_addr = occupied.local_addr()?;
+    let desired = super::support::native_tls_config(space, new_addr, transport.clone());
+    let first_error = handle
+        .set_relay_configuration(desired)
         .await
-        .map_err(|_| "Runtime status stalled while TLS files loaded")??;
-    assert!(status.is_ready());
-    let _released = release_tx.send(());
-    crate::actor::relay_tls_load::wait_for_gate_done(done_rx).await?;
-    assert!(configuring.await?.is_err());
-    assert!(
-        released_in_time.load(Ordering::SeqCst),
-        "TLS load blocked the Runtime actor / Tokio worker thread"
-    );
+        .expect_err("occupied replacement port must defer convergence");
+    assert!(first_error.is_retryable_background());
+
+    std::fs::remove_file(certificate_path)?;
+    tick(&handle).await;
+
+    assert!(handle.status().await?.is_ready());
+    let pending = handle.relay_status().await?;
+    assert!(pending.convergence_pending);
+    assert!(pending.private_listen_addr.is_none());
+    assert!(tokio::net::TcpStream::connect(old_addr).await.is_err());
+
+    std::fs::write(certificate_path, &cert_backup)?;
+    drop(occupied);
+    tick(&handle).await;
+
+    let converged = handle.relay_status().await?;
+    assert!(!converged.convergence_pending);
+    assert_eq!(converged.private_listen_addr, Some(new_addr));
+    assert!(tokio::net::TcpStream::connect(old_addr).await.is_err());
     runtime.shutdown().await?;
     Ok(())
 }

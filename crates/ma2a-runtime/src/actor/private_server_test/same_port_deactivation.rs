@@ -153,7 +153,7 @@ async fn setup_tls_relay(
     name: &str,
     listen: std::net::SocketAddr,
 ) -> Result<TlsRelaySetup, Box<dyn std::error::Error + Send + Sync>> {
-    use super::tls_retry::{native_tls_config, write_tls_fixture};
+    use super::support::{native_tls_config, write_tls_fixture};
 
     let (state, _config, runtime, space) = setup_space(name).await?;
     let transport = write_tls_fixture(&state)?;
@@ -172,7 +172,7 @@ async fn setup_tls_relay(
 
 #[tokio::test]
 async fn wildcard_and_loopback_same_port_reconfiguration_stops_old_listener_first() -> TestResult {
-    use super::tls_retry::native_tls_config;
+    use super::support::native_tls_config;
 
     let (_state, runtime, space, transport, wildcard) =
         setup_tls_relay("wildcard-loopback", ([0, 0, 0, 0], 0).into()).await?;
@@ -197,7 +197,7 @@ async fn wildcard_and_loopback_same_port_reconfiguration_stops_old_listener_firs
 #[tokio::test]
 async fn mapped_wildcard_to_loopback_same_port_reconfiguration_stops_old_listener_first()
 -> TestResult {
-    use super::tls_retry::native_tls_config;
+    use super::support::native_tls_config;
 
     let (_state, runtime, space, transport, bound) =
         setup_tls_relay("mapped-wildcard-loopback", "[::ffff:0.0.0.0]:0".parse()?).await?;

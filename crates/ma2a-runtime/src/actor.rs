@@ -60,7 +60,6 @@ mod relay_lifecycle_test;
 #[cfg(test)]
 mod relay_publication_test;
 pub(crate) mod relay_server;
-mod relay_tls_load;
 mod run;
 mod services;
 mod shutdown;
