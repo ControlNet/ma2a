@@ -30,7 +30,7 @@ mod snapshot_state;
 
 pub(crate) use codec_fields::encode_hex;
 
-use ma2a_core::{ProtocolError, RequestId};
+use ma2a_core::ProtocolError;
 
 pub(crate) use agent_results::AgentResult;
 pub use agent_results::{
@@ -91,45 +91,6 @@ pub const MAX_LOCAL_EVENT_BYTES: usize = 16_384;
 pub const MAX_TEXT_BYTES: usize = 4_096;
 /// Maximum ordinary command/event collection size; full snapshot collections stream.
 pub const MAX_COLLECTION_ITEMS: usize = 256;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ReplayKind {
-    #[default]
-    Fresh,
-    Replay,
-    Conflict,
-}
-
-/// Deterministic classification for a previously observed mutation `RequestId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReplayDecision(ReplayKind);
-
-impl ReplayDecision {
-    /// The request identifier has not been observed.
-    pub const FRESH: Self = Self(ReplayKind::Fresh);
-    /// The identifier and canonical payload match a prior accepted request.
-    pub const REPLAY: Self = Self(ReplayKind::Replay);
-    /// The identifier was previously used with a different canonical payload.
-    pub const CONFLICT: Self = Self(ReplayKind::Conflict);
-}
-
-/// Runtime callbacks invoked only after version and input validation.
-pub trait RuntimeApiBoundary {
-    /// Reads the authoritative revision after successful execution.
-    fn state_revision(&mut self) -> u64;
-    /// Classifies one mutation fingerprint without requiring persistence here.
-    fn replay_decision(&mut self, request_id: RequestId, fingerprint: [u8; 32]) -> ReplayDecision;
-    /// Reuses the prior result for a same-identifier, same-payload retry.
-    ///
-    /// # Errors
-    /// Returns the exact Todo 2 protocol error produced by replay lookup.
-    fn replay_result(&mut self, request_id: RequestId) -> Result<CommandResult, ProtocolError>;
-    /// Executes one validated command.
-    ///
-    /// # Errors
-    /// Returns the exact Todo 2 protocol error produced by command execution.
-    fn execute(&mut self, command: &Command) -> Result<CommandResult, ProtocolError>;
-}
 
 /// A deterministic local API failure with optional version remediation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,32 +201,4 @@ pub fn encode_command(command: &Command) -> Result<Vec<u8>, ApiError> {
 
 pub(crate) fn command_fingerprint(command: &Command) -> Result<[u8; 32], ApiError> {
     codec::fingerprint(command)
-}
-
-/// Parses, version-gates, replay-classifies, and dispatches one local request.
-///
-/// # Errors
-/// Returns a deterministic typed error before state access when version or input validation fails.
-pub fn dispatch_request(
-    input: &[u8],
-    boundary: &mut impl RuntimeApiBoundary,
-) -> Result<ApiResponse, ApiError> {
-    let command = codec::decode_request(input)?;
-    let result = match command.request_id() {
-        Some(request_id) => {
-            let fingerprint = codec::fingerprint(&command)?;
-            match boundary.replay_decision(request_id, fingerprint).0 {
-                ReplayKind::Fresh => boundary.execute(&command),
-                ReplayKind::Replay => boundary.replay_result(request_id),
-                ReplayKind::Conflict => return Err(ApiError::new(ProtocolError::CONFLICT)),
-            }
-        }
-        None => boundary.execute(&command),
-    }
-    .map_err(ApiError::new)?;
-    Ok(ApiResponse::new(
-        command.request_id(),
-        boundary.state_revision(),
-        result,
-    ))
 }

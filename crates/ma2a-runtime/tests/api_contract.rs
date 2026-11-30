@@ -2,11 +2,11 @@
 
 use std::fmt::Write;
 
-use ma2a_core::{ProtocolError, RequestId};
+use ma2a_core::ProtocolError;
 use ma2a_runtime::api::{
     COMMAND_NAMES, ERROR_NAMES, EVENT_NAMES, LOCAL_API_SCHEMA_JSON, LOCAL_API_SCHEMA_SHA256,
-    LOCAL_API_VERSION, MAX_LOCAL_REQUEST_BYTES, RESULT_NAMES, ReplayDecision, RuntimeApiBoundary,
-    classify_event_revision, decode_command, dispatch_request, encode_command,
+    LOCAL_API_VERSION, MAX_LOCAL_REQUEST_BYTES, RESULT_NAMES, classify_event_revision,
+    decode_command, encode_command,
 };
 use sha2::{Digest, Sha256};
 
@@ -14,47 +14,6 @@ const REQUEST_ID: &str = "000102030405060708090a0b0c0d0e0f";
 const ENDPOINT_ID: &str = "5866666666666666666666666666666666666666666666666666666666666666";
 const SPACE_ID: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const PROCESS_ID: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
-
-#[derive(Debug, Default)]
-struct BoundaryProbe {
-    state_reads: usize,
-    replay_reads: usize,
-    replay_results: usize,
-    mutations: usize,
-    replay: ReplayDecision,
-}
-
-impl RuntimeApiBoundary for BoundaryProbe {
-    fn state_revision(&mut self) -> u64 {
-        self.state_reads += 1;
-        7
-    }
-
-    fn replay_decision(
-        &mut self,
-        _request_id: RequestId,
-        _fingerprint: [u8; 32],
-    ) -> ReplayDecision {
-        self.replay_reads += 1;
-        self.replay
-    }
-
-    fn execute(
-        &mut self,
-        _command: &ma2a_runtime::api::Command,
-    ) -> Result<ma2a_runtime::api::CommandResult, ProtocolError> {
-        self.mutations += 1;
-        Ok(ma2a_runtime::api::CommandResult::shutting_down())
-    }
-
-    fn replay_result(
-        &mut self,
-        _request_id: RequestId,
-    ) -> Result<ma2a_runtime::api::CommandResult, ProtocolError> {
-        self.replay_results += 1;
-        Ok(ma2a_runtime::api::CommandResult::shutting_down())
-    }
-}
 
 #[test]
 fn round_trips_every_command_variant_through_the_transport_neutral_codec() {
@@ -160,98 +119,39 @@ fn round_trips_every_command_variant_through_the_transport_neutral_codec() {
 }
 
 #[test]
-fn replays_same_request_without_executing_mutation() {
-    let input = format!(
-        "{{\"version\":1,\"operation\":\"ui_password_set\",\"request_id\":\"{REQUEST_ID}\",\"password\":\"correct horse battery staple\"}}"
-    );
-    let mut boundary = BoundaryProbe {
-        replay: ReplayDecision::REPLAY,
-        ..BoundaryProbe::default()
-    };
-
-    let response = dispatch_request(input.as_bytes(), &mut boundary).expect("replay must succeed");
-
-    assert_eq!(response.revision(), 7);
-    assert_eq!(boundary.replay_reads, 1);
-    assert_eq!(boundary.replay_results, 1);
-    assert_eq!(boundary.state_reads, 1);
-    assert_eq!(boundary.mutations, 0);
-}
-
-#[test]
-fn rejects_version_two_before_any_boundary_callback() {
-    // Given
+fn rejects_version_two_before_operation_parsing() {
     let input = br#"{"version":2,"operation":"unknown","unexpected":true}"#;
-    let mut boundary = BoundaryProbe::default();
 
-    // When
-    let error = dispatch_request(input, &mut boundary).expect_err("version 2 must fail");
+    let error = decode_command(input).expect_err("version 2 must fail");
 
-    // Then
     assert_eq!(error.code(), ProtocolError::VERSION_MISMATCH);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.replay_reads, 0);
-    assert_eq!(boundary.mutations, 0);
 }
 
 #[test]
 fn transport_adapter_can_preflight_version_without_runtime_state() {
-    // Given
     let input = br#"{"version":9,"operation":"status"}"#;
-    let mut boundary = BoundaryProbe::default();
 
-    // When
-    let error = dispatch_request(input, &mut boundary).expect_err("version 9 must fail");
+    let error = decode_command(input).expect_err("version 9 must fail");
 
-    // Then
     assert_eq!(error.code(), ProtocolError::VERSION_MISMATCH);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.replay_reads, 0);
-    assert_eq!(boundary.replay_results, 0);
-    assert_eq!(boundary.mutations, 0);
 }
 
 #[test]
-fn rejects_unknown_operation_without_revision_change() {
+fn rejects_unknown_operation() {
     let input = br#"{"version":1,"operation":"future_operation"}"#;
-    let mut boundary = BoundaryProbe::default();
 
-    let error = dispatch_request(input, &mut boundary).expect_err("unknown operation must fail");
+    let error = decode_command(input).expect_err("unknown operation must fail");
 
     assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.mutations, 0);
 }
 
 #[test]
-fn rejects_conflicting_request_id_before_mutation_or_revision_read() {
-    let input = format!(
-        "{{\"version\":1,\"operation\":\"ui_password_set\",\"request_id\":\"{REQUEST_ID}\",\"password\":\"correct horse battery staple\"}}"
-    );
-    let mut boundary = BoundaryProbe {
-        replay: ReplayDecision::CONFLICT,
-        ..BoundaryProbe::default()
-    };
-
-    let error = dispatch_request(input.as_bytes(), &mut boundary).expect_err("conflict must fail");
-
-    assert_eq!(error.code(), ProtocolError::CONFLICT);
-    assert_eq!(boundary.replay_reads, 1);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.mutations, 0);
-}
-
-#[test]
-fn rejects_oversize_input_before_parsing_or_callbacks() {
+fn rejects_oversize_input() {
     let input = vec![b' '; MAX_LOCAL_REQUEST_BYTES + 1];
-    let mut boundary = BoundaryProbe::default();
 
-    let error = dispatch_request(&input, &mut boundary).expect_err("oversize input must fail");
+    let error = decode_command(&input).expect_err("oversize input must fail");
 
     assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.replay_reads, 0);
-    assert_eq!(boundary.mutations, 0);
 }
 
 #[test]
@@ -299,23 +199,18 @@ fn agent_message_commands_accept_escaped_messages_up_to_agent_bound() {
         r#"{{"version":1,"operation":"status"}}{}"#,
         " ".repeat(MAX_LOCAL_REQUEST_BYTES)
     );
-    let mut boundary = BoundaryProbe::default();
-    let error = dispatch_request(padded_status.as_bytes(), &mut boundary)
+    let error = decode_command(padded_status.as_bytes())
         .expect_err("oversized non-agent command must fail");
     assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.mutations, 0);
 
     // Agent message commands remain bounded by MAX_LOCAL_AGENT_REQUEST_BYTES.
     let padded_submit = format!(
         r#"{{"version":1,"operation":"agent_task_submit","request_id":"{REQUEST_ID}","agent":"reviewer","message":{{"role":"user","parts":[{{"kind":"text","content":"hi"}}]}}}}{}"#,
         " ".repeat(ma2a_runtime::api::MAX_LOCAL_AGENT_REQUEST_BYTES)
     );
-    let error = dispatch_request(padded_submit.as_bytes(), &mut boundary)
+    let error = decode_command(padded_submit.as_bytes())
         .expect_err("agent submit past agent request bound must fail");
     assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
-    assert_eq!(boundary.state_reads, 0);
-    assert_eq!(boundary.mutations, 0);
 }
 
 #[test]

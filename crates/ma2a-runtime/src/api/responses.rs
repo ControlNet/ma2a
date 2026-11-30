@@ -241,27 +241,14 @@ pub struct ApiResponse {
 }
 
 impl ApiResponse {
-    pub(crate) const fn new(
-        request_id: Option<RequestId>,
-        revision: u64,
-        result: CommandResult,
-    ) -> Self {
+    /// Creates a successful local API response carrying an authoritative revision.
+    pub const fn new(request_id: Option<RequestId>, revision: u64, result: CommandResult) -> Self {
         Self {
             version: LOCAL_API_VERSION,
             request_id,
             revision,
             result,
         }
-    }
-
-    /// Returns the authoritative revision after execution or replay.
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Returns the mutation correlation identifier when present.
-    pub const fn request_id(&self) -> Option<RequestId> {
-        self.request_id
     }
 
     pub(crate) const fn result_type(&self) -> &'static str {

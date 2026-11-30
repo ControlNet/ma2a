@@ -1,39 +1,10 @@
 //! Canonical local API input rejection and ordering regressions.
 
-use ma2a_core::{ProtocolError, RequestId};
-use ma2a_runtime::api::{
-    Command, CommandResult, ReplayDecision, RuntimeApiBoundary, decode_command, dispatch_request,
-};
+use ma2a_core::ProtocolError;
+use ma2a_runtime::api::decode_command;
 
 const REQUEST_ID: &str = "000102030405060708090a0b0c0d0e0f";
 const SPACE_ID: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-#[derive(Debug, Default)]
-struct CallbackProbe {
-    callbacks: usize,
-}
-
-impl RuntimeApiBoundary for CallbackProbe {
-    fn state_revision(&mut self) -> u64 {
-        self.callbacks += 1;
-        0
-    }
-
-    fn replay_decision(&mut self, _: RequestId, _: [u8; 32]) -> ReplayDecision {
-        self.callbacks += 1;
-        ReplayDecision::FRESH
-    }
-
-    fn replay_result(&mut self, _: RequestId) -> Result<CommandResult, ProtocolError> {
-        self.callbacks += 1;
-        Ok(CommandResult::shutting_down())
-    }
-
-    fn execute(&mut self, _: &Command) -> Result<CommandResult, ProtocolError> {
-        self.callbacks += 1;
-        Ok(CommandResult::shutting_down())
-    }
-}
 
 #[test]
 fn rejects_noncanonical_uppercase_identifiers() {
@@ -59,17 +30,15 @@ fn rejects_noncanonical_uppercase_identifiers() {
 }
 
 /// A Space name is signed into the Space's genesis, which takes no control characters, so one
-/// that has them is refused before the request ID is reserved.
+/// that has them is refused at decode before the request ID is reserved.
 #[test]
-fn rejects_a_space_name_with_control_characters_without_callbacks() {
+fn rejects_a_space_name_with_control_characters() {
     for name in ["lab\\n1", "lab\\t1", "lab\\u007f1"] {
         let input = format!(
             r#"{{"version":1,"operation":"space_create","request_id":"{REQUEST_ID}","name":"{name}"}}"#
         );
-        let mut boundary = CallbackProbe::default();
-        let error = dispatch_request(input.as_bytes(), &mut boundary).expect_err(name);
+        let error = decode_command(input.as_bytes()).expect_err(name);
 
         assert_eq!(error.code(), ProtocolError::INVALID_INPUT);
-        assert_eq!(boundary.callbacks, 0);
     }
 }
