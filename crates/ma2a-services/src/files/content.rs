@@ -7,7 +7,10 @@ use std::{
 
 use ma2a_core::service::{RemotePath, ServiceError, WriteMode};
 
-use super::{commit::TempFile, resolve};
+use super::{
+    commit::TempFile,
+    resolve::{self, Directory},
+};
 use crate::fs_error;
 
 /// Opens an existing regular file for reading without following a final link.
@@ -36,20 +39,21 @@ pub(crate) fn prepare_write(
     root: &Path,
     path: &RemotePath,
     mode: WriteMode,
-) -> Result<(String, TempFile), ServiceError> {
+) -> Result<(Directory, String), ServiceError> {
     let (parent, name, existing) = resolve::destination(root, path)?;
     if mode == WriteMode::CreateNew && existing.is_some() {
         return Err(ServiceError::AlreadyExists);
     }
-    Ok((name.to_owned(), TempFile::unique(parent)?))
+    Ok((parent, name.to_owned()))
 }
 
-/// Writes content into the prepared temporary file and publishes it atomically.
+/// Creates a temporary file, writes `content`, and publishes it atomically.
 pub(crate) fn commit_write(
-    (name, mut temporary): (String, TempFile),
+    (parent, name): (Directory, String),
     content: &[u8],
     mode: WriteMode,
 ) -> Result<u64, ServiceError> {
+    let mut temporary = TempFile::unique(parent)?;
     temporary.write(content)?;
     temporary.finalize(&name, mode)?;
     Ok(crate::report::len64(content.len()))

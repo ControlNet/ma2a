@@ -17,8 +17,6 @@ mod platform;
 pub(crate) mod rename_windows;
 mod resolve;
 mod stop;
-#[cfg(test)]
-mod write_cancel_tests;
 
 use std::path::PathBuf;
 
@@ -157,53 +155,6 @@ async fn read_reply<W: AsyncWrite + Unpin>(
     .await
 }
 
-/// Holds a small-write `TempFile` across awaits so cancellation or drop never unlinks
-/// synchronously on a Tokio worker.
-struct PendingWrite(Option<TempFile>);
-
-impl PendingWrite {
-    const fn new(file: TempFile) -> Self {
-        Self(Some(file))
-    }
-
-    fn into_inner(mut self) -> Option<TempFile> {
-        self.0.take()
-    }
-}
-
-impl Drop for PendingWrite {
-    fn drop(&mut self) {
-        let Some(file) = self.0.take() else {
-            return;
-        };
-        if let (Ok(handle), Ok(permit)) = (
-            tokio::runtime::Handle::try_current(),
-            BLOCKING_JOBS.try_acquire(),
-        ) {
-            handle.spawn_blocking(move || {
-                let _held = permit;
-                #[cfg(test)]
-                write_cancel_tests::run_discard_hook();
-                let _removed = file.remove();
-            });
-        } else {
-            file.abandon();
-        }
-    }
-}
-
-async fn discard_write(temporary: PendingWrite) {
-    let _removed = blocking(move |_| {
-        #[cfg(test)]
-        write_cancel_tests::run_discard_hook();
-        if let Some(file) = temporary.into_inner() {
-            let _gone = file.remove();
-        }
-        Ok(())
-    })
-    .await;
-}
-
 async fn write_reply<R, W>(
     (root, path, mode, length): (PathBuf, ma2a_core::service::RemotePath, WriteMode, u32),
     reader: &mut FrameReader<R>,
@@ -213,36 +164,20 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let prepared = blocking(move |stop| {
-        let (name, temporary) = content::prepare_write(&root, &path, mode)?;
-        if stop.is_set() {
-            let _removed = temporary.remove();
-            return Err(ServiceError::Cancelled.into());
-        }
-        Ok((name, PendingWrite::new(temporary)))
-    })
-    .await;
-    let (name, temporary) = match prepared {
+    let prepared = blocking(move |_| Ok(content::prepare_write(&root, &path, mode)?)).await;
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(Failure { error, .. }) => return reply::reject(writer, error).await,
     };
     if let Err(error) = reply::accept_within_grace(writer, &EMPTY_ACCEPT).await {
-        discard_write(temporary).await;
         return reply::lost(error, (0, 0));
     }
     let content = match receive_content(reader, length).await {
         Ok(content) => content,
-        Err(error) => {
-            discard_write(temporary).await;
-            return outcome(writer, Err(error), (0, 0)).await;
-        }
+        Err(error) => return outcome(writer, Err(error), (0, 0)).await,
     };
     let received = len64(content.len());
-    let written = blocking(move |_| {
-        let temporary = temporary.into_inner().ok_or(ServiceError::Internal)?;
-        Ok(content::commit_write((name, temporary), &content, mode)?)
-    })
-    .await;
+    let written = blocking(move |_| Ok(content::commit_write(prepared, &content, mode)?)).await;
     let result = written
         .map(FilesResult::Written)
         .map_err(|failure| failure.error);
