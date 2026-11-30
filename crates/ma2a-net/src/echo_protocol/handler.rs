@@ -17,9 +17,9 @@ use tokio::{
 };
 
 use super::{
-    ECHO_DEADLINE, ECHO_GLOBAL_LIMIT, EchoCall, EchoServiceResponse, frame,
-    limit::{EchoLimiter, EchoPermit},
+    ECHO_DEADLINE, ECHO_GLOBAL_LIMIT, ECHO_PER_PEER_LIMIT, EchoCall, EchoServiceResponse, frame,
 };
+use crate::peer_limit::{PeerLimiter, PeerPermit};
 
 const ECHO_RESPONSE_WRITE_BUDGET: Duration = Duration::from_millis(100);
 const ECHO_PROCESS_DEADLINE: Duration = ECHO_DEADLINE.saturating_sub(ECHO_RESPONSE_WRITE_BUDGET);
@@ -82,7 +82,7 @@ impl Drop for ActiveEchoStream {
 pub(crate) struct EchoHandler {
     local_endpoint_id: EndpointId,
     calls: Option<mpsc::Sender<EchoCall>>,
-    limiter: EchoLimiter,
+    limiter: PeerLimiter,
     metrics: EchoMetrics,
     /// Bounds the refusals over the concurrency bound being written across all connections.
     refusals: Arc<Semaphore>,
@@ -97,7 +97,7 @@ impl EchoHandler {
         Self {
             local_endpoint_id,
             calls,
-            limiter: EchoLimiter::default(),
+            limiter: PeerLimiter::new(ECHO_PER_PEER_LIMIT, ECHO_GLOBAL_LIMIT),
             metrics,
             refusals: Arc::new(Semaphore::new(ECHO_GLOBAL_LIMIT)),
         }
@@ -140,7 +140,7 @@ impl EchoHandler {
     )]
     async fn handle_stream(
         self,
-        (peer, _permit): (EndpointId, EchoPermit),
+        (peer, _permit): (EndpointId, PeerPermit),
         mut send: iroh::endpoint::SendStream,
         receive: iroh::endpoint::RecvStream,
     ) {

@@ -2,7 +2,6 @@ mod call;
 mod cursor;
 mod dial;
 mod handler;
-mod limit;
 mod peer_selection;
 mod protocol;
 mod sync;

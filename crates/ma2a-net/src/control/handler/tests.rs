@@ -6,7 +6,7 @@ use iroh::{
 use tokio::sync::mpsc;
 
 use super::{ControlHandler, ControlMetrics};
-use crate::{CONTROL_ALPN, CONTROL_GLOBAL_LIMIT, EndpointSecret};
+use crate::{CONTROL_ALPN, CONTROL_GLOBAL_LIMIT, CONTROL_PER_PEER_LIMIT, EndpointSecret};
 
 type TestResult<T = ()> = Result<T, io::Error>;
 
@@ -100,4 +100,54 @@ async fn an_answered_peer_that_keeps_its_connection_holds_no_slot() -> TestResul
     router.shutdown().await.map_err(io::Error::other)?;
     rejecting.abort();
     Ok(())
+}
+
+#[test]
+fn peer_limit_rejects_excess_and_drop_releases_capacity() {
+    // Given
+    let handler = ControlHandler::new(None, ControlMetrics::default());
+    let peer = EndpointSecret::generate().endpoint_id();
+    let mut permits = (0..CONTROL_PER_PEER_LIMIT)
+        .map(|_| {
+            handler
+                .limiter
+                .try_acquire(peer)
+                .expect("within per-peer limit")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(permits.len(), 2);
+
+    // When
+    let excess = handler.limiter.try_acquire(peer);
+    permits.pop();
+    let replacement = handler.limiter.try_acquire(peer);
+
+    // Then
+    assert!(excess.is_none());
+    assert!(replacement.is_some());
+}
+
+#[test]
+fn global_limit_rejects_excess_and_drop_releases_capacity() {
+    // Given
+    let handler = ControlHandler::new(None, ControlMetrics::default());
+    let mut permits = (0..CONTROL_GLOBAL_LIMIT)
+        .map(|_| {
+            handler
+                .limiter
+                .try_acquire(EndpointSecret::generate().endpoint_id())
+                .expect("within global limit")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(permits.len(), 16);
+    let excess_peer = EndpointSecret::generate().endpoint_id();
+
+    // When
+    let excess = handler.limiter.try_acquire(excess_peer);
+    permits.pop();
+    let replacement = handler.limiter.try_acquire(excess_peer);
+
+    // Then
+    assert!(excess.is_none());
+    assert!(replacement.is_some());
 }

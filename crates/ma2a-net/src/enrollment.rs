@@ -6,12 +6,10 @@ use ma2a_core::{EndpointId, MAX_ENROLLMENT_BOOTSTRAP_FRAME_BYTES, MAX_ENROLLMENT
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, timeout};
 
-use crate::{NetError, inbound::BUSY_CLOSE_CODE};
+use crate::{NetError, inbound::BUSY_CLOSE_CODE, peer_limit::PeerLimiter};
 pub(crate) use client::{exchange, exchange_replayable};
-use limit::EnrollmentLimiter;
 
 mod client;
-mod limit;
 #[cfg(test)]
 mod limit_test;
 #[cfg(test)]
@@ -54,14 +52,14 @@ impl EnrollmentCall {
 #[derive(Clone, Debug)]
 pub(crate) struct EnrollmentHandler {
     calls: mpsc::Sender<EnrollmentCall>,
-    limiter: EnrollmentLimiter,
+    limiter: PeerLimiter,
 }
 
 impl EnrollmentHandler {
     pub(crate) fn new(calls: mpsc::Sender<EnrollmentCall>) -> Self {
         Self {
             calls,
-            limiter: EnrollmentLimiter::default(),
+            limiter: PeerLimiter::new(ENROLLMENT_PER_PEER_LIMIT, ENROLLMENT_GLOBAL_LIMIT),
         }
     }
 }

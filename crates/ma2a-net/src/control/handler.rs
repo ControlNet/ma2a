@@ -10,7 +10,11 @@ use iroh::{
 use ma2a_core::MAX_CONTROL_BATCH_BYTES;
 use tokio::{sync::mpsc, time::timeout};
 
-use super::{ControlCall, ControlRejection, limit::ControlLimiter, protocol::CONTROL_IO_TIMEOUT};
+use super::{
+    CONTROL_GLOBAL_LIMIT, CONTROL_PER_PEER_LIMIT, ControlCall, ControlRejection,
+    protocol::CONTROL_IO_TIMEOUT,
+};
+use crate::peer_limit::PeerLimiter;
 
 /// Body-processing counters used to prove control authorization precedes reads.
 #[derive(Clone, Debug, Default)]
@@ -61,7 +65,7 @@ impl Drop for ActiveControlStream {
 #[derive(Clone, Debug)]
 pub(crate) struct ControlHandler {
     calls: Option<mpsc::Sender<ControlCall>>,
-    limiter: ControlLimiter,
+    limiter: PeerLimiter,
     metrics: ControlMetrics,
 }
 
@@ -69,7 +73,7 @@ impl ControlHandler {
     pub(crate) fn new(calls: Option<mpsc::Sender<ControlCall>>, metrics: ControlMetrics) -> Self {
         Self {
             calls,
-            limiter: ControlLimiter::default(),
+            limiter: PeerLimiter::new(CONTROL_PER_PEER_LIMIT, CONTROL_GLOBAL_LIMIT),
             metrics,
         }
     }

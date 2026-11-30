@@ -10,7 +10,10 @@ use ma2a_core::EchoError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{ECHO_DEADLINE, ECHO_PROCESS_DEADLINE, EchoHandler};
-use crate::{ECHO_ALPN, ECHO_GLOBAL_LIMIT, EchoMetrics, EndpointSecret, echo_protocol::frame};
+use crate::{
+    ECHO_ALPN, ECHO_GLOBAL_LIMIT, ECHO_PER_PEER_LIMIT, EchoMetrics, EndpointSecret,
+    echo_protocol::frame,
+};
 
 type TestResult<T = ()> = Result<T, io::Error>;
 
@@ -192,4 +195,62 @@ async fn refusals_a_peer_never_reads_end_within_the_write_budget() -> TestResult
     connection.close(0_u8.into(), b"");
     shutdown(router, client).await?;
     Ok(())
+}
+
+#[test]
+fn seventeenth_peer_permit_is_rejected_and_drop_releases_capacity() {
+    // Given
+    let handler = EchoHandler::new(
+        EndpointSecret::generate().endpoint_id(),
+        None,
+        EchoMetrics::default(),
+    );
+    let peer = EndpointSecret::generate().endpoint_id();
+    let mut permits = (0..ECHO_PER_PEER_LIMIT)
+        .map(|_| {
+            handler
+                .limiter
+                .try_acquire(peer)
+                .expect("within per-peer limit")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(permits.len(), 16);
+
+    // When
+    let excess = handler.limiter.try_acquire(peer);
+    permits.pop();
+    let replacement = handler.limiter.try_acquire(peer);
+
+    // Then
+    assert!(excess.is_none());
+    assert!(replacement.is_some());
+}
+
+#[test]
+fn global_limit_is_rejected_and_drop_releases_capacity() {
+    // Given
+    let handler = EchoHandler::new(
+        EndpointSecret::generate().endpoint_id(),
+        None,
+        EchoMetrics::default(),
+    );
+    let mut permits = (0..ECHO_GLOBAL_LIMIT)
+        .map(|_| {
+            handler
+                .limiter
+                .try_acquire(EndpointSecret::generate().endpoint_id())
+                .expect("within global limit")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(permits.len(), 128);
+    let excess_peer = EndpointSecret::generate().endpoint_id();
+
+    // When
+    let excess = handler.limiter.try_acquire(excess_peer);
+    permits.pop();
+    let replacement = handler.limiter.try_acquire(excess_peer);
+
+    // Then
+    assert!(excess.is_none());
+    assert!(replacement.is_some());
 }
