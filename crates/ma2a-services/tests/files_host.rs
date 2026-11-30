@@ -528,6 +528,35 @@ async fn a_recursive_removal_deletes_hundreds_of_files() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_recursive_removal_removes_nested_link_without_touching_target() -> TestResult {
+    let root = TempRoot::new("files-nested-link")?;
+    let outside = TempRoot::new("files-nested-link-target")?;
+    fs::write(outside.path().join("secret"), b"keep")?;
+
+    let tree = root.path().join("tree");
+    fs::create_dir_all(tree.join("sub"))?;
+    fs::write(tree.join("sub/plain"), b"bye")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), tree.join("sub/link"))?;
+        std::os::unix::fs::symlink(outside.path().join("secret"), tree.join("file_link"))?;
+    }
+    #[cfg(windows)]
+    mklink_junction(&tree.join("sub/link"), outside.path())?;
+
+    let (frames, _) = serve(
+        root.path(),
+        FilesRequest::Remove(path("docs:/tree")?, true),
+        None,
+    )
+    .await?;
+    assert_eq!(outcome(&frames)?, Ok(FilesResult::Done));
+    assert!(!tree.exists());
+    assert_eq!(fs::read(outside.path().join("secret"))?, b"keep");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_listing_leaves_out_children_deeper_than_a_path_can_reach() -> TestResult {
     // Given: a directory at the deepest level a path names, holding one file.
     let root = TempRoot::new("deepest")?;

@@ -37,9 +37,6 @@ const ANCESTOR: OFlags = OFlags::PATH
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 const ANCESTOR: OFlags = DIRECTORY;
 
-type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
-pub(super) type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
-
 #[path = "dir_unix_tree.rs"]
 mod tree;
 

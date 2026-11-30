@@ -4,7 +4,7 @@ use std::{ffi::OsStr, ops::ControlFlow};
 
 use ma2a_core::service::{FileKind, ServiceError};
 
-use super::{Directory, ListNames};
+use super::Directory;
 use crate::{client::resume::is_private_directory, files::stop::Stop, fs_error};
 
 impl Directory {
@@ -21,17 +21,6 @@ impl Directory {
         name: &str,
         (stop, depth): (&Stop, usize),
     ) -> Result<(), ServiceError> {
-        self.remove_tree_with(
-            name,
-            ((stop, depth), &|dir, visit| dir.for_each_name(visit)),
-        )
-    }
-
-    pub(super) fn remove_tree_with(
-        &self,
-        name: &str,
-        ((stop, depth), list): ((&Stop, usize), &ListNames<'_>),
-    ) -> Result<(), ServiceError> {
         let directory = self.child(name)?;
         // Repeat passes while a pass removes at least one entry: filesystems whose directory
         // cookies shift on unlink (APFS, FAT, some FUSE mounts) can skip entries in a single pass.
@@ -42,7 +31,7 @@ impl Directory {
             let mut removed_any = false;
             let mut outcome = Ok(());
             // Entries are removed while the directory is read, so memory stays bounded.
-            fs_error::map(list(&directory, &mut |child| {
+            fs_error::map(directory.for_each_name(|child| {
                 if stop.is_set() {
                     outcome = Err(ServiceError::Cancelled);
                     return ControlFlow::Break(());
@@ -60,7 +49,7 @@ impl Directory {
                         let Some(below) = depth.checked_sub(1) else {
                             return ControlFlow::Continue(());
                         };
-                        match directory.remove_tree_with(child, ((stop, below), list)) {
+                        match directory.remove_tree(child, (stop, below)) {
                             Ok(()) => {
                                 removed_any = true;
                                 Ok(())

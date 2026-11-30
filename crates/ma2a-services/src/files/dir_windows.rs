@@ -26,9 +26,6 @@ use windows_sys::Win32::Storage::FileSystem::{
 use super::{entry::Entry, resolve::is_reserved_os_name};
 use crate::fs_error;
 
-type NameVisit<'a> = dyn FnMut(Option<&str>) -> ControlFlow<()> + 'a;
-pub(super) type ListNames<'a> = dyn Fn(&Directory, &mut NameVisit<'_>) -> io::Result<()> + 'a;
-
 #[path = "dir_windows_tree.rs"]
 mod tree;
 
