@@ -1,3 +1,6 @@
+#[path = "relay_concurrent.rs"]
+mod concurrent;
+
 use super::{TestResult, no_effect_refusals::Served};
 use crate::api;
 use ma2a_store::{Repository, StoreConfig};

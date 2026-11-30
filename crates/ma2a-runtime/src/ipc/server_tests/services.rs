@@ -1,3 +1,8 @@
+#[path = "services_caps_test.rs"]
+mod caps;
+#[path = "services_concurrent.rs"]
+mod concurrent;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -27,7 +32,7 @@ pub(super) struct Harness {
     pub(super) slots: Arc<tokio::sync::Semaphore>,
     space: String,
     local: String,
-    _state: TempState,
+    state: TempState,
 }
 
 impl Harness {
@@ -58,8 +63,13 @@ impl Harness {
             slots,
             space,
             local,
-            _state: state,
+            state,
         })
+    }
+
+    /// Borrows the Runtime's state directory.
+    pub(super) fn state_dir(&self) -> &std::path::Path {
+        &self.state.0
     }
 
     /// Borrows the Runtime's hosted services.
