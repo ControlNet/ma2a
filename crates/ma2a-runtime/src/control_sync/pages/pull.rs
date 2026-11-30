@@ -6,7 +6,7 @@ use ma2a_store::ControlSpaceState;
 
 use super::{
     PullPageRequest,
-    builder::{PageBuilder, page_bytes},
+    builder::{ARTIFACT_OVERHEAD, PageBuilder},
     hash_at_generation, response_artifact_budget,
 };
 
@@ -45,6 +45,14 @@ pub(in crate::control_sync) fn pull_pages(
         }
     }
     Ok(pages)
+}
+
+/// The bytes a page's artifacts take in its encoding, as [`PageBuilder`] counts them.
+fn page_bytes(page: &ControlPageV1) -> usize {
+    page.artifacts()
+        .iter()
+        .map(|artifact| artifact.signed_bytes().len() + ARTIFACT_OVERHEAD)
+        .sum()
 }
 
 pub(in crate::control_sync) fn pull_page(

@@ -1,12 +1,12 @@
-//! Request-side push pages redistribute unused batch space instead of holding busy Spaces back.
+//! Many Spaces sharing one peer still converge through pull rounds when pushes do not fit.
 
 use std::collections::BTreeSet;
 
 use iroh::SecretKey;
 use ma2a_core::{
-    AddressEndpointDataV1, AddressRecordScope, AddressRecordValidity, ControlArtifactKind,
-    ControlRequestV1, EndpointId, MAX_CONTROL_BATCH_BYTES, SpaceAddressRecordV1,
-    SpaceAuthorizationView, SpaceId, SpaceManifestMembership, SpaceMemberV1, SpacePolicyV1,
+    AddressEndpointDataV1, AddressRecordScope, AddressRecordValidity, EndpointId,
+    MAX_CONTROL_BATCH_BYTES, SpaceAddressRecordV1, SpaceAuthorizationView, SpaceId,
+    SpaceManifestMembership, SpaceMemberV1, SpacePolicyV1,
 };
 use ma2a_store::{
     AddressRecordTarget, AddressRecordValidation, OwnedSpaceUpdate, Repository, SpaceCreation,
@@ -14,69 +14,21 @@ use ma2a_store::{
 };
 
 use super::{
-    ControlRoundRequest, ControlRoundScope, SPACES_PER_REQUEST, prepare_round,
+    ControlExchangeInput, ControlRoundRequest, ControlRoundScope, SPACES_PER_REQUEST,
+    apply_response, prepare_round, respond,
     respond_tests::full_record_data,
     round_tests::{TempState, TestResult, member},
 };
 
-#[derive(Clone, Copy)]
-struct FourMembers<'a> {
-    local: &'a SecretKey,
-    peer: &'a SecretKey,
-    extras: &'a [SecretKey; 2],
-}
-
-impl FourMembers<'_> {
-    fn sorted_members(self) -> TestResult<Vec<SpaceMemberV1>> {
-        let [extra_zero, extra_one] = self.extras;
-        let mut members = vec![
-            member(EndpointId::from(self.local.public()), "local")?,
-            member(EndpointId::from(self.peer.public()), "peer")?,
-            member(EndpointId::from(extra_zero.public()), "extra-0")?,
-            member(EndpointId::from(extra_one.public()), "extra-1")?,
-        ];
-        members.sort_by_key(SpaceMemberV1::endpoint_id);
-        Ok(members)
-    }
-}
-
-fn grow_chain_to_bytes(
-    repository: &mut Repository,
-    space_id: SpaceId,
-    group: FourMembers<'_>,
-) -> TestResult<usize> {
-    let members = group.sorted_members()?;
-    let mut timestamp = 20_u64;
-    loop {
-        let chain = repository
-            .load_space_chain(space_id)?
-            .ok_or("active space chain missing")?;
-        let chain_bytes: usize = chain
-            .manifests()
-            .iter()
-            .map(|manifest| manifest.canonical_bytes().len() + 5)
-            .sum();
-        if chain_bytes >= 25_000 {
-            return Ok(chain.manifests().len());
-        }
-        timestamp += 1;
-        repository.advance_owned_space(&OwnedSpaceUpdate::new(
-            space_id,
-            timestamp,
-            SpaceManifestMembership::new(members.clone(), Vec::new()),
-        ))?;
-    }
-}
-
 fn sign_and_store_address(
     repository: &mut Repository,
     (space_id, authorization): (SpaceId, &SpaceAuthorizationView),
-    (key, data): (&SecretKey, AddressEndpointDataV1),
+    (key, sequence, data): (&SecretKey, u64, AddressEndpointDataV1),
 ) -> TestResult {
     let endpoint_id = EndpointId::from(key.public());
     let record = SpaceAddressRecordV1::new(
         AddressRecordScope::new(space_id, endpoint_id),
-        AddressRecordValidity::new(1, 12, 100)?,
+        AddressRecordValidity::new(sequence, 12 + sequence, 100)?,
         data,
     )
     .sign(key)?;
@@ -92,178 +44,176 @@ fn sign_and_store_address(
     Ok(())
 }
 
-/// Creates a 4-member Space (`local`, `peer`, plus two peers) with fresh address records for all
-/// four members so its cursor carries four entries.
-fn share_four_member_space(
-    repository: &mut Repository,
-    group: FourMembers<'_>,
-    local_data: Option<AddressEndpointDataV1>,
-) -> TestResult<SpaceId> {
-    let [extra_zero, extra_one] = group.extras;
-    let local_id = EndpointId::from(group.local.public());
-    let created = repository.create_owned_space(&SpaceCreation::new(
-        10,
-        member(local_id, "local")?,
-        SpacePolicyV1::phase_one_default(),
-    ))?;
-    let advanced = repository.advance_owned_space(&OwnedSpaceUpdate::new(
-        created.space_id(),
-        11,
-        SpaceManifestMembership::new(group.sorted_members()?, Vec::new()),
-    ))?;
-    let authorization = SpaceAuthorizationView::from_chain(advanced.chain());
+fn seed_shared_spaces(
+    (sender_repo, receiver_repo): (&mut Repository, &mut Repository),
+    (sender, receiver): (&SecretKey, &SecretKey),
+) -> TestResult<(BTreeSet<SpaceId>, usize)> {
+    let sender_id = EndpointId::from(sender.public());
+    let receiver_id = EndpointId::from(receiver.public());
+    let mut members = vec![
+        member(sender_id, "sender")?,
+        member(receiver_id, "receiver")?,
+    ];
+    members.sort_by_key(SpaceMemberV1::endpoint_id);
     let empty = AddressEndpointDataV1::new(Vec::new())?;
-    let space = (created.space_id(), &authorization);
-    sign_and_store_address(repository, space, (group.peer, empty.clone()))?;
-    sign_and_store_address(repository, space, (extra_zero, empty.clone()))?;
-    sign_and_store_address(repository, space, (extra_one, empty.clone()))?;
-    sign_and_store_address(
-        repository,
-        space,
-        (group.local, local_data.unwrap_or(empty)),
-    )?;
-    Ok(created.space_id())
+    let (full_data, full_len) = full_record_data(sender)?;
+    let mut expected_spaces = BTreeSet::new();
+
+    for _ in 0..SPACES_PER_REQUEST {
+        let created = sender_repo.create_owned_space(&SpaceCreation::new(
+            10,
+            member(sender_id, "sender")?,
+            SpacePolicyV1::phase_one_default(),
+        ))?;
+        let advanced = sender_repo.advance_owned_space(&OwnedSpaceUpdate::new(
+            created.space_id(),
+            11,
+            SpaceManifestMembership::new(members.clone(), Vec::new()),
+        ))?;
+        receiver_repo.persist_space_chain(advanced.chain())?;
+        let authorization = SpaceAuthorizationView::from_chain(advanced.chain());
+        let space = (created.space_id(), &authorization);
+        sign_and_store_address(sender_repo, space, (receiver, 1, empty.clone()))?;
+        sign_and_store_address(sender_repo, space, (sender, 2, full_data.clone()))?;
+        sign_and_store_address(receiver_repo, space, (sender, 1, empty.clone()))?;
+        expected_spaces.insert(created.space_id());
+    }
+    Ok((expected_spaces, full_len))
 }
 
-fn prepare_peer_request(
-    repository: &Repository,
-    (local_endpoint_id, peer_id): (EndpointId, EndpointId),
+fn run_pull_round(
+    (receiver_repo, sender_repo): (&mut Repository, &mut Repository),
+    (receiver_id, sender_id): (EndpointId, EndpointId),
     rotation: usize,
-) -> TestResult<ControlRequestV1> {
-    let round = prepare_round(
-        repository,
+) -> TestResult {
+    let pull_round = prepare_round(
+        receiver_repo,
         &ControlRoundRequest {
-            local_endpoint_id,
+            local_endpoint_id: receiver_id,
             rotation,
             now_ms: 50,
             scope: ControlRoundScope::all(),
         },
     )?;
-    let peer_requests: Vec<_> = round
+    for prepared in pull_round
         .into_iter()
-        .filter(|prepared| prepared.peer == peer_id)
-        .collect();
-    let [prepared] = peer_requests.as_slice() else {
-        return Err(format!("expected 1 request for peer, got {}", peer_requests.len()).into());
-    };
-    assert!(prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
-    Ok(ControlRequestV1::decode(&prepared.request)?)
-}
-
-#[test]
-fn peer_request_redistributes_unused_push_budget_to_a_busy_space() -> TestResult {
-    // Given: 63 shared Spaces (62 quiet 4-member Spaces, 1 active Space with a >25 KiB manifest
-    // chain and a full-sized local address record). After 63 4-member cursors, the flat equal
-    // share is below both a full address record and the active Space's manifest chain.
-    let state = TempState::new("push-busy-space")?;
-    let mut repository = Repository::open(&StoreConfig::new(&state.0))?;
-    let local = SecretKey::from_bytes(&[0x11; 32]);
-    let local_id = EndpointId::from(local.public());
-    let peer = SecretKey::from_bytes(&[0x22; 32]);
-    let extras = [
-        SecretKey::from_bytes(&[0x33; 32]),
-        SecretKey::from_bytes(&[0x44; 32]),
-    ];
-    let (full_data, record_len) = full_record_data(&local)?;
-
-    let group = FourMembers {
-        local: &local,
-        peer: &peer,
-        extras: &extras,
-    };
-    for _ in 0..(SPACES_PER_REQUEST - 1) {
-        share_four_member_space(&mut repository, group, None)?;
-    }
-    let active_space_id = share_four_member_space(&mut repository, group, Some(full_data))?;
-    let active_manifest_count = grow_chain_to_bytes(&mut repository, active_space_id, group)?;
-
-    // When
-    let peer_id = EndpointId::from(peer.public());
-    let request = prepare_peer_request(&repository, (local_id, peer_id), 0)?;
-    assert_eq!(request.cursors().len(), SPACES_PER_REQUEST);
-    let active_page = request
-        .push_pages()
-        .iter()
-        .find(|page| page.space_id() == active_space_id)
-        .ok_or("active Space push page missing")?;
-    assert!(
-        !active_page.has_more(),
-        "active Space push page was truncated"
-    );
-    let pushed_manifests = active_page
-        .artifacts()
-        .iter()
-        .filter(|artifact| artifact.kind() == ControlArtifactKind::MANIFEST)
-        .count();
-    let pushed_addresses: Vec<_> = active_page
-        .artifacts()
-        .iter()
-        .filter(|artifact| artifact.kind() == ControlArtifactKind::ADDRESS_RECORD)
-        .collect();
-    assert_eq!(pushed_manifests, active_manifest_count);
-    let [pushed_address] = pushed_addresses.as_slice() else {
-        return Err(format!(
-            "expected 1 pushed address record, got {}",
-            pushed_addresses.len()
+        .filter(|prepared| prepared.peer == sender_id)
+    {
+        assert!(prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
+        let outcome = respond(
+            sender_repo,
+            &ControlExchangeInput {
+                local_endpoint_id: sender_id,
+                remote_endpoint_id: receiver_id,
+                payload: prepared.request,
+                now_ms: 50,
+            },
         )
-        .into());
-    };
-    assert_eq!(pushed_address.signed_bytes().len(), record_len);
+        .map_err(|failure| failure.to_string())?;
+        let response = outcome.response.map_err(|failure| failure.to_string())?;
+        assert!(response.len() <= MAX_CONTROL_BATCH_BYTES);
+        apply_response(
+            receiver_repo,
+            &ControlExchangeInput {
+                local_endpoint_id: receiver_id,
+                remote_endpoint_id: sender_id,
+                payload: response,
+                now_ms: 50,
+            },
+            &prepared.spaces,
+        )
+        .map_err(|failure| failure.to_string())?;
+    }
     Ok(())
 }
 
+fn converged_spaces(
+    repository: &Repository,
+    (receiver_id, sender_id): (EndpointId, EndpointId),
+    full_len: usize,
+) -> TestResult<BTreeSet<SpaceId>> {
+    let mut converged = BTreeSet::new();
+    for state in repository.control_spaces_for(receiver_id)? {
+        if state.address_records().iter().any(|record| {
+            record.endpoint_id() == sender_id
+                && record.sequence() == 2
+                && record.signed_record().len() == full_len
+        }) {
+            converged.insert(state.chain().space_id());
+        }
+    }
+    Ok(converged)
+}
+
 #[test]
-fn peer_request_delivers_full_sized_local_records_across_63_spaces() -> TestResult {
-    // Given: 63 4-member Spaces each holding a full-sized local address record, where the flat
-    // equal share after cursors is too small for even one full-sized record.
-    let state = TempState::new("push-all-full-records")?;
-    let mut repository = Repository::open(&StoreConfig::new(&state.0))?;
-    let local = SecretKey::from_bytes(&[0x51; 32]);
-    let local_id = EndpointId::from(local.public());
-    let peer = SecretKey::from_bytes(&[0x52; 32]);
-    let extras = [
-        SecretKey::from_bytes(&[0x53; 32]),
-        SecretKey::from_bytes(&[0x54; 32]),
-    ];
-    let (full_data, _) = full_record_data(&local)?;
-    let mut expected_spaces = BTreeSet::new();
-    for _ in 0..SPACES_PER_REQUEST {
-        expected_spaces.insert(share_four_member_space(
-            &mut repository,
-            FourMembers {
-                local: &local,
-                peer: &peer,
-                extras: &extras,
-            },
-            Some(full_data.clone()),
-        )?);
+fn many_shared_spaces_converge_through_pull_rounds_when_pushes_do_not_fit() -> TestResult {
+    // Given: 63 Spaces shared by sender and receiver at generation 1, where sender advances every
+    // Space's local address record to a full-sized sequence-2 record that cannot all fit inside
+    // one 1 MiB push request.
+    let sender_state = TempState::new("push-pull-converge-sender")?;
+    let receiver_state = TempState::new("push-pull-converge-receiver")?;
+    let mut sender_repo = Repository::open(&StoreConfig::new(&sender_state.0))?;
+    let mut receiver_repo = Repository::open(&StoreConfig::new(&receiver_state.0))?;
+    let sender = SecretKey::from_bytes(&[0x71; 32]);
+    let receiver = SecretKey::from_bytes(&[0x72; 32]);
+    let sender_id = EndpointId::from(sender.public());
+    let receiver_id = EndpointId::from(receiver.public());
+    let (expected_spaces, full_len) =
+        seed_shared_spaces((&mut sender_repo, &mut receiver_repo), (&sender, &receiver))?;
+
+    // When: sender prepares one request to receiver (within the 1 MiB budget, without all pushes
+    // fitting) and receiver handles it.
+    let sender_round = prepare_round(
+        &sender_repo,
+        &ControlRoundRequest {
+            local_endpoint_id: sender_id,
+            rotation: 0,
+            now_ms: 50,
+            scope: ControlRoundScope::all(),
+        },
+    )?;
+    let [push_prepared] = sender_round
+        .into_iter()
+        .filter(|prepared| prepared.peer == receiver_id)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|requests: Vec<_>| format!("expected 1 sender request, got {}", requests.len()))?;
+    assert!(push_prepared.request.len() <= MAX_CONTROL_BATCH_BYTES);
+    let push_outcome = respond(
+        &mut receiver_repo,
+        &ControlExchangeInput {
+            local_endpoint_id: receiver_id,
+            remote_endpoint_id: sender_id,
+            payload: push_prepared.request,
+            now_ms: 50,
+        },
+    )
+    .map_err(|failure| failure.to_string())?;
+    let _push_response = push_outcome
+        .response
+        .map_err(|failure| failure.to_string())?;
+    assert!(
+        converged_spaces(&receiver_repo, (receiver_id, sender_id), full_len)?.len()
+            < SPACES_PER_REQUEST,
+        "all 63 full-sized pushes must not fit in a single 1 MiB request"
+    );
+
+    // Then: pull rounds from receiver to sender converge every Space within the 1 MiB limit.
+    for round_index in 0..4 {
+        run_pull_round(
+            (&mut receiver_repo, &mut sender_repo),
+            (receiver_id, sender_id),
+            round_index,
+        )?;
+        if converged_spaces(&receiver_repo, (receiver_id, sender_id), full_len)? == expected_spaces
+        {
+            break;
+        }
     }
 
-    // When / Then: each round stays within 1 MiB and carries >= 60 full-sized records, and
-    // across three successive rotations every Space receives its current address record.
-    let peer_id = EndpointId::from(peer.public());
-    let mut delivered = BTreeSet::new();
-    for rotation in 0..3 {
-        let request = prepare_peer_request(&repository, (local_id, peer_id), rotation)?;
-        let mut pushed_records = 0_usize;
-        for page in request.push_pages() {
-            if page
-                .artifacts()
-                .iter()
-                .any(|artifact| artifact.kind() == ControlArtifactKind::ADDRESS_RECORD)
-            {
-                pushed_records += 1;
-                delivered.insert(page.space_id());
-            }
-        }
-        assert!(
-            pushed_records >= 60,
-            "expected >= 60 full-sized local address records on rotation {rotation}, got {pushed_records}"
-        );
-    }
     assert_eq!(
-        delivered, expected_spaces,
-        "every Space must receive its address record within three rounds"
+        converged_spaces(&receiver_repo, (receiver_id, sender_id), full_len)?,
+        expected_spaces
     );
     Ok(())
 }

@@ -1,6 +1,5 @@
 use ma2a_core::{
-    ControlArtifactKind, ControlArtifactV1, ControlPageV1, MAX_CONTROL_ARTIFACTS_PER_PAGE,
-    MAX_CONTROL_BATCH_BYTES,
+    ControlArtifactKind, ControlArtifactV1, MAX_CONTROL_ARTIFACTS_PER_PAGE, MAX_CONTROL_BATCH_BYTES,
 };
 use ma2a_net::ControlRejection;
 
@@ -10,14 +9,6 @@ pub(super) const ARTIFACT_OVERHEAD: usize = 5;
 #[cfg(test)]
 pub(super) const RESPONSE_HEADER_BYTES: usize = 6;
 pub(super) const PAGE_HEADER_BYTES: usize = 35;
-
-/// The bytes a page's artifacts take in its encoding, as [`PageBuilder`] counts them.
-pub(super) fn page_bytes(page: &ControlPageV1) -> usize {
-    page.artifacts()
-        .iter()
-        .map(|artifact| artifact.signed_bytes().len() + ARTIFACT_OVERHEAD)
-        .sum()
-}
 
 pub(super) struct PageBuilder {
     pub(super) artifacts: Vec<ControlArtifactV1>,

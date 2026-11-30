@@ -1,21 +1,18 @@
 mod builder;
 mod pull;
-mod push;
 mod staging;
 
 use std::collections::BTreeSet;
 
-use ma2a_core::{ControlCursorV1, ControlPageV1, SpaceChain};
+use ma2a_core::{ControlArtifactKind, ControlCursorV1, ControlPageV1, SpaceChain};
 use ma2a_net::ControlRejection;
 use ma2a_store::ControlSpaceState;
 
-use builder::PAGE_HEADER_BYTES;
+use crate::error::{RuntimeError, RuntimeErrorKind};
+use builder::{PAGE_HEADER_BYTES, PageBuilder};
 #[cfg(test)]
 pub(super) use pull::pull_page;
 pub(super) use pull::pull_pages;
-#[cfg(test)]
-pub(super) use push::push_page;
-pub(super) use push::push_pages;
 pub(crate) use staging::ControlChanges;
 pub(super) use staging::apply_pages;
 
@@ -34,13 +31,6 @@ fn is_exportable_record(record: &ma2a_store::PersistedAddressRecord) -> bool {
     ma2a_core::SignedSpaceAddressRecordV1::parse_canonical_bytes(record.signed_record()).is_ok()
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PushContext {
-    pub(super) local_endpoint_id: ma2a_core::EndpointId,
-    pub(super) now_ms: u64,
-}
-
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct PushPageRequest {
     pub(super) local_endpoint_id: ma2a_core::EndpointId,
@@ -75,6 +65,57 @@ impl<'a> PageApplication<'a> {
     }
 }
 
+pub(super) fn push_page(
+    state: &ControlSpaceState,
+    request: PushPageRequest,
+) -> Result<ControlPageV1, RuntimeError> {
+    let mut page = PageBuilder::with_budget(request.artifact_budget);
+    let mut omitted = !page
+        .add_contiguous(
+            ControlArtifactKind::MANIFEST,
+            state
+                .chain()
+                .manifests()
+                .iter()
+                .map(ma2a_core::SignedSpaceManifestV1::canonical_bytes),
+        )
+        .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
+    if omitted {
+        // The receiver validates records against the chain this page brings it to; when later
+        // manifests did not fit, records wait until the full prefix reaches the current head.
+        return ControlPageV1::new(state.chain().space_id(), true, page.artifacts)
+            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control));
+    }
+    for record in state.address_records() {
+        if record.endpoint_id() == request.local_endpoint_id
+            && u64::try_from(record.issued_at_ms()).is_ok_and(|issued| issued <= request.now_ms)
+            && u64::try_from(record.expires_at_ms()).is_ok_and(|expires| expires > request.now_ms)
+            && is_exportable_record(record)
+        {
+            omitted |= !page.add(ControlArtifactKind::ADDRESS_RECORD, record.signed_record())?;
+        }
+    }
+    for advertisement in state.active_relay_advertisements() {
+        if advertisement.provider_endpoint_id() == request.local_endpoint_id
+            && state
+                .authorization()
+                .allows_private_relay_provider(request.local_endpoint_id)
+            && u64::try_from(advertisement.issued_at_ms())
+                .is_ok_and(|issued| issued <= request.now_ms)
+            && u64::try_from(advertisement.expires_at_ms())
+                .is_ok_and(|expires| expires > request.now_ms)
+            && is_exportable(advertisement)
+        {
+            omitted |= !page.add(
+                ControlArtifactKind::RELAY_ADVERTISEMENT,
+                advertisement.signed_advertisement(),
+            )?;
+        }
+    }
+    ControlPageV1::new(state.chain().space_id(), omitted, page.artifacts)
+        .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))
+}
+
 pub(super) fn response_artifact_budget(page_count: usize) -> Result<usize, ControlRejection> {
     let encoded = ma2a_core::ControlResponseV1::new(Vec::new())
         .and_then(|response| response.encode())
@@ -82,16 +123,6 @@ pub(super) fn response_artifact_budget(page_count: usize) -> Result<usize, Contr
     artifact_budget(encoded.len(), page_count)
 }
 
-pub(super) fn request_push_budget(cursors: &[ControlCursorV1]) -> Result<usize, ControlRejection> {
-    let encoded = ma2a_core::ControlRequestV1::new(cursors.to_vec())
-        .and_then(|request| request.encode())
-        .map_err(|_| ControlRejection::Invalid)?;
-    ma2a_core::MAX_CONTROL_BATCH_BYTES
-        .checked_sub(encoded.len())
-        .ok_or(ControlRejection::Invalid)
-}
-
-#[cfg(test)]
 pub(super) fn request_artifact_budget(
     cursors: &[ControlCursorV1],
     page_count: usize,
