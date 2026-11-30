@@ -73,7 +73,7 @@ fn pin(path: &Path) -> Result<File, ServiceError> {
     Ok(handle)
 }
 
-pub(super) fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceError> {
+fn reject_reserved_handle(handle: &File) -> Result<PathBuf, ServiceError> {
     let resolved = fs_error::map(crate::windows_files::final_path(handle))?;
     if resolved.file_name().is_some_and(is_reserved_os_name) {
         return Err(ServiceError::InvalidPath);
@@ -141,7 +141,10 @@ impl Directory {
         ))?))
     }
 
-    fn open_entry(&self, name: &str) -> Result<Option<(Entry, PathBuf)>, ServiceError> {
+    /// Returns metadata of one child without following it, or `None` when absent.
+    ///
+    /// Refuses entries whose actual resolved name on disk is reserved (such as an 8.3 alias).
+    pub(crate) fn entry(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
         let opened = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -152,32 +155,10 @@ impl Directory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(fs_error::service_error(&error)),
         };
-        let resolved = reject_reserved_handle(&handle)?;
-        let entry = Entry::from_metadata(&fs_error::map(handle.metadata())?);
-        Ok(Some((entry, resolved)))
-    }
-
-    /// Returns metadata of one child without following it, or `None` when absent.
-    ///
-    /// Refuses entries whose actual resolved name on disk is reserved (such as an 8.3 alias).
-    pub(crate) fn entry(&self, name: &str) -> Result<Option<Entry>, ServiceError> {
-        Ok(self.open_entry(name)?.map(|(entry, _)| entry))
-    }
-
-    /// Returns metadata and resolved on-disk name of one child, refusing reserved entries.
-    pub(crate) fn entry_resolved(
-        &self,
-        name: &str,
-    ) -> Result<Option<(Entry, String)>, ServiceError> {
-        let Some((entry, resolved)) = self.open_entry(name)? else {
-            return Ok(None);
-        };
-        let name = resolved
-            .file_name()
-            .and_then(|file| file.to_str())
-            .ok_or(ServiceError::InvalidPath)?
-            .to_owned();
-        Ok(Some((entry, name)))
+        let _resolved = reject_reserved_handle(&handle)?;
+        Ok(Some(Entry::from_metadata(&fs_error::map(
+            handle.metadata(),
+        )?)))
     }
 
     pub(super) fn walk_child(&self, name: &str) -> Result<Option<WalkChild>, ServiceError> {
@@ -225,6 +206,10 @@ impl Directory {
             }
             result => result,
         }
+    }
+
+    pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+        fs::remove_dir(self.at(name))
     }
 
     /// Renames `from` in this directory to `to`, replacing an existing destination.
@@ -275,9 +260,6 @@ impl Directory {
     )]
     pub(crate) const fn sync(&self) {}
 }
-
-#[path = "dir_windows_publish.rs"]
-mod publish;
 
 #[cfg(test)]
 #[path = "dir_windows_tests.rs"]

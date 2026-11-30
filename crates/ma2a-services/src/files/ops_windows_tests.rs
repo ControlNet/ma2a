@@ -1,4 +1,4 @@
-//! Native Windows tests for late 8.3 alias races in Files rename, remove, and mkdir.
+//! Native Windows tests for Files rename and reparse-point removal.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -7,12 +7,9 @@ use std::{
     process::Command,
 };
 
-use ma2a_core::service::{RemotePath, ServiceError};
+use ma2a_core::service::{FilesResult, RemotePath};
 
-use super::{
-    Failure, mkdir, remove, rename,
-    windows_hooks::{Stage, install},
-};
+use super::{remove, rename};
 use crate::files::stop::Stop;
 
 struct Cleanup(PathBuf);
@@ -30,162 +27,71 @@ fn temp_root(label: &str) -> Result<Cleanup, Box<dyn std::error::Error>> {
     Ok(Cleanup(fs::canonicalize(&base)?))
 }
 
-fn short_name(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let escaped = path.display().to_string().replace('\'', "''");
+fn rp(name: &str) -> Result<RemotePath, Box<dyn std::error::Error>> {
+    Ok(RemotePath::parse(&format!("docs:/{name}"))?)
+}
+
+fn set_non_surrogate_reparse_point(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let text = dir.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let escaped = stripped.replace('\'', "''");
     let script = format!(
-        "$fso = New-Object -ComObject Scripting.FileSystemObject; \
-         if (Test-Path -LiteralPath '{escaped}' -PathType Container) {{ \
-             $fso.GetFolder('{escaped}').ShortName \
-         }} else {{ \
-             $fso.GetFile('{escaped}').ShortName \
-         }}"
+        r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class Ma2aOpsReparseHelper {{
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_SHARE_READ = 1;
+    const uint FILE_SHARE_WRITE = 2;
+    const uint FILE_SHARE_DELETE = 4;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr handle, uint code, byte[] inBuf, int inSize, IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    public static void SetNonSurrogate(string path) {{
+        IntPtr h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {{
+            byte[] buf = new byte[24];
+            buf[0] = 0x42;
+            byte[] guid = new Guid("7c2c4c6e-9e6a-4f7c-8a5c-112233445566").ToByteArray();
+            Array.Copy(guid, 0, buf, 8, 16);
+            int returned;
+            if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, buf.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero)) {{
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }}
+        }} finally {{
+            CloseHandle(h);
+        }}
+    }}
+}}
+"@
+[Ma2aOpsReparseHelper]::SetNonSurrogate('{escaped}')
+"#
     );
     let output = Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .output()?;
     if !output.status.success() {
-        return Err(format!("short name query failed: {}", output.status).into());
+        return Err(format!(
+            "set_non_surrogate_reparse_point failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn rp(name: &str) -> Result<RemotePath, Box<dyn std::error::Error>> {
-    Ok(RemotePath::parse(&format!("docs:/{name}"))?)
-}
-
-fn probe_alias(dir: &Path, name: &str, is_dir: bool) -> Result<String, Box<dyn std::error::Error>> {
-    let path = dir.join(name);
-    if is_dir {
-        fs::create_dir(&path)?;
-    } else {
-        fs::write(&path, b"probe")?;
-    }
-    let alias = short_name(&path)?;
-    assert_ne!(alias, name);
-    if is_dir {
-        fs::remove_dir(&path)?;
-    } else {
-        fs::remove_file(&path)?;
-    }
-    Ok(alias)
-}
-
-#[test]
-fn rename_refuses_late_reserved_alias_for_replace_and_no_replace()
--> Result<(), Box<dyn std::error::Error>> {
-    let root = temp_root("rename-late-dest")?;
-    let staging_name = ".ma2a-upload-00112233445566778899aabbccddeeff.part";
-    let alias = probe_alias(&root.0, staging_name, false)?;
-    let staging = root.0.join(staging_name);
-    let src = root.0.join("src.txt");
-
-    for replace in [true, false] {
-        fs::write(&src, b"attacker")?;
-        let hook_staging = staging.clone();
-        let _hook = install(Stage::Rename, &root.0, move || {
-            let _written = fs::write(&hook_staging, b"protected-staging");
-        });
-        let result = rename(&root.0, (&rp("src.txt")?, &rp(&alias)?), replace);
-        assert_eq!(result, Err(ServiceError::InvalidPath), "replace={replace}");
-        assert_eq!(fs::read(&staging)?, b"protected-staging");
-        assert_eq!(fs::read(&src)?, b"attacker");
-        fs::remove_file(&staging)?;
-        fs::remove_file(&src)?;
-    }
-
-    // Cross-directory rename with replace=true bypasses the same-dir check and exercises
-    // `replace_with_mover` against a late reserved destination alias.
-    let dst_dir = root.0.join("dst");
-    fs::create_dir(&dst_dir)?;
-    let cross_alias = probe_alias(&dst_dir, staging_name, false)?;
-    let cross_staging = dst_dir.join(staging_name);
-    fs::write(&src, b"attacker-cross")?;
-    let hook_cross = cross_staging.clone();
-    let _hook = install(Stage::Rename, &dst_dir, move || {
-        let _written = fs::write(&hook_cross, b"protected-cross");
-    });
-    let cross = rename(
-        &root.0,
-        (&rp("src.txt")?, &rp(&format!("dst/{cross_alias}"))?),
-        true,
-    );
-    assert_eq!(cross, Err(ServiceError::InvalidPath));
-    assert_eq!(fs::read(&cross_staging)?, b"protected-cross");
-    assert_eq!(fs::read(&src)?, b"attacker-cross");
-    Ok(())
-}
-
-#[test]
-fn rename_source_alias_swap_does_not_move_staging_file() -> Result<(), Box<dyn std::error::Error>> {
-    let root = temp_root("rename-src-swap")?;
-    let staging_name = ".ma2a-upload-11223344556677889900aabbccddeeff.part";
-    let alias = probe_alias(&root.0, staging_name, false)?;
-    let ordinary = root.0.join(&alias);
-    fs::write(&ordinary, b"ordinary-src")?;
-    let staging = root.0.join(staging_name);
-
-    let hook_staging = staging.clone();
-    let _hook = install(Stage::Rename, &root.0, move || {
-        let _removed = fs::remove_file(&ordinary);
-        let _written = fs::write(&hook_staging, b"protected-staging");
-    });
-
-    let result = rename(&root.0, (&rp(&alias)?, &rp("stolen.txt")?), false);
-    assert_eq!(result, Err(ServiceError::InvalidPath));
-    assert_eq!(fs::read(&staging)?, b"protected-staging");
-    assert_eq!(short_name(&staging)?, alias);
-    assert!(!root.0.join("stolen.txt").exists());
-    Ok(())
-}
-
-#[test]
-fn remove_alias_swap_does_not_delete_staging_file() -> Result<(), Box<dyn std::error::Error>> {
-    let root = temp_root("remove-swap")?;
-    let staging_name = ".ma2a-upload-22334455667788990011aabbccddeeff.part";
-    let alias = probe_alias(&root.0, staging_name, false)?;
-    let ordinary = root.0.join(&alias);
-    fs::write(&ordinary, b"ordinary-victim")?;
-    let staging = root.0.join(staging_name);
-
-    let hook_staging = staging.clone();
-    let _hook = install(Stage::Remove, &root.0, move || {
-        let _removed = fs::remove_file(&ordinary);
-        let _written = fs::write(&hook_staging, b"protected-staging");
-    });
-
-    let result = remove(&root.0, &rp(&alias)?, (false, &Stop::default()));
-    assert_eq!(
-        result,
-        Err(Failure {
-            error: ServiceError::InvalidPath,
-            partial: false,
-        })
-    );
-    assert_eq!(fs::read(&staging)?, b"protected-staging");
-    assert_eq!(short_name(&staging)?, alias);
-    Ok(())
-}
-
-#[test]
-fn mkdir_refuses_late_reserved_alias() -> Result<(), Box<dyn std::error::Error>> {
-    let root = temp_root("mkdir-late")?;
-    let alias = probe_alias(&root.0, ".ma2a-downloads", true)?;
-    let downloads = root.0.join(".ma2a-downloads");
-
-    let hook_downloads = downloads.clone();
-    let _hook = install(Stage::Mkdir, &root.0, move || {
-        let _created = fs::create_dir(&hook_downloads);
-    });
-
-    let result = mkdir(&root.0, &rp(&alias)?, false);
-    assert_eq!(
-        result,
-        Err(Failure {
-            error: ServiceError::InvalidPath,
-            partial: false
-        })
-    );
-    assert!(downloads.is_dir());
     Ok(())
 }
 
@@ -209,5 +115,16 @@ fn rename_replace_replaces_ordinary_file_and_handles_case_rename()
     Ok(())
 }
 
-#[path = "ops_windows_edge_tests.rs"]
-mod edge_tests;
+#[test]
+fn remove_recursive_deletes_top_level_non_surrogate_reparse_dir_as_leaf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = temp_root("top-reparse-remove")?;
+    let reparse = root.0.join("reparse_dir");
+    fs::create_dir(&reparse)?;
+    set_non_surrogate_reparse_point(&reparse)?;
+
+    let result = remove(&root.0, &rp("reparse_dir")?, (true, &Stop::default()));
+    assert_eq!(result, Ok(FilesResult::Done));
+    assert!(!reparse.exists());
+    Ok(())
+}

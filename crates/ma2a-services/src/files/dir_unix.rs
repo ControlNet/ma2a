@@ -143,13 +143,6 @@ impl Directory {
         }
     }
 
-    pub(crate) fn entry_resolved(
-        &self,
-        name: &str,
-    ) -> Result<Option<(Entry, String)>, ServiceError> {
-        Ok(self.entry(name)?.map(|entry| (entry, name.to_owned())))
-    }
-
     /// Visits every child name; names that are not UTF-8 are passed as `None`.
     /// Visits every entry name until `visit` breaks.
     pub(crate) fn for_each_name(

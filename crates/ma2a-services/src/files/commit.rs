@@ -112,10 +112,6 @@ fn create_new(
     }
 }
 
-#[cfg(all(test, windows))]
-#[path = "commit_hooks.rs"]
-pub(super) mod test_hooks;
-
 #[cfg(test)]
 #[path = "commit_tests.rs"]
 mod tests;

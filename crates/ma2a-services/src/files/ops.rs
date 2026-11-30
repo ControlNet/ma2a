@@ -1,6 +1,6 @@
 //! Content-free Files operations, run on a blocking thread.
 
-use std::{collections::BTreeSet, ops::ControlFlow, path::Path};
+use std::{collections::BTreeSet, io::ErrorKind, ops::ControlFlow, path::Path};
 
 use ma2a_core::service::{
     DirEntry, FileKind, FilesResult, MAX_LIST_PAGE, MAX_PATH_COMPONENTS, MAX_REMOTE_PATH_LEN,
@@ -131,21 +131,8 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
     if !parents {
         let (parent, name) = resolve::parent(root, path)?.ok_or(ServiceError::AlreadyExists)?;
         parent.entry(name)?;
-        #[cfg(all(test, windows))]
-        windows_hooks::run(windows_hooks::Stage::Mkdir, parent.path());
-        return match fs_error::map(parent.mkdir(name)) {
-            Ok(()) => Ok(FilesResult::Done),
-            Err(error @ (ServiceError::AlreadyExists | ServiceError::PermissionDenied)) => {
-                let existing = parent.entry(name)?;
-                Err(if existing.is_some() {
-                    ServiceError::AlreadyExists
-                } else {
-                    error
-                }
-                .into())
-            }
-            Err(error) => Err(error.into()),
-        };
+        fs_error::map(parent.mkdir(name))?;
+        return Ok(FilesResult::Done);
     }
     // Validates every component before anything is created.
     resolve::check(path)?;
@@ -159,24 +146,10 @@ pub(crate) fn mkdir(root: &Path, path: &RemotePath, parents: bool) -> Result<Fil
         current
             .entry(component)
             .map_err(|error| fail(error, created))?;
-        #[cfg(all(test, windows))]
-        windows_hooks::run(windows_hooks::Stage::Mkdir, current.path());
-        match fs_error::map(current.mkdir(component)) {
+        match current.mkdir(component) {
             Ok(()) => created = true,
-            Err(ServiceError::AlreadyExists) => {
-                current
-                    .entry(component)
-                    .map_err(|entry_error| fail(entry_error, created))?;
-            }
-            Err(ServiceError::PermissionDenied) => {
-                let existing = current
-                    .entry(component)
-                    .map_err(|entry_error| fail(entry_error, created))?;
-                if existing.is_none() {
-                    return Err(fail(ServiceError::PermissionDenied, created));
-                }
-            }
-            Err(error) => return Err(fail(error, created)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(fail(fs_error::service_error(&error), created)),
         }
         current = current
             .child(component)
@@ -201,23 +174,14 @@ pub(crate) fn rename(
 ) -> Result<FilesResult, ServiceError> {
     let (source, source_name) = entry_parent(root, from)?;
     let (destination, destination_name) = entry_parent(root, to)?;
-    let (_, resolved_source) = source
-        .entry_resolved(source_name)?
-        .ok_or(ServiceError::NotFound)?;
+    source.entry(source_name)?.ok_or(ServiceError::NotFound)?;
     destination.entry(destination_name)?;
-    #[cfg(all(test, windows))]
-    windows_hooks::run(windows_hooks::Stage::Rename, destination.path());
-    #[cfg(unix)]
-    {
-        let to = (&destination, destination_name);
-        if replace {
-            fs_error::map(source.rename(&resolved_source, to))?;
-        } else {
-            source.rename_no_clobber(&resolved_source, to)?;
-        }
+    let to = (&destination, destination_name);
+    if replace {
+        fs_error::map(source.rename(source_name, to))?;
+    } else {
+        source.rename_no_clobber(source_name, to)?;
     }
-    #[cfg(windows)]
-    source.rename_verified((&resolved_source, &destination, destination_name), replace)?;
     Ok(FilesResult::Done)
 }
 
@@ -231,32 +195,18 @@ pub(crate) fn remove(
     (recursive, stop): (bool, &Stop),
 ) -> Result<FilesResult, Failure> {
     let (parent, name) = entry_parent(root, path)?;
-    let (entry, resolved) = parent.entry_resolved(name)?.ok_or(ServiceError::NotFound)?;
-    #[cfg(all(test, windows))]
-    windows_hooks::run(windows_hooks::Stage::Remove, parent.path());
+    let entry = parent.entry(name)?.ok_or(ServiceError::NotFound)?;
     match entry.kind {
         FileKind::Directory if recursive => parent
-            .remove_tree(&resolved, (stop, MAX_PATH_COMPONENTS))
+            .remove_tree(name, (stop, MAX_PATH_COMPONENTS))
             .map_err(partial)?,
-        FileKind::Directory => {
-            #[cfg(unix)]
-            fs_error::map(parent.remove_dir(&resolved))?;
-            #[cfg(windows)]
-            parent.remove_verified_dir(&resolved)?;
-        }
+        FileKind::Directory => fs_error::map(parent.remove_dir(name))?,
         FileKind::File | FileKind::Symlink | FileKind::Other => {
-            #[cfg(unix)]
-            fs_error::map(parent.remove_entry(&resolved))?;
-            #[cfg(windows)]
-            parent.remove_verified_entry(&resolved)?;
+            fs_error::map(parent.remove_entry(name))?;
         }
     }
     Ok(FilesResult::Done)
 }
-
-#[cfg(all(test, windows))]
-#[path = "ops_windows_hooks.rs"]
-mod windows_hooks;
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]

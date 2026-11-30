@@ -10,15 +10,6 @@ use super::{
     remove_if_present, take_held,
 };
 
-#[cfg(windows)]
-#[path = "end_windows.rs"]
-mod windows;
-
-#[cfg(all(test, windows))]
-pub(in crate::client::resume) use windows::publish as windows_publish_for_test;
-#[cfg(all(test, windows))]
-pub(in crate::client::resume) use windows::test_hooks as windows_test_hooks;
-
 impl Partial {
     /// Publishes the verified partial file as the destination and forgets the sidecar.
     ///
@@ -176,10 +167,7 @@ fn publish_blocking(
     // by its identity from here on.
     drop(file);
     before_publish();
-    #[cfg(windows)]
-    let moved = windows::publish((&helpers, &lease), (&part, &name), replace);
-    #[cfg(not(windows))]
-    let moved = publish_non_windows(&helpers, (&part, name), replace);
+    let moved = publish_entry(&helpers, (&part, name), replace);
     let (unlink_error, published_name) = match moved {
         Ok((NoClobber::Moved, published_name)) => (None, published_name),
         Ok((NoClobber::LinkedSourceRemains(error), published_name)) => {
@@ -222,8 +210,7 @@ fn publish_blocking(
     finish_helper_cleanup(helpers, lease, (&sidecar, &staged))
 }
 
-#[cfg(not(windows))]
-fn publish_non_windows(
+fn publish_entry(
     helpers: &super::Helpers,
     (part, name): (&std::ffi::OsStr, std::ffi::OsString),
     replace: bool,

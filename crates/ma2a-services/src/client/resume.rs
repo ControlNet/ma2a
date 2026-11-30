@@ -246,10 +246,6 @@ mod hard_link_tests;
 #[path = "resume/publish_tests.rs"]
 mod publish_tests;
 
-#[cfg(all(test, windows))]
-#[path = "resume/publish_windows_tests.rs"]
-mod publish_windows_tests;
-
 #[cfg(all(test, unix))]
 #[path = "resume/sync_tests.rs"]
 mod sync_tests;

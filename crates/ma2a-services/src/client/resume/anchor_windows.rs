@@ -177,11 +177,6 @@ impl Anchor {
         id_of(&self.pin)
     }
 
-    /// Returns the pinned verbatim path of this directory.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Returns the canonical entry name in this pinned directory when `name` already exists
     /// (collapsing an 8.3 alias or case variant to the stored entry name), or `name` itself.
     pub(super) fn lease_key(&self, name: &OsStr) -> io::Result<OsString> {
