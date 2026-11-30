@@ -14,55 +14,54 @@ impl Actor {
     ) -> Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError> {
         let runtime = RuntimeRelayConfiguration::try_from(configuration.clone())
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
-        let preloaded_tls = load_native_tls(runtime.private_provider()).await?;
-        let clear_published = mode == PrivateRelayApply::Reload
-            || self
-                .private_relay_server
-                .as_ref()
-                .map(PrivateRelayServer::configuration)
-                != runtime.private_provider();
+        let current = self.store.relay_configuration().await?;
+        let private_changed = mode == PrivateRelayApply::Reload
+            || !same_private_configuration(&current, &configuration);
+        let preloaded_tls = if private_changed {
+            load_native_tls(runtime.private_provider()).await?
+        } else {
+            None
+        };
         let revision = self
             .store
             .set_relay_configuration(configuration.clone())
             .await?;
         self.state.revision = self.state.revision.max(revision);
-        if clear_published {
-            self.maintenance.published_relay.clear();
+        if private_changed {
+            let clear_published = mode == PrivateRelayApply::Reload
+                || self
+                    .private_relay_server
+                    .as_ref()
+                    .map(PrivateRelayServer::configuration)
+                    != runtime.private_provider();
+            if clear_published {
+                self.maintenance.published_relay.clear();
+            }
+            self.maintenance.relay_configuration = Some(RelayCompletion::Pending(mode));
+            self.reconcile_desired_relay(runtime, (mode, preloaded_tls))
+                .await
+                .map_err(|error| error.after_commit(revision))?;
+        } else {
+            if self.private_relay_server.is_some()
+                && self.maintenance.relay_configuration.is_none()
+                && let Err(error) = self.refresh_local_relay_publication().await
+            {
+                if error.is_deferred_publication() {
+                    Self::absorb_background("relay configuration publication", Err(error))
+                        .map_err(|err| err.after_commit(revision))?;
+                } else {
+                    return Err(error.after_commit(revision));
+                }
+            }
+            self.refresh_relay_candidates()
+                .await
+                .map_err(|error| error.after_commit(revision))?;
+            let _receiver_count =
+                self.events
+                    .send(crate::state::RuntimeEvent::memberships_changed(
+                        self.state.revision,
+                    ));
         }
-        self.maintenance.relay_configuration = Some(RelayCompletion::Pending(mode));
-        self.reconcile_desired_relay(runtime, (mode, preloaded_tls))
-            .await
-            .map_err(|error| error.after_commit(revision))?;
-        Ok(ma2a_store::Committed::new(
-            revision,
-            self.relay_status_for(configuration, revision)
-                .map_err(|error| error.after_commit(revision))?,
-        ))
-    }
-
-    pub(super) async fn set_public_relay_configuration(
-        &mut self,
-        enabled: bool,
-        urls: Vec<String>,
-    ) -> Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError> {
-        let mut configuration = self.store.relay_configuration().await?;
-        configuration.public_fallback_enabled = enabled;
-        configuration.public_relay_urls = urls;
-        RuntimeRelayConfiguration::try_from(configuration.clone())
-            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
-        let revision = self
-            .store
-            .set_relay_configuration(configuration.clone())
-            .await?;
-        self.state.revision = self.state.revision.max(revision);
-        self.refresh_relay_candidates()
-            .await
-            .map_err(|error| error.after_commit(revision))?;
-        let _receiver_count = self
-            .events
-            .send(crate::state::RuntimeEvent::memberships_changed(
-                self.state.revision,
-            ));
         Ok(ma2a_store::Committed::new(
             revision,
             self.relay_status_for(configuration, revision)
@@ -156,6 +155,17 @@ impl Actor {
         }
         Ok(())
     }
+}
+
+fn same_private_configuration(
+    left: &ma2a_store::RelayConfiguration,
+    right: &ma2a_store::RelayConfiguration,
+) -> bool {
+    left.private_provider_enabled == right.private_provider_enabled
+        && left.listener_address == right.listener_address
+        && left.private_relay_url == right.private_relay_url
+        && left.served_spaces == right.served_spaces
+        && left.transport == right.transport
 }
 
 async fn load_native_tls(

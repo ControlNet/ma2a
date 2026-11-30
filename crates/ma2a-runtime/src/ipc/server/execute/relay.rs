@@ -101,9 +101,12 @@ pub(super) async fn public_configure(
         served_spaces: Vec::new(),
         transport: None,
     })?;
+    let mut configuration = current(context).await?;
+    configuration.public_fallback_enabled = true;
+    configuration.public_relay_urls = vec![url.to_owned()];
     let committed = context
         .handle
-        .set_public_relay_configuration(true, vec![url.to_owned()])
+        .set_relay_configuration_committed(configuration)
         .await
         .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_configured(after_commit(
@@ -114,9 +117,12 @@ pub(super) async fn public_configure(
 }
 
 pub(super) async fn public_disable(context: &ConnectionContext) -> Result<CommandResult, ApiError> {
+    let mut configuration = current(context).await?;
+    configuration.public_fallback_enabled = false;
+    configuration.public_relay_urls.clear();
     let committed = context
         .handle
-        .set_public_relay_configuration(false, Vec::new())
+        .set_relay_configuration_committed(configuration)
         .await
         .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_status(after_commit(
@@ -134,13 +140,7 @@ pub(super) async fn public_status(
         .relay_status()
         .await
         .map_err(|_| ProtocolError::INTERNAL)?;
-    PublicRelayView::new(
-        status.configuration.public_fallback_enabled,
-        status.configuration.public_relay_urls.first().cloned(),
-        status.public_relay_online,
-    )
-    .map(|view| CommandResult::public_relay_status(view).at_revision(status.revision))
-    .map_err(|_| ProtocolError::INTERNAL)
+    Ok(CommandResult::public_relay_status(public_view(&status)?).at_revision(status.revision))
 }
 
 fn private_view(
