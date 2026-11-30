@@ -29,12 +29,11 @@ pub(super) async fn grant(
         .await
         .map_err(|error| super::space::authority_error(&error))?
         .map_err(|refusal| match refusal {
-            GrantRefusal::NotFound => ApiError::new(ProtocolError::NOT_FOUND).without_effects(),
+            GrantRefusal::NotFound => ApiError::new(ProtocolError::NOT_FOUND),
             GrantRefusal::NotOwner => ApiError::with_remediation(
                 ProtocolError::UNAUTHORIZED,
                 "only the Space owner can change member grants",
-            )
-            .without_effects(),
+            ),
         })?;
     let capabilities = granted.member.capabilities();
     let view = SpaceMemberView::new(
@@ -60,25 +59,22 @@ pub(super) async fn expose(
         .handle
         .service_exposures()
         .await
-        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE).without_effects())?;
-    // Every exposure kept beside this one; the one it replaces, if any, is left out. Nothing
-    // is committed yet, so a view that cannot be built refuses the request without effect.
+        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE))?;
+    // Every exposure kept beside this one; the one it replaces, if any, is left out.
     let mut views = existing
         .value()
         .iter()
         .filter(|record| !(record.space_id == space_id && same_exposure(&record.exposure, spec)))
         .map(|record| exposure_view(record.space_id, &record.exposure))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ApiError::without_effects)?;
+        .collect::<Result<Vec<_>, _>>()?;
     if views.len() >= MAX_EXPOSURES {
         return Err(ApiError::with_remediation(
             ProtocolError::INVALID_INPUT,
             "at most 256 exposures; remove one first",
-        )
-        .without_effects());
+        ));
     }
     // A canonical path can be longer than the one requested, as a Windows `\\?\` prefix is.
-    views.push(exposure_view(space_id, &exposure).map_err(ApiError::without_effects)?);
+    views.push(exposure_view(space_id, &exposure)?);
     super::exposure_bound::ensure_listable(views)?;
     let committed = context
         .handle
@@ -86,12 +82,11 @@ pub(super) async fn expose(
         .await
         .map_err(|error| runtime_error(&error))?
         .map_err(|error| match error {
-            StoreError::SpaceNotFound => ApiError::new(ProtocolError::NOT_FOUND).without_effects(),
+            StoreError::SpaceNotFound => ApiError::new(ProtocolError::NOT_FOUND),
             StoreError::Protocol(ProtocolError::CONFLICT) => ApiError::with_remediation(
                 ProtocolError::CONFLICT,
                 "this root name already names a different directory",
-            )
-            .without_effects(),
+            ),
             _ => ApiError::new(ProtocolError::INTERNAL),
         })?;
     let view = exposure_view(space_id, &exposure)
@@ -110,12 +105,12 @@ pub(super) async fn unexpose(
         .handle
         .service_exposures()
         .await
-        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE).without_effects())?;
+        .map_err(|_| ApiError::new(ProtocolError::UNAVAILABLE))?;
     let record = existing
         .into_value()
         .into_iter()
         .find(|record| record.space_id == space_id && same_exposure(&record.exposure, spec))
-        .ok_or_else(|| ApiError::new(ProtocolError::NOT_FOUND).without_effects())?;
+        .ok_or_else(|| ApiError::new(ProtocolError::NOT_FOUND))?;
     let committed = context
         .handle
         .unexpose_service(space_id, record.exposure.clone())
@@ -186,7 +181,7 @@ fn record_view(record: &OperationRecord) -> OperationRecordView {
 /// Resolves a requested exposure; an exported root must be an existing absolute directory
 /// and is stored canonicalized, so one root name always names exactly one directory.
 async fn local_exposure(spec: &ExposureSpec) -> Result<LocalExposure, ApiError> {
-    let refused = || ApiError::invalid_input().without_effects();
+    let refused = ApiError::invalid_input;
     Ok(match spec {
         ExposureSpec::FilesRoot {
             root,
@@ -197,15 +192,13 @@ async fn local_exposure(spec: &ExposureSpec) -> Result<LocalExposure, ApiError> 
                 return Err(ApiError::with_remediation(
                     ProtocolError::INVALID_INPUT,
                     "an exported root must be an absolute directory path",
-                )
-                .without_effects());
+                ));
             }
             let canonical = tokio::fs::canonicalize(path).await.map_err(|_| {
                 ApiError::with_remediation(
                     ProtocolError::NOT_FOUND,
                     "the directory to export does not exist",
                 )
-                .without_effects()
             })?;
             let metadata = tokio::fs::metadata(&canonical)
                 .await
@@ -264,9 +257,11 @@ fn exposure_view(
     })
 }
 
-fn runtime_error(error: &crate::RuntimeError) -> ApiError {
+const fn runtime_error(error: &crate::RuntimeError) -> ApiError {
     let api = ApiError::new(ProtocolError::INTERNAL);
-    error
-        .committed_revision()
-        .map_or(api, |revision| api.after_commit(revision))
+    match error.committed_revision() {
+        Some(revision) => api.after_commit(revision),
+        None if error.is_channel() => api.indeterminate(),
+        None => api,
+    }
 }

@@ -154,8 +154,8 @@ impl ApiError {
         self
     }
 
-    pub(crate) const fn without_effects(mut self) -> Self {
-        self.effect = MutationEffect::NotStarted;
+    pub(crate) const fn indeterminate(mut self) -> Self {
+        self.effect = MutationEffect::Indeterminate;
         self
     }
 
@@ -171,7 +171,7 @@ impl ApiError {
     pub(crate) const fn new(code: ProtocolError) -> Self {
         Self {
             code,
-            effect: MutationEffect::Indeterminate,
+            effect: MutationEffect::NotStarted,
             remediation: None,
         }
     }
@@ -180,7 +180,7 @@ impl ApiError {
     pub(crate) const fn with_remediation(code: ProtocolError, remediation: &'static str) -> Self {
         Self {
             code,
-            effect: MutationEffect::Indeterminate,
+            effect: MutationEffect::NotStarted,
             remediation: Some(remediation),
         }
     }

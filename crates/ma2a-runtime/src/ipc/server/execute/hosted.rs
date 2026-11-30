@@ -18,7 +18,6 @@ pub(super) async fn execute(
             ProtocolError::UNAVAILABLE,
             "this Runtime does not host services",
         )
-        .without_effects()
     })?;
     // Each answer carries the revision of its own commit, never a later one.
     let (result, revision) = match command {
@@ -60,18 +59,16 @@ pub(super) async fn execute(
 /// Maps a hosted-service refusal onto the local API error set.
 const fn refusal(error: ServiceError) -> ApiError {
     match error {
-        ServiceError::UnknownService => ApiError::new(ProtocolError::NOT_FOUND).without_effects(),
+        ServiceError::UnknownService => ApiError::new(ProtocolError::NOT_FOUND),
         ServiceError::Conflict => ApiError::with_remediation(
             ProtocolError::CONFLICT,
             "the service is started; stop it first",
-        )
-        .without_effects(),
+        ),
         ServiceError::ConcurrencyExceeded => ApiError::with_remediation(
             ProtocolError::UNAVAILABLE,
             "at most 64 services may be registered; unregister one first",
-        )
-        .without_effects(),
-        ServiceError::InvalidInput => ApiError::invalid_input().without_effects(),
+        ),
+        ServiceError::InvalidInput => ApiError::invalid_input(),
         _ => ApiError::new(ProtocolError::UNAVAILABLE),
     }
 }

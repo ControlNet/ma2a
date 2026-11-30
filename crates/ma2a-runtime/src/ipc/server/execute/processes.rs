@@ -27,7 +27,6 @@ pub(super) async fn execute(
             ProtocolError::UNAVAILABLE,
             "this Runtime does not host Processes",
         )
-        .without_effects()
     })?;
     match *command {
         ProcessCommand::List(after) => list(manager, after).await,
@@ -44,7 +43,7 @@ pub(super) async fn execute(
             let terminated = manager
                 .terminate((None, id), (grace_ms, ProcessReason::Requested))
                 .await
-                .map_err(refusal)?;
+                .map_err(terminate_refusal)?;
             let revision = terminated.revision();
             let view = ProcessView::new(terminated.into_value());
             Ok(CommandResult::process_terminated(view).at_revision(revision))
@@ -82,17 +81,25 @@ async fn list(
 /// Maps a Process refusal onto the local API error set.
 const fn refusal(error: ServiceError) -> ApiError {
     match error {
-        ServiceError::UnknownProcess => ApiError::new(ProtocolError::NOT_FOUND).without_effects(),
+        ServiceError::UnknownProcess => ApiError::new(ProtocolError::NOT_FOUND),
         ServiceError::ProcessActive => ApiError::with_remediation(
             ProtocolError::CONFLICT,
             "the Process has not ended; terminate it first",
-        )
-        .without_effects(),
+        ),
         ServiceError::NotRunning => ApiError::with_remediation(
             ProtocolError::CONFLICT,
             "the Process never started; it is concluded when the Runtime reconciles it",
-        )
-        .without_effects(),
+        ),
         _ => ApiError::new(ProtocolError::UNAVAILABLE),
+    }
+}
+
+/// Termination reaches an external supervisor, so inconclusive failures remain indeterminate.
+const fn terminate_refusal(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::UnknownProcess | ServiceError::ProcessActive | ServiceError::NotRunning => {
+            refusal(error)
+        }
+        _ => ApiError::new(ProtocolError::UNAVAILABLE).indeterminate(),
     }
 }

@@ -32,7 +32,6 @@ pub(super) async fn execute(
             ProtocolError::UNAVAILABLE,
             "this Runtime does not host Agents",
         )
-        .without_effects()
     })?;
     // Every mutation is answered at the revision of its own commit, never a later one.
     let (result, revision) = match command {
@@ -44,7 +43,10 @@ pub(super) async fn execute(
                     .at_revision(revision),
             );
         }
-        AgentCommand::Undefine(_, agent) => return undefine(manager, agent).await,
+        AgentCommand::Undefine(_, agent) => {
+            let revision = manager.undefine(agent).await.map_err(active)?;
+            return Ok(CommandResult::agent_undefined(agent.as_str()).at_revision(revision));
+        }
         AgentCommand::Start(_, agent) => switch(manager, (agent, true)).await?,
         AgentCommand::Stop(_, agent) => switch(manager, (agent, false)).await?,
         AgentCommand::List(after) => return list(manager, after.as_ref()).await,
@@ -117,33 +119,19 @@ pub(super) async fn execute(
     Ok(result.at_revision(revision))
 }
 
-/// Undefines a stopped Agent while releasing pre-commit refusals with no side effect.
-async fn undefine(manager: &AgentManager, agent: &AgentId) -> Result<CommandResult, ApiError> {
-    let revision = manager
-        .undefine_checked(agent)
-        .await
-        .map_err(|(error, indeterminate)| {
-            let api = active(error);
-            if indeterminate {
-                api
-            } else {
-                api.without_effects()
-            }
-        })?;
-    Ok(CommandResult::agent_undefined(agent.as_str()).at_revision(revision))
-}
-
 /// Starts or stops an Agent, and answers its view at the revision of that commit.
 async fn switch(
     manager: &AgentManager,
     (agent, start): (&AgentId, bool),
 ) -> Result<(CommandResult, u64), ApiError> {
     let ((record, live), revision) = if start {
-        manager.start(agent).await.map_err(refusal)?
+        manager.start(agent).await.map_err(outside_refusal)?
     } else {
         manager.stop(agent).await.map_err(|(error, committed)| {
-            let api = refusal(error);
-            committed.map_or(api, |revision| api.after_commit(revision))
+            committed.map_or_else(
+                || outside_refusal(error),
+                |revision| refusal(error).after_commit(revision),
+            )
         })?
     };
     let view = AgentView::new(record, live);
@@ -175,9 +163,16 @@ const fn active(error: ServiceError) -> ApiError {
         ServiceError::Conflict => ApiError::with_remediation(
             ProtocolError::CONFLICT,
             "the Agent is started; stop it first",
-        )
-        .without_effects(),
+        ),
         other => refusal(other),
+    }
+}
+
+/// Starting or stopping an Agent drives external Processes, so unknown errors stay indeterminate.
+const fn outside_refusal(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::UnknownAgent => ApiError::new(ProtocolError::NOT_FOUND),
+        other => refusal(other).indeterminate(),
     }
 }
 
@@ -185,23 +180,20 @@ const fn active(error: ServiceError) -> ApiError {
 const fn refusal(error: ServiceError) -> ApiError {
     match error {
         ServiceError::UnknownAgent | ServiceError::UnknownTask | ServiceError::UnknownArtifact => {
-            ApiError::new(ProtocolError::NOT_FOUND).without_effects()
+            ApiError::new(ProtocolError::NOT_FOUND)
         }
         ServiceError::AgentUnavailable => {
             ApiError::with_remediation(ProtocolError::CONFLICT, AGENT_UNAVAILABLE_REMEDIATION)
-                .without_effects()
         }
         ServiceError::TaskEnded => {
             ApiError::with_remediation(ProtocolError::CONFLICT, TASK_ENDED_REMEDIATION)
-                .without_effects()
         }
-        ServiceError::Conflict => ApiError::new(ProtocolError::CONFLICT).without_effects(),
+        ServiceError::Conflict => ApiError::new(ProtocolError::CONFLICT),
         ServiceError::ConcurrencyExceeded => ApiError::with_remediation(
             ProtocolError::UNAVAILABLE,
             "a task bound is reached; retry once tasks end",
-        )
-        .without_effects(),
-        ServiceError::InvalidInput => ApiError::invalid_input().without_effects(),
+        ),
+        ServiceError::InvalidInput => ApiError::invalid_input(),
         ServiceError::Internal => ApiError::new(ProtocolError::INTERNAL),
         _ => ApiError::new(ProtocolError::UNAVAILABLE),
     }

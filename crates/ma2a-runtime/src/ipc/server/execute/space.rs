@@ -19,10 +19,9 @@ pub(super) async fn create(
         .create_owned_space_committed(name.to_owned())
         .await
         .map_err(|error| committed_runtime_error(&error))?;
-    Ok(
-        CommandResult::space_created(committed_space(committed.chain())?)
-            .at_revision(committed.revision()),
-    )
+    let space = committed_space(committed.chain())
+        .map_err(|error| ApiError::new(error).after_commit(committed.revision()))?;
+    Ok(CommandResult::space_created(space).at_revision(committed.revision()))
 }
 
 fn committed_space(chain: &ma2a_core::SpaceChain) -> Result<crate::api::SpaceView, ProtocolError> {
@@ -83,15 +82,15 @@ pub(super) async fn leave(
         .handle
         .snapshot()
         .await
-        .map_err(|_| without_effects(ProtocolError::UNAVAILABLE))?;
+        .map_err(|_| ProtocolError::UNAVAILABLE)?;
     let space = snapshot
         .spaces()
         .iter()
         .find(|space| space.id() == space_id)
         .cloned()
-        .ok_or_else(|| without_effects(ProtocolError::NOT_FOUND))?;
+        .ok_or(ProtocolError::NOT_FOUND)?;
     let identity = crate::api::SpaceIdentityView::new(space.space_id(), space.name())
-        .map_err(|_| without_effects(ProtocolError::INTERNAL))?;
+        .map_err(|_| ProtocolError::INTERNAL)?;
     #[cfg(test)]
     crate::departure_actor::leave_test_hook::pause(space_id).await;
     let revision = context
@@ -109,32 +108,34 @@ pub(super) async fn leave(
 
 fn departure_api_error(error: &crate::SpaceDepartureError) -> ApiError {
     let code = error.code();
-    let api = if code == SpaceDepartureErrorCode::OWNER_CANNOT_LEAVE {
-        ApiError::with_remediation(
+    if code == SpaceDepartureErrorCode::OWNER_CANNOT_LEAVE {
+        return ApiError::with_remediation(
             ProtocolError::UNAUTHORIZED,
             "Space owner cannot leave its own Space",
-        )
-        .without_effects()
-    } else if code == SpaceDepartureErrorCode::NOT_A_MEMBER {
+        );
+    }
+    if code == SpaceDepartureErrorCode::IN_FLIGHT {
+        return ApiError::new(ProtocolError::CONFLICT);
+    }
+    if code == SpaceDepartureErrorCode::BUSY {
+        return ApiError::new(ProtocolError::UNAVAILABLE);
+    }
+    let api = if code == SpaceDepartureErrorCode::NOT_A_MEMBER {
         ApiError::new(ProtocolError::NOT_FOUND)
     } else if code == SpaceDepartureErrorCode::UNREACHABLE {
         ApiError::with_remediation(
             ProtocolError::UNAVAILABLE,
             "departure exchange did not complete; authority outcome is unknown",
         )
-    } else if code == SpaceDepartureErrorCode::IN_FLIGHT {
-        ApiError::new(ProtocolError::CONFLICT).without_effects()
-    } else if code == SpaceDepartureErrorCode::BUSY {
-        ApiError::new(ProtocolError::UNAVAILABLE).without_effects()
     } else if code == SpaceDepartureErrorCode::REJECTED {
         ApiError::new(ProtocolError::CONFLICT)
     } else {
         ApiError::new(ProtocolError::INTERNAL)
     };
     if error.is_no_effect() {
-        api.without_effects()
-    } else {
         api
+    } else {
+        api.indeterminate()
     }
 }
 
@@ -143,14 +144,15 @@ pub(super) async fn redeem(
     request_id: RequestId,
     invitation: &str,
 ) -> Result<CommandResult, ApiError> {
-    let ticket = SignedInviteTicket::decode_string(invitation.trim()).map_err(|_| not_run())?;
+    let ticket = SignedInviteTicket::decode_string(invitation.trim())
+        .map_err(|_| ApiError::invalid_input())?;
     // The joining member is labelled by its own Endpoint identity, never by the
     // Space it is joining and never by a placeholder standing in for a person.
     let local = context
         .handle
         .status()
         .await
-        .map_err(|_| without_effects(ProtocolError::UNAVAILABLE))?
+        .map_err(|_| ProtocolError::UNAVAILABLE)?
         .endpoint_id();
     let committed = context
         .handle
@@ -166,7 +168,7 @@ pub(super) async fn redeem(
             error.committed_revision().map_or_else(
                 || {
                     if error.is_no_effect() {
-                        api.without_effects()
+                        api
                     } else {
                         api.retryable_remote()
                     }
@@ -174,10 +176,9 @@ pub(super) async fn redeem(
                 |revision| api.after_commit(revision),
             )
         })?;
-    Ok(
-        CommandResult::space_redeemed(committed_space(committed.chain())?)
-            .at_revision(committed.revision()),
-    )
+    let space = committed_space(committed.chain())
+        .map_err(|error| ApiError::new(error).after_commit(committed.revision()))?;
+    Ok(CommandResult::space_redeemed(space).at_revision(committed.revision()))
 }
 
 pub(super) async fn revoke(
@@ -197,15 +198,13 @@ pub(super) async fn revoke(
                     ProtocolError::UNAUTHORIZED,
                     "Space owner cannot be removed in Phase 1",
                 )
-                .without_effects()
             } else {
                 authority_error(&error)
             }
         })?;
-    Ok(
-        CommandResult::space_revoked(committed_space(&removed.chain)?)
-            .at_revision(removed.revision),
-    )
+    let space = committed_space(&removed.chain)
+        .map_err(|error| ApiError::new(error).after_commit(removed.revision))?;
+    Ok(CommandResult::space_revoked(space).at_revision(removed.revision))
 }
 
 fn enrollment_protocol_error(error: &crate::EnrollmentError) -> ProtocolError {
@@ -230,34 +229,24 @@ fn enrollment_protocol_error(error: &crate::EnrollmentError) -> ProtocolError {
     }
 }
 
-/// A refusal made before the request handed anything to the Runtime, so it had no effect.
-const fn without_effects(error: ProtocolError) -> ApiError {
-    ApiError::new(error).without_effects()
-}
-
-/// Invalid input found before the request ran.
-const fn not_run() -> ApiError {
-    ApiError::invalid_input().without_effects()
-}
-
-/// Maps a failure of a change signed with a Space's authority. What the Store refused before
-/// writing anything has no effect: a Space or member it does not hold, a Space this Runtime
-/// does not own, or a bound the change would pass.
-pub(super) fn authority_error(error: &crate::RuntimeError) -> ApiError {
+/// Maps a failure of a change signed with a Space's authority.
+pub(super) const fn authority_error(error: &crate::RuntimeError) -> ApiError {
     if error.is_space_not_found() {
-        without_effects(ProtocolError::NOT_FOUND)
+        ApiError::new(ProtocolError::NOT_FOUND)
     } else if error.is_not_space_owner() {
-        without_effects(ProtocolError::UNAUTHORIZED)
+        ApiError::new(ProtocolError::UNAUTHORIZED)
     } else if error.is_request_refusal() {
-        without_effects(ProtocolError::CONFLICT)
+        ApiError::new(ProtocolError::CONFLICT)
     } else {
         committed_runtime_error(error)
     }
 }
 
-fn committed_runtime_error(error: &crate::RuntimeError) -> ApiError {
+const fn committed_runtime_error(error: &crate::RuntimeError) -> ApiError {
     let api = ApiError::new(ProtocolError::INTERNAL);
-    error
-        .committed_revision()
-        .map_or(api, |revision| api.after_commit(revision))
+    match error.committed_revision() {
+        Some(revision) => api.after_commit(revision),
+        None if error.is_channel() => api.indeterminate(),
+        None => api,
+    }
 }

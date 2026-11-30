@@ -36,16 +36,9 @@ impl RuntimeErrorCode {
     pub const IDENTITY_MISMATCH: Self = Self(ErrorCodeKind::IdentityMismatch);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MutationEffect {
-    Unknown,
-    None,
-    Committed(u64),
-}
-
 /// Runtime lifecycle failure with redacted secret handling.
 #[derive(Debug)]
-pub struct RuntimeError(RuntimeErrorKind, MutationEffect);
+pub struct RuntimeError(RuntimeErrorKind, Option<u64>);
 
 #[derive(Debug)]
 pub(crate) enum RuntimeErrorKind {
@@ -71,27 +64,17 @@ pub(crate) enum RuntimeErrorKind {
 
 impl RuntimeError {
     pub(crate) const fn new(kind: RuntimeErrorKind) -> Self {
-        Self(kind, MutationEffect::Unknown)
+        Self(kind, None)
     }
 
     pub(crate) const fn after_commit(mut self, revision: u64) -> Self {
-        self.1 = MutationEffect::Committed(revision);
-        self
-    }
-
-    pub(crate) const fn without_effects(mut self) -> Self {
-        if matches!(self.1, MutationEffect::Unknown) {
-            self.1 = MutationEffect::None;
-        }
+        self.1 = Some(revision);
         self
     }
 
     /// Returns the durable revision when the mutation committed before completion failed.
     pub const fn committed_revision(&self) -> Option<u64> {
-        match self.1 {
-            MutationEffect::Committed(revision) => Some(revision),
-            MutationEffect::Unknown | MutationEffect::None => None,
-        }
+        self.1
     }
 
     /// Background maintenance retries only recognized temporary operational failures.
@@ -161,16 +144,19 @@ impl RuntimeError {
         matches!(self.0, RuntimeErrorKind::ControlNotDialed)
     }
 
-    /// Pre-commit validation or read failed before any relay configuration commit.
-    pub(crate) const fn is_without_effects(&self) -> bool {
-        matches!(
-            (&self.0, self.1),
-            (_, MutationEffect::None)
-                | (
-                    RuntimeErrorKind::PrivateRelay(PrivateRelayServerError::Tls(_)),
-                    MutationEffect::Unknown
-                )
-        )
+    /// The actor or store channel closed before answering, so outcome is unknown.
+    pub(crate) const fn is_channel(&self) -> bool {
+        matches!(self.0, RuntimeErrorKind::Channel)
+    }
+
+    /// Pre-commit native TLS loading or relay configuration validation failed before any commit.
+    pub(crate) const fn is_pre_commit_relay(&self) -> bool {
+        self.1.is_none()
+            && matches!(
+                self.0,
+                RuntimeErrorKind::Control
+                    | RuntimeErrorKind::PrivateRelay(PrivateRelayServerError::Tls(_))
+            )
     }
 
     /// Returns a stable non-secret error classification.

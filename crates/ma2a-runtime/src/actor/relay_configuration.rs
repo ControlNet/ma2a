@@ -16,7 +16,7 @@ impl Actor {
         (mode, preloaded_tls): (PrivateRelayApply, Option<ma2a_net::LoadedRelayTls>),
     ) -> Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError> {
         let runtime = RuntimeRelayConfiguration::try_from(configuration.clone())
-            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control).without_effects())?;
+            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
         let clear_published = mode == PrivateRelayApply::Reload
             || self
                 .private_relay_server
@@ -52,15 +52,11 @@ impl Actor {
         enabled: bool,
         urls: Vec<String>,
     ) -> Result<ma2a_store::Committed<super::RelayRuntimeStatus>, RuntimeError> {
-        let mut configuration = self
-            .store
-            .relay_configuration()
-            .await
-            .map_err(RuntimeError::without_effects)?;
+        let mut configuration = self.store.relay_configuration().await?;
         configuration.public_fallback_enabled = enabled;
         configuration.public_relay_urls = urls;
         RuntimeRelayConfiguration::try_from(configuration.clone())
-            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control).without_effects())?;
+            .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
         let revision = self
             .store
             .set_relay_configuration(configuration.clone())

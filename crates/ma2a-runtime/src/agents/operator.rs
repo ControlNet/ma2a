@@ -99,35 +99,22 @@ impl AgentManager {
     }
 
     /// Removes a stopped Agent's definition; the revision of the commit.
-    #[cfg(test)]
     pub(crate) async fn undefine(&self, agent: &AgentId) -> Result<u64, ServiceError> {
-        self.undefine_checked(agent)
-            .await
-            .map_err(|(error, _)| error)
-    }
-
-    /// Removes a stopped Agent's definition, marking pre-commit refusals with no side effect
-    /// as `false` and an indeterminate Store commit failure as `true`.
-    pub(crate) async fn undefine_checked(
-        &self,
-        agent: &AgentId,
-    ) -> Result<u64, (ServiceError, bool)> {
         let _lifecycle = self.lock_lifecycle(agent).await;
-        if let Some(record) = self.agent(agent).await.map_err(|error| (error, false))?
+        if let Some(record) = self.agent(agent).await?
             && !record.enabled
             && !self.previous_process_ended(&record).await
         {
-            return Err((ServiceError::Unavailable, false));
+            return Err(ServiceError::Unavailable);
         }
         let id = agent.clone();
         let (undefined, revision) = self
             .commit_at(move |repository| repository.undefine_agent(&id))
-            .await
-            .map_err(|error| (error, true))?;
+            .await?;
         match undefined {
             AgentDefine::Defined(..) => Ok(revision),
-            AgentDefine::Active => Err((ServiceError::Conflict, false)),
-            AgentDefine::Missing => Err((ServiceError::UnknownAgent, false)),
+            AgentDefine::Active => Err(ServiceError::Conflict),
+            AgentDefine::Missing => Err(ServiceError::UnknownAgent),
         }
     }
 

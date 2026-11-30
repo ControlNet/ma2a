@@ -11,7 +11,9 @@ pub(super) async fn private_configure(
     context: &ConnectionContext,
     command: &crate::api::Command,
 ) -> Result<CommandResult, ApiError> {
-    let requested = command.private_relay_configuration().ok_or_else(not_run)?;
+    let requested = command
+        .private_relay_configuration()
+        .ok_or_else(ApiError::invalid_input)?;
     let mut configuration = current(context).await?;
     configuration.private_provider_enabled = true;
     configuration.listener_address = Some(requested.listen.as_str().to_owned());
@@ -24,19 +26,19 @@ pub(super) async fn private_configure(
             certificate_path: requested
                 .certificate_path
                 .as_ref()
-                .ok_or_else(not_run)?
+                .ok_or_else(ApiError::invalid_input)?
                 .as_str()
                 .to_owned(),
             private_key_path: requested
                 .private_key_path
                 .as_ref()
-                .ok_or_else(not_run)?
+                .ok_or_else(ApiError::invalid_input)?
                 .as_str()
                 .to_owned(),
         },
         crate::api::PrivateRelayMode::ExternalTermination => {
             if requested.certificate_path.is_some() || requested.private_key_path.is_some() {
-                return Err(not_run());
+                return Err(ApiError::invalid_input());
             }
             RelayTransportConfiguration::ExternalTlsTermination
         }
@@ -46,7 +48,7 @@ pub(super) async fn private_configure(
         .handle
         .reconfigure_private_relay(configuration.clone())
         .await
-        .map_err(|error| relay_error(&error))?;
+        .map_err(|error| relay_error(&error, true))?;
     Ok(CommandResult::private_relay_configured(after_commit(
         private_view(committed.value()),
         &committed,
@@ -67,7 +69,7 @@ pub(super) async fn private_disable(
         .handle
         .set_relay_configuration_committed(configuration.clone())
         .await
-        .map_err(|error| relay_error(&error))?;
+        .map_err(|error| relay_error(&error, true))?;
     Ok(CommandResult::private_relay_status(after_commit(
         private_view(committed.value()),
         &committed,
@@ -103,7 +105,7 @@ pub(super) async fn public_configure(
         .handle
         .set_public_relay_configuration(true, vec![url.to_owned()])
         .await
-        .map_err(|error| relay_error(&error))?;
+        .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_configured(after_commit(
         public_view(committed.value()),
         &committed,
@@ -116,7 +118,7 @@ pub(super) async fn public_disable(context: &ConnectionContext) -> Result<Comman
         .handle
         .set_public_relay_configuration(false, Vec::new())
         .await
-        .map_err(|error| relay_error(&error))?;
+        .map_err(|error| relay_error(&error, false))?;
     Ok(CommandResult::public_relay_status(after_commit(
         public_view(committed.value()),
         &committed,
@@ -186,7 +188,7 @@ fn relay_host(address: SocketAddr) -> String {
 fn refuse_unusable(configuration: &RelayConfiguration) -> Result<(), ApiError> {
     ma2a_net::RuntimeRelayConfiguration::try_from(configuration.clone())
         .map(drop)
-        .map_err(|_| not_run())
+        .map_err(|_| ApiError::invalid_input())
 }
 
 /// The stored configuration a change starts from, read before anything runs.
@@ -195,12 +197,7 @@ async fn current(context: &ConnectionContext) -> Result<RelayConfiguration, ApiE
         .handle
         .relay_configuration()
         .await
-        .map_err(|_| ApiError::new(ProtocolError::INTERNAL).without_effects())
-}
-
-/// Invalid input found before the request ran.
-const fn not_run() -> ApiError {
-    ApiError::invalid_input().without_effects()
+        .map_err(|_| ApiError::new(ProtocolError::INTERNAL))
 }
 
 /// A view that fails after its configuration committed still reports that commit.
@@ -211,11 +208,12 @@ fn after_commit<T, V>(
     view.map_err(|error| ApiError::from(error).after_commit(committed.revision()))
 }
 
-const fn relay_error(error: &crate::RuntimeError) -> ApiError {
+const fn relay_error(error: &crate::RuntimeError, outside_effect: bool) -> ApiError {
     let api = ApiError::new(ProtocolError::INTERNAL);
     match error.committed_revision() {
         Some(revision) => api.after_commit(revision),
-        None if error.is_without_effects() => api.without_effects(),
+        None if outside_effect && !error.is_pre_commit_relay() => api.indeterminate(),
+        None if !outside_effect && error.is_channel() => api.indeterminate(),
         None => api,
     }
 }

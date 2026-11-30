@@ -41,15 +41,14 @@ pub(super) async fn control_sync_trigger(
         .await
         .map_err(|error| {
             if error.is_control_not_dialed() {
-                ApiError::new(ProtocolError::UNAVAILABLE).without_effects()
-            } else {
                 ApiError::new(ProtocolError::UNAVAILABLE)
+            } else {
+                ApiError::new(ProtocolError::UNAVAILABLE).indeterminate()
             }
         })?;
-    Ok(CommandResult::control_sync_triggered(
-        ControlSyncView::new(vec![peer]).map_err(|_| ProtocolError::INTERNAL)?,
-    )
-    .at_revision(revision))
+    let view = ControlSyncView::new(vec![peer])
+        .map_err(|_| ApiError::new(ProtocolError::INTERNAL).after_commit(revision))?;
+    Ok(CommandResult::control_sync_triggered(view).at_revision(revision))
 }
 
 pub(super) async fn echo(
@@ -64,21 +63,20 @@ pub(super) async fn echo(
         .await
         .map_err(|error| match error {
             // Nothing was sent or audited, so the request ID is free to run again.
-            NotAdmitted(error) => ApiError::new(echo_protocol_error(error)).without_effects(),
-            Failed(error) => ApiError::new(echo_protocol_error(error)),
+            NotAdmitted(error) => ApiError::new(echo_protocol_error(error)),
+            Failed(error) => ApiError::new(echo_protocol_error(error)).indeterminate(),
         })?;
+    let revision = committed.revision();
     let response = committed.value();
-    let echoed =
-        std::str::from_utf8(response.payload()).map_err(|_| ProtocolError::INVALID_INPUT)?;
-    Ok(CommandResult::echo(
-        EchoReplyView::new(
-            response.responder_endpoint_id(),
-            echoed,
-            response.duration_ms(),
-        )
-        .map_err(|_| ProtocolError::INTERNAL)?,
+    let echoed = std::str::from_utf8(response.payload())
+        .map_err(|_| ApiError::new(ProtocolError::INVALID_INPUT).after_commit(revision))?;
+    let view = EchoReplyView::new(
+        response.responder_endpoint_id(),
+        echoed,
+        response.duration_ms(),
     )
-    .at_revision(committed.revision()))
+    .map_err(|_| ApiError::new(ProtocolError::INTERNAL).after_commit(revision))?;
+    Ok(CommandResult::echo(view).at_revision(revision))
 }
 
 const fn echo_protocol_error(error: EchoError) -> ProtocolError {

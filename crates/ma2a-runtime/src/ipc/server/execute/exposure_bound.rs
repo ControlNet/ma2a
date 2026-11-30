@@ -23,7 +23,6 @@ pub(super) fn ensure_listable(views: Vec<ServiceExposureView>) -> Result<(), Api
             ProtocolError::INVALID_INPUT,
             "the exposure list would exceed one response; remove an exposure or use a shorter path",
         )
-        .without_effects()
     })
 }
 

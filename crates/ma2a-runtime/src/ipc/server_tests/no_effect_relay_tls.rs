@@ -183,71 +183,39 @@ async fn pre_commit_store_read_failure_on_public_relay_releases_request_id_for_r
         Some(&serde_json::json!("public_relay_status"))
     );
 
+    // Store-only public_relay_configure releases its request ID when SQLite rolls back pre-commit.
     sql.execute_batch(
         "CREATE TRIGGER test_public_relay_commit_fence BEFORE UPDATE ON relay_configuration \
          BEGIN SELECT RAISE(ABORT, 'injected public relay commit failure'); END;",
     )?;
-    let fenced_req = serde_json::json!({
+    let rolled_back_req = serde_json::json!({
         "version": 1,
         "operation": "public_relay_configure",
         "request_id": "86".repeat(16),
         "url": "https://fallback.example.invalid",
     });
-    let fenced_err = call_json(&served, &fenced_req).await?;
-    assert_eq!(
-        fenced_err.get("error").and_then(serde_json::Value::as_str),
-        Some("internal")
-    );
-    let fenced_id = api::decode_command(&serde_json::to_vec(&fenced_req)?)?
-        .request_id()
-        .ok_or("missing request id")?;
-    assert!(matches!(
-        served.runtime.handle().mutation_replay(fenced_id).await?,
-        Some(MutationReplayState::Completed(_))
-    ));
+    served
+        .refused(&rolled_back_req, ProtocolError::INTERNAL)
+        .await?;
     sql.execute_batch("DROP TRIGGER test_public_relay_commit_fence;")?;
-    assert_eq!(call_json(&served, &fenced_req).await?, fenced_err);
+    let retried_after_rollback = call_json(&served, &rolled_back_req).await?;
+    assert_eq!(
+        retried_after_rollback.get("error"),
+        None,
+        "{retried_after_rollback}"
+    );
+    assert_eq!(
+        retried_after_rollback.pointer("/result/type"),
+        Some(&serde_json::json!("public_relay_configured"))
+    );
     served.stop().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_commit_try_from_failure_on_private_disable_releases_request_id_for_retry() -> TestResult
-{
+async fn pre_commit_read_failure_on_private_disable_releases_request_id_for_retry() -> TestResult {
     let served = Served::start().await?;
     let config = StoreConfig::new(&served.state.0);
     let sql = rusqlite::Connection::open(config.database_path())?;
-
-    let invalid = ma2a_store::RelayConfiguration {
-        public_fallback_enabled: true,
-        public_relay_urls: Vec::new(),
-        private_provider_enabled: false,
-        listener_address: None,
-        private_relay_url: None,
-        served_spaces: Vec::new(),
-        transport: None,
-    };
-    let handle_err = served
-        .runtime
-        .handle()
-        .set_relay_configuration_committed(invalid.clone())
-        .await
-        .expect_err("invalid relay config must fail on handle");
-    assert!(handle_err.is_without_effects());
-
-    let (reply, response) = tokio::sync::oneshot::channel();
-    served
-        .runtime
-        .handle()
-        .commands
-        .send(crate::actor::Command::SetRelayConfiguration {
-            configuration: invalid,
-            mode: crate::actor::relay_server::PrivateRelayApply::IfChanged,
-            preloaded_tls: None,
-            reply,
-        })
-        .await?;
-    let direct_err = response.await?.expect_err("invalid relay config must fail");
-    assert!(direct_err.is_without_effects());
 
     let disable_req = serde_json::json!({
         "version": 1,

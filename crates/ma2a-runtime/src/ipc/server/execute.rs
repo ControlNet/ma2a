@@ -181,10 +181,9 @@ pub(super) async fn execute(
             .send(command.clone())
             .await
             .map_err(|error| match error {
-                // Setting a password that is set, or resetting one that is not, commits nothing.
                 crate::current_user::CurrentUserError::Authentication(
                     crate::web::AuthFailure::Conflict,
-                ) => ApiError::new(ProtocolError::CONFLICT).without_effects(),
+                ) => ApiError::new(ProtocolError::CONFLICT),
                 _ => ApiError::new(ProtocolError::INTERNAL),
             })?,
         "space_grant" => services::grant(context, command).await?,
