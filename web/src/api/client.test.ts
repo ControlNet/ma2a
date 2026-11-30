@@ -2,7 +2,6 @@ import {
   createRuntimeApiClient,
   parseRuntimeEvent,
   parseRuntimeSnapshot,
-  RuntimeApiPathError,
   RuntimeApiPayloadError,
   type RuntimeSnapshot,
 } from "./client"
@@ -53,30 +52,6 @@ afterEach(() => {
 })
 
 describe("runtime API boundary", () => {
-  // Browsers read a backslash as a slash and drop tabs and newlines, so each of these resolves to
-  // another origin.
-  test.each([
-    "//evil.example/x",
-    "/\\evil.example/x",
-    "/\\same-origin.invalid/x",
-    "/\\same-origin.invalid:80/x",
-    "/\\a.invalid/x",
-    "/\\b.invalid/x",
-    "/\t/evil.example/x",
-    "/\t/same-origin.invalid/x",
-    "/\n/evil.example/x",
-    "/\r/evil.example/x",
-    "/\\[",
-    "/\\",
-    "/\t/",
-    "/\\evil:99999/x",
-  ])("refuses a Runtime API path that leaves the origin: %#", (path) => {
-    const paths = { snapshot: "/api/v1/snapshot", events: "/api/v1/events" }
-
-    expect(() => createRuntimeApiClient({ ...paths, snapshot: path })).toThrow(RuntimeApiPathError)
-    expect(() => createRuntimeApiClient({ ...paths, events: path })).toThrow(RuntimeApiPathError)
-  })
-
   test("parses the planned safe snapshot envelope", () => {
     const given = runtimeSnapshot(10)
 

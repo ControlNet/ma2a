@@ -1,5 +1,4 @@
 import ky from "ky"
-import { z } from "zod"
 import {
   parseRuntimeEvent,
   parseSpaceDetails,
@@ -28,40 +27,6 @@ export {
   RUNTIME_BOOT_ID_HEADER,
   type StampedRuntimeSnapshot,
 } from "./snapshot-stream"
-
-// A path is resolved as the browser resolves it, which reads a backslash as a slash and drops
-// tabs and newlines. Checking two distinct origins ensures any path carrying its own host fails at
-// least one, and malformed URLs reject cleanly as RuntimeApiPathError.
-const PATH_BASES = ["http://a.invalid", "http://b.invalid"] as const
-
-function isSameOriginPath(path: string): boolean {
-  try {
-    return PATH_BASES.every((base) => new URL(path, base).origin === base)
-  } catch {
-    return false
-  }
-}
-
-const SameOriginPathSchema = z
-  .string()
-  .regex(/^\/(?!\/)/)
-  .refine(isSameOriginPath)
-
-export class RuntimeApiPathError extends Error {
-  readonly name = "RuntimeApiPathError"
-
-  constructor(readonly path: string) {
-    super(`Runtime API path must be same-origin: ${path}`)
-  }
-}
-
-function parseSameOriginPath(path: string): string {
-  const result = SameOriginPathSchema.safeParse(path)
-  if (!result.success) {
-    throw new RuntimeApiPathError(path)
-  }
-  return result.data
-}
 
 export type RuntimeApiPaths = {
   readonly snapshot: string
@@ -106,8 +71,6 @@ export function createRuntimeApiClient(
   paths: RuntimeApiPaths,
   createEventSource: RuntimeEventSourceFactory = createBrowserEventSource,
 ): RuntimeApiClient {
-  const snapshotPath = parseSameOriginPath(paths.snapshot)
-  const eventsPath = parseSameOriginPath(paths.events)
   const http = ky.create({
     credentials: "same-origin",
     headers: { accept: "application/json" },
@@ -117,7 +80,7 @@ export function createRuntimeApiClient(
 
   return {
     fetchSpaceDetails: async (spaceId, signal) => {
-      if (!/^[0-9a-f]{64}$/.test(spaceId)) throw new RuntimeApiPathError(spaceId)
+      if (!/^[0-9a-f]{64}$/.test(spaceId)) throw new TypeError(`Invalid space id: ${spaceId}`)
       const url = new URL(spaceId, new URL("/api/v1/spaces/", window.location.origin))
       return parseSpaceDetails(
         await http.get(url, signal === undefined ? undefined : { signal }).json(),
@@ -127,7 +90,7 @@ export function createRuntimeApiClient(
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS)
       try {
-        const response = await http.get(new URL(snapshotPath, window.location.origin), {
+        const response = await http.get(new URL(paths.snapshot, window.location.origin), {
           signal: controller.signal,
           timeout: false,
         })
@@ -141,7 +104,7 @@ export function createRuntimeApiClient(
       if (viewSequence !== undefined) {
         params.set("view_sequence", String(viewSequence))
       }
-      const source = createEventSource(`${eventsPath}?${params.toString()}`, {
+      const source = createEventSource(`${paths.events}?${params.toString()}`, {
         withCredentials: true,
       })
       let closed = false
