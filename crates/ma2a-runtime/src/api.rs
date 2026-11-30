@@ -27,7 +27,6 @@ mod schema;
 mod service_views;
 mod snapshot;
 mod snapshot_state;
-mod strict_json;
 
 pub(crate) use codec_fields::encode_hex;
 

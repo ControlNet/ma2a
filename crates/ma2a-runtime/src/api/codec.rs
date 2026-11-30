@@ -5,7 +5,6 @@ use super::{
     MAX_LOCAL_REQUEST_BYTES,
     codec_fields::{encode_hex, number},
     commands::{Command, CommandKind},
-    strict_json,
 };
 
 #[path = "codec/parse.rs"]
@@ -26,17 +25,14 @@ pub(crate) fn decode_request(input: &[u8]) -> Result<Command, ApiError> {
     if input.len() > MAX_LOCAL_AGENT_REQUEST_BYTES {
         return Err(ApiError::invalid_input());
     }
-    let document = strict_json::decode_root_object(input)?;
-    let object = document.fields;
-    let version = number(&object, "version")?;
-    if document.duplicate_version {
+    let Value::Object(object) =
+        serde_json::from_slice(input).map_err(|_| ApiError::invalid_input())?
+    else {
         return Err(ApiError::invalid_input());
-    }
+    };
+    let version = number(&object, "version")?;
     if version != u64::from(LOCAL_API_VERSION) {
         return Err(ApiError::version_mismatch());
-    }
-    if document.duplicate_member {
-        return Err(ApiError::invalid_input());
     }
     let command = parse::command(&object)?;
     if input.len() > request_limit(&command) {
