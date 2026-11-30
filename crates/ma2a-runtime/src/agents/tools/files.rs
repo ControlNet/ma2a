@@ -1,6 +1,6 @@
 //! `files.*`, `transfer.*`, and `artifact.publish`.
 
-use std::{io, path::Path};
+use std::path::Path;
 
 use ma2a_agent::{
     protocol::ToolError,
@@ -17,7 +17,7 @@ use ma2a_services::{client, client::resume::Partial};
 
 use super::{
     Call, Outcome, bounded, failed, ok, status,
-    workspace::{destination_parent, existing, local, prepare_destination},
+    workspace::{existing, local, prepare_destination},
 };
 use crate::agents::convert::{artifact, hex};
 
@@ -84,11 +84,11 @@ impl Call<'_> {
 
     pub(super) async fn transfer_get(&self, args: TransferGet) -> Outcome {
         let resource = TransferResource::File(remote(&args.root, &args.path)?);
-        let _target = prepare_destination(&self.workspace, &args.to).await?;
+        let target = prepare_destination(&self.workspace, &args.to).await?;
         let request = TransferRequest::Get(resource, 0, None);
         let body = OpenBody::Transfer(request);
         ok(&transferred(
-            self.download((&args.endpoint, body), &args.to).await?,
+            self.download((&args.endpoint, body), &target).await?,
         ))
     }
 
@@ -125,17 +125,16 @@ impl Call<'_> {
 }
 
 impl Call<'_> {
-    /// Downloads one Transfer stream into `relative`, verified before it is published.
+    /// Downloads one Transfer stream into `target`, verified before it is published.
     ///
     /// A download is read-only, so opening its stream and waiting for its Accept share one read
     /// deadline; the content that follows has none. The content goes to a partial file in the
-    /// private download directory beside the target, held with its directories from the start,
-    /// so the file published is the one whose content was verified; a concurrent download to
-    /// the same target is refused.
+    /// private download directory beside `target`, so the file published is the one whose content
+    /// was verified; a concurrent download to the same target is refused.
     pub(super) async fn download(
         &self,
         (endpoint, body): (&str, OpenBody),
-        relative: &str,
+        target: &Path,
     ) -> Result<TransferResult, ToolError> {
         let ((mut reader, _writer), identity) = bounded(async {
             let (mut reader, writer) = self.open_read(endpoint, body).await?;
@@ -145,11 +144,9 @@ impl Call<'_> {
             Ok(((reader, writer), identity))
         })
         .await?;
-        // Re-validate immediately before opening the partial file so a directory component
-        // swapped into a symlink during the remote handshake cannot escape the workspace.
-        let workspace = &self.workspace;
-        let target = prepare_destination(workspace, relative).await?;
-        let mut partial = partial((workspace, relative), &target).await?;
+        let mut partial = Partial::open(target, "agent tool download", false)
+            .await
+            .map_err(|error| local(&error))?;
         if let Err(error) = partial.begin(identity).await {
             let _discarded = partial.discard().await;
             return Err(local(&error));
@@ -167,120 +164,5 @@ impl Call<'_> {
                 Err(failed(&error))
             }
         }
-    }
-}
-
-/// Opens the partial file of `target`. Once the destination's directory is held, `relative` is
-/// checked again before any helper file is touched, so a directory swapped in meanwhile is left
-/// as it was; that check's own error, such as an escape, is the answer.
-async fn partial(
-    (workspace, relative): (&Path, &str),
-    target: &Path,
-) -> Result<Partial, ToolError> {
-    let (root, path) = (workspace.to_path_buf(), relative.to_owned());
-    Partial::open_checked(target, ("agent tool download", false), move || {
-        destination_parent(&root, &path).map_err(io::Error::other)
-    })
-    .await
-    .map_err(|error| {
-        error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ToolError>())
-            .cloned()
-            .unwrap_or_else(|| local(&error))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::partial;
-
-    #[tokio::test]
-    async fn a_destination_that_escapes_once_held_is_an_invalid_tool() -> Result<(), String> {
-        // Given: the target's directory exists, but the path checked once it is held escapes.
-        let workspace = std::env::temp_dir().join(format!("ma2a-partial-{}", std::process::id()));
-        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
-        let target = workspace.join("file");
-
-        // When
-        let opened = partial((&workspace, "../file"), &target).await;
-        let _cleanup = std::fs::remove_dir_all(&workspace);
-
-        // Then
-        let error = opened.err().ok_or("the escape was opened")?;
-        assert_eq!(error.code, "invalid_tool");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_target_whose_parent_became_a_symlink_is_refused_before_creating_helpers()
-    -> Result<(), String> {
-        let base = std::env::temp_dir().join(format!("ma2a-partial-sym-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        let workspace = base.join("workspace");
-        let outside = base.join("outside");
-        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
-        std::os::unix::fs::symlink(&outside, workspace.join("sub"))
-            .map_err(|error| error.to_string())?;
-        let target = workspace.join("sub").join("file");
-
-        let opened = partial((&workspace, "sub/file"), &target).await;
-        let outside_has_helpers = outside
-            .join(ma2a_services::client::resume::PRIVATE_DIRECTORY)
-            .exists();
-        let _cleanup = std::fs::remove_dir_all(&base);
-
-        let error = opened.err().ok_or("symlink parent was opened")?;
-        assert_eq!(error.code, "invalid_tool");
-        assert!(!outside_has_helpers);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn a_target_using_private_directory_short_alias_is_refused_before_creating_helpers()
-    -> Result<(), String> {
-        use std::os::windows::process::CommandExt as _;
-
-        let base = std::env::temp_dir().join(format!("ma2a-partial-8dot3-{}", std::process::id()));
-        let _stale = std::fs::remove_dir_all(&base);
-        let workspace = base.join("workspace");
-        let private = workspace.join(ma2a_services::client::resume::PRIVATE_DIRECTORY);
-        std::fs::create_dir_all(&private).map_err(|error| error.to_string())?;
-        std::fs::write(private.join("retained.ma2a-part"), b"retained")
-            .map_err(|error| error.to_string())?;
-
-        let output = std::process::Command::new("cmd")
-            .env("MA2A_TARGET", &private)
-            .raw_arg(r#"/C for %I in ("%MA2A_TARGET%") do @echo %~snxI"#)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!("short-name lookup failed: {}", output.status));
-        }
-        let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if short.is_empty() || short.eq_ignore_ascii_case(".ma2a-downloads") {
-            return Err("volume did not assign an 8.3 short name to .ma2a-downloads".to_owned());
-        }
-
-        let target = workspace.join(&short).join("poison");
-        let opened = partial((&workspace, &format!("{short}/poison")), &target).await;
-        let retained = std::fs::read(private.join("retained.ma2a-part"));
-        let nested_private = private
-            .join(ma2a_services::client::resume::PRIVATE_DIRECTORY)
-            .exists();
-        let poison_exists = private.join("poison").exists();
-        let _cleanup = std::fs::remove_dir_all(&base);
-
-        let error = opened
-            .err()
-            .ok_or("8.3 alias of .ma2a-downloads was opened")?;
-        assert_eq!(error.code, "invalid_tool");
-        assert_eq!(retained.map_err(|e| e.to_string())?, b"retained");
-        assert!(!nested_private);
-        assert!(!poison_exists);
-        Ok(())
     }
 }

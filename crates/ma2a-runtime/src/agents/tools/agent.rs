@@ -185,10 +185,10 @@ impl Call<'_> {
 
     pub(super) async fn agent_artifact(&self, args: AgentArtifactArgs) -> Outcome {
         let (agent, task) = names(&args.agent, &args.task)?;
-        let _target = prepare_destination(&self.workspace, &args.to).await?;
+        let target = prepare_destination(&self.workspace, &args.to).await?;
         let request = AgentRequest::Artifact(agent, task, args.name, 0, None);
         let body = OpenBody::Agent(request);
-        let result = self.download((&args.endpoint, body), &args.to).await?;
+        let result = self.download((&args.endpoint, body), &target).await?;
         ok(&Transferred {
             size: result.size,
             blake3: hex(&result.hash),

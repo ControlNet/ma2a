@@ -89,12 +89,12 @@ async fn open_blocking_syncs_truncated_partial_before_unlinking_sidecar() -> Tes
     let failed = Partial::open_blocking_with(
         &destination,
         ("peer docs:/report".to_owned(), false),
-        (&|| Ok(None), |file| {
+        |file| {
             assert_eq!(file.metadata()?.len(), 0);
             assert!(sidecar.exists());
             synced_fail.store(true, Ordering::SeqCst);
             Err(io::Error::other("injected partial sync failure"))
-        }),
+        },
     );
     assert!(
         failed.is_err(),
@@ -112,12 +112,12 @@ async fn open_blocking_syncs_truncated_partial_before_unlinking_sidecar() -> Tes
     let opened = Partial::open_blocking_with(
         &destination,
         ("peer docs:/report".to_owned(), false),
-        (&|| Ok(None), |file| {
+        |file| {
             assert_eq!(file.metadata()?.len(), 0);
             assert!(sidecar.exists());
             synced_ok.store(true, Ordering::SeqCst);
             file.sync_all()
-        }),
+        },
     )?;
     assert!(synced_ok.load(Ordering::SeqCst), "sync must run");
     assert!(!sidecar.exists(), "sidecar must be removed after sync");

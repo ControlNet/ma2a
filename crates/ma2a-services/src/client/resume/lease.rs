@@ -54,6 +54,7 @@ impl Lease {
     }
 
     /// Returns the lock key held by this lease.
+    #[cfg(windows)]
     pub(super) fn key(&self) -> &OsStr {
         &self.name
     }

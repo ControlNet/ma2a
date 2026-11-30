@@ -177,12 +177,9 @@ async fn begin_directory_sync_does_not_block_single_worker_runtime() -> TestResu
         let probe_dest = destination.clone();
         let watchdog = std::thread::spawn(move || {
             entered_rx.recv().map_err(|_| "sync hook never ran")?;
-            let lease_held = Partial::open_blocking(
-                &probe_dest,
-                ("peer docs:/other".to_owned(), false),
-                &|| Ok(None),
-            )
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+            let lease_held =
+                Partial::open_blocking(&probe_dest, ("peer docs:/other".to_owned(), false))
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
             let _woke = wake_tx.send(());
             let progressed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
             let _released = release_tx.send(());

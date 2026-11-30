@@ -39,7 +39,7 @@ impl Drop for TempDir {
 #[test]
 fn replaced_non_private_directory_is_not_marked_by_tidy() -> TestResult {
     let dir = TempDir::new("replaced-non-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -61,7 +61,7 @@ fn replaced_non_private_directory_is_not_marked_by_tidy() -> TestResult {
 #[test]
 fn replaced_private_directory_is_not_marked_by_tidy() -> TestResult {
     let dir = TempDir::new("replaced-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -83,7 +83,7 @@ fn replaced_private_directory_is_not_marked_by_tidy() -> TestResult {
 #[test]
 fn directory_made_non_private_before_remove_is_not_marked_by_tidy() -> TestResult {
     let dir = TempDir::new("made-non-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -102,7 +102,7 @@ fn directory_made_non_private_before_remove_is_not_marked_by_tidy() -> TestResul
 #[test]
 fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
     let dir = TempDir::new("same-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -118,7 +118,7 @@ fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
 fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
     for (label, mode) in [("private", 0o700), ("non-private", 0o755)] {
         let dir = TempDir::new(&format!("empty-replaced-{label}"))?;
-        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))?;
+        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
         lease.release(&helpers.locks);
         let private = dir.path().join(PRIVATE_DIRECTORY);
 
@@ -147,7 +147,7 @@ fn symlink_private_directory_is_refused_as_foreign_directory() -> TestResult {
     std::fs::create_dir(&target)?;
     std::os::unix::fs::symlink(&target, dir.path().join(PRIVATE_DIRECTORY))?;
 
-    let err = Helpers::open(dir.path(), OsStr::new("report"), &|| Ok(None))
+    let err = Helpers::open(dir.path(), OsStr::new("report"))
         .err()
         .ok_or_else(|| io::Error::other("symlink private directory must be refused"))?;
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
@@ -158,7 +158,7 @@ fn symlink_private_directory_is_refused_as_foreign_directory() -> TestResult {
 fn failed_open_after_creating_private_directory_tidies_it() -> TestResult {
     let dir = TempDir::new("failed-open-tidy")?;
     let too_long = "a".repeat(1024);
-    let err = Helpers::open(dir.path(), OsStr::new(&too_long), &|| Ok(None))
+    let err = Helpers::open(dir.path(), OsStr::new(&too_long))
         .err()
         .ok_or_else(|| io::Error::other("overlong lock name must fail"))?;
     assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
@@ -176,13 +176,13 @@ fn failed_open_keeps_existing_unmarked_private_directory_and_active_locks() -> T
     std::fs::create_dir(&private)?;
     std::fs::set_permissions(&private, Permissions::from_mode(0o700))?;
     let too_long = "a".repeat(1024);
-    assert!(Helpers::open(operator.path(), OsStr::new(&too_long), &|| Ok(None)).is_err());
+    assert!(Helpers::open(operator.path(), OsStr::new(&too_long)).is_err());
     assert!(private.exists());
     assert!(!private.join(LOCKS).exists());
 
     let active = TempDir::new("failed-open-active")?;
-    let (helpers, lease) = Helpers::open(active.path(), OsStr::new("report"), &|| Ok(None))?;
-    assert!(Helpers::open(active.path(), OsStr::new(&too_long), &|| Ok(None)).is_err());
+    let (helpers, lease) = Helpers::open(active.path(), OsStr::new("report"))?;
+    assert!(Helpers::open(active.path(), OsStr::new(&too_long)).is_err());
     assert!(active.path().join(PRIVATE_DIRECTORY).join(CREATED).exists());
     assert!(active.path().join(PRIVATE_DIRECTORY).join(LOCKS).exists());
     lease.release(&helpers.locks);

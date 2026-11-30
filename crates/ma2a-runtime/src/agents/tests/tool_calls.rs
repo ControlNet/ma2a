@@ -692,3 +692,87 @@ async fn process_tools_take_only_the_process_they_named() -> TestResult {
     assert_eq!(started.await?.as_deref(), Some("invalid_tool"));
     Ok(())
 }
+
+#[tokio::test]
+async fn transfer_get_writes_to_workspace_and_refuses_escapes() -> TestResult {
+    use ma2a_core::service::{Channel, ContentIdentity, FrameKind, TransferAccept, TransferResult};
+
+    let payload = b"downloaded into agent workspace";
+    let size = u64::try_from(payload.len())?;
+    let identity = ContentIdentity::new(size, 1);
+    let mut data_frame = Vec::with_capacity(1 + payload.len());
+    data_frame.push(Channel::Output as u8);
+    data_frame.extend_from_slice(payload);
+    let result = TransferResult::new(size, size, *blake3::hash(payload).as_bytes());
+    let script = vec![
+        (FrameKind::Accept, TransferAccept::Get(identity).encode()?),
+        (FrameKind::Data, data_frame),
+        (
+            FrameKind::Outcome,
+            TransferResult::encode_outcome(&Ok(result))?,
+        ),
+    ];
+
+    let fixture = Fixture::answering("transfer-get-ok", (Some(Duration::ZERO), script))?;
+    let call = fixture.call()?;
+    let endpoint = target();
+
+    // A valid relative destination completes and lands at the requested relative path.
+    let ok = call
+        .transfer_get(TransferGet {
+            endpoint: endpoint.clone(),
+            root: "home".to_owned(),
+            path: "report.txt".to_owned(),
+            to: "nested/report.txt".to_owned(),
+        })
+        .await;
+    assert!(ok.is_ok(), "transfer_get failed: {ok:?}");
+    assert_eq!(
+        std::fs::read(fixture.state.0.join("nested/report.txt"))?,
+        payload
+    );
+    assert!(
+        !fixture
+            .state
+            .0
+            .join("nested")
+            .join(ma2a_services::client::resume::PRIVATE_DIRECTORY)
+            .exists()
+    );
+
+    // Parent traversal is refused before opening a stream.
+    let parent_escape = call
+        .transfer_get(TransferGet {
+            endpoint: endpoint.clone(),
+            root: "home".to_owned(),
+            path: "report.txt".to_owned(),
+            to: "../escape.txt".to_owned(),
+        })
+        .await;
+    assert_eq!(
+        parent_escape.err().map(|e| e.code),
+        Some("invalid_tool".to_owned())
+    );
+
+    // A symlink pointing outside the workspace is refused before opening a stream.
+    #[cfg(unix)]
+    {
+        let outside = TempState::new("transfer-get-outside")?;
+        std::os::unix::fs::symlink(&outside.0, fixture.state.0.join("escape-link"))?;
+        let link_escape = call
+            .transfer_get(TransferGet {
+                endpoint,
+                root: "home".to_owned(),
+                path: "report.txt".to_owned(),
+                to: "escape-link/sub/out.txt".to_owned(),
+            })
+            .await;
+        assert_eq!(
+            link_escape.err().map(|e| e.code),
+            Some("invalid_tool".to_owned())
+        );
+        assert!(!outside.0.join("sub").exists());
+    }
+    assert_eq!(fixture.opened.load(Ordering::Relaxed), 1);
+    Ok(())
+}

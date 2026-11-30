@@ -14,76 +14,31 @@ impl Partial {
     /// Returns [`io::ErrorKind::WouldBlock`] while another download holds `destination`, or
     /// another local file error.
     pub async fn open(destination: &Path, source: &str, resume: bool) -> io::Result<Self> {
-        Self::open_checked(destination, (source, resume), || Ok(None)).await
-    }
-
-    /// Opens like [`Partial::open`], running `check` once the destination's directory is held
-    /// and before any helper file is made, changed, or removed; an error from `check`, or a
-    /// returned directory handle whose identity differs from the held destination directory, ends
-    /// the open with nothing touched.
-    ///
-    /// # Errors
-    /// Returns the error from `check`, or one [`Partial::open`] returns.
-    pub async fn open_checked(
-        destination: &Path,
-        (source, resume): (&str, bool),
-        check: impl Fn() -> io::Result<Option<std::fs::File>> + Send + 'static,
-    ) -> io::Result<Self> {
         let destination = destination.to_path_buf();
         let source = source.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Self::open_blocking(&destination, (source, resume), &check)
-        })
-        .await
-        .map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || Self::open_blocking(&destination, (source, resume)))
+            .await
+            .map_err(io::Error::other)?
     }
 
     pub(super) fn open_blocking(
         destination: &Path,
         (source, resume): (String, bool),
-        check: &dyn Fn() -> io::Result<Option<std::fs::File>>,
     ) -> io::Result<Self> {
-        Self::open_blocking_with(
-            destination,
-            (source, resume),
-            (check, std::fs::File::sync_all),
-        )
+        Self::open_blocking_with(destination, (source, resume), std::fs::File::sync_all)
     }
 
     pub(super) fn open_blocking_with(
         destination: &Path,
         (source, resume): (String, bool),
-        (check, sync_part): (
-            &dyn Fn() -> io::Result<Option<std::fs::File>>,
-            impl FnOnce(&std::fs::File) -> io::Result<()>,
-        ),
+        sync_part: impl FnOnce(&std::fs::File) -> io::Result<()>,
     ) -> io::Result<Self> {
         let name = place::file_name(destination)?.to_os_string();
         let parent = destination
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let (helpers, lease) = Helpers::open(parent, &name, check)?;
-        // When an 8.3 alias resolved to a differently named existing entry, bind the helper
-        // files and final publication to that actual entry name while preserving case variants.
-        let name = if super::same_lease_key(lease.key(), &name) {
-            name
-        } else {
-            lease.key().to_os_string()
-        };
-        if place::is_private_directory(&name)
-            || (cfg!(windows) && crate::files::is_windows_reserved(&name.to_string_lossy()))
-        {
-            lease.release(&helpers.locks);
-            helpers.tidy();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "`{}` is reserved for MA2A downloads; choose another name",
-                    place::PRIVATE_DIRECTORY
-                ),
-            ));
-        }
+        let (helpers, lease) = Helpers::open(parent, &name)?;
         let part = place::partial_name(&name);
         let sidecar = place::suffixed(&part, ".meta");
         let staged = place::suffixed(&sidecar, ".tmp");

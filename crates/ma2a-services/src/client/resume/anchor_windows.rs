@@ -5,7 +5,7 @@
 //! repoint, and files are recognized by their identity on the volume, as on Unix.
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io,
     os::windows::fs::{MetadataExt as _, OpenOptionsExt as _},
@@ -175,13 +175,6 @@ impl Anchor {
     /// Which directory this handle refers to.
     pub(super) fn id(&self) -> io::Result<FileId> {
         id_of(&self.pin)
-    }
-
-    /// Returns the canonical entry name in this pinned directory when `name` already exists
-    /// (collapsing an 8.3 alias or case variant to the stored entry name), or `name` itself.
-    pub(super) fn lease_key(&self, name: &OsStr) -> io::Result<OsString> {
-        Ok(windows_files::actual_entry_name(&self.path, name)?
-            .unwrap_or_else(|| name.to_os_string()))
     }
 
     /// Whether the child `name` is, without following it, the file identified by `held`.

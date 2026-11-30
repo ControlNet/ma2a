@@ -216,15 +216,9 @@ impl SyncPart for RealSync {
 }
 
 /// Whether two lease keys name the same destination spelling on this platform.
+#[cfg(windows)]
 pub(super) fn same_lease_key(left: &OsStr, right: &OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        crate::windows_files::eq_ignore_case(left, right)
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
+    crate::windows_files::eq_ignore_case(left, right)
 }
 
 fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()> {

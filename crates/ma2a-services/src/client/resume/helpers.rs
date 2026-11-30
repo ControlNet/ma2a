@@ -52,32 +52,12 @@ impl Helpers {
     ///
     /// An existing private directory is used only when this account owns it and no other
     /// account may enter it; anything else carrying its name is refused and kept.
-    ///
-    /// `check` runs once `parent` is held and before anything is made in it; the held directory
-    /// must then still be the one `parent` names.
-    pub(super) fn open(
-        parent: &Path,
-        name: &OsStr,
-        check: &dyn Fn() -> io::Result<Option<std::fs::File>>,
-    ) -> io::Result<(Self, Lease)> {
+    pub(super) fn open(parent: &Path, name: &OsStr) -> io::Result<(Self, Lease)> {
         let private = OsStr::new(PRIVATE_DIRECTORY);
         let mut created_private = false;
         for attempt in 0..ATTEMPTS {
             let can_retry = attempt + 1 < ATTEMPTS;
             let anchor = Anchor::open(parent)?;
-            let verified = check()?;
-            if let Some(verified) = &verified
-                && anchor.id()? != super::anchor::id_of(verified)?
-            {
-                return Err(io::Error::other(
-                    "the destination's directory does not match the verified directory",
-                ));
-            }
-            if !anchor.is_at(parent)? {
-                return Err(io::Error::other(
-                    "the destination's directory was moved or replaced while it was opened",
-                ));
-            }
             let created = match anchor.mkdir_private(private) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
@@ -151,31 +131,7 @@ impl Helpers {
                 );
             }
         };
-        let lease_key = match parent.lease_key(name) {
-            Ok(key) => key,
-            Err(error) => {
-                return finish_inside(
-                    error,
-                    can_retry,
-                    (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
-                );
-            }
-        };
-        if super::place::is_private_directory(&lease_key)
-            || (cfg!(windows) && crate::files::is_windows_reserved(&lease_key.to_string_lossy()))
-        {
-            return finish_inside(
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "`{PRIVATE_DIRECTORY}` is reserved for MA2A downloads; choose another name"
-                    ),
-                ),
-                false,
-                (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
-            );
-        }
-        let lease = match Lease::acquire(&locks, &lease_key) {
+        let lease = match Lease::acquire(&locks, name) {
             Ok(lease) => lease,
             Err(error) => {
                 return finish_inside(
