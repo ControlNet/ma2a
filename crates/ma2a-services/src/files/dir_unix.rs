@@ -223,11 +223,7 @@ impl Directory {
             return Err(ServiceError::Io);
         }
         fs_error::map(at::linkat(&*self.fd, from, &*to.fd, name, AtFlags::empty()).map_err(io))?;
-        if let Err(error) = self.remove_file(from) {
-            let _rolled_back = to.remove_file(name);
-            return Err(fs_error::service_error(&error));
-        }
-        Ok(())
+        fs_error::map(self.remove_file(from))
     }
 
     /// Links `from` under the new name `to` in this directory.
