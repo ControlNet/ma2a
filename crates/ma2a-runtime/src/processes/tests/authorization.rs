@@ -658,3 +658,151 @@ async fn running_remote_process_is_stopped_by_maintenance_loop_after_grant_withd
     maintain.await?;
     Ok(())
 }
+
+fn downgrade_process_db_to_v15(
+    db_path: &std::path::Path,
+    process_id: ma2a_core::service::ProcessId,
+) -> TestResult {
+    let connection = rusqlite::Connection::open(db_path)?;
+    connection.execute_batch(
+        "ALTER TABLE processes
+             ADD COLUMN starting_abort INTEGER CHECK (starting_abort IS NULL OR starting_abort IN (0, 1));
+         DELETE FROM schema_migrations WHERE version = 16;
+         PRAGMA user_version = 15;",
+    )?;
+    connection.execute(
+        "UPDATE processes SET starting_abort = 0 WHERE process_id = ?1",
+        [process_id.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+async fn seed_v15_unauthorized_starting_db(
+    state: &super::TempState,
+    marker: &std::path::Path,
+) -> TestResult<(ma2a_core::EndpointId, ma2a_core::service::ProcessId)> {
+    let config = ma2a_store::StoreConfig::new(&state.0);
+    let backend = crate::store::StoreBackend::open(&config)?;
+    let (sender, receiver) = mpsc::channel(crate::store::STORE_CAPACITY);
+    let store_task = tokio::task::spawn_blocking(move || backend.run(receiver));
+    let store = StoreClient::new(sender);
+    let local = store.initialize().await?.endpoint_id;
+    let creator: ma2a_core::EndpointId = iroh::SecretKey::generate().public().into();
+    let owner = ma2a_core::SpaceMemberV1::new(
+        local,
+        "owner".to_owned(),
+        ma2a_core::MemberCapabilities::new(true, false),
+    )?;
+    let peer = ma2a_core::SpaceMemberV1::new(
+        creator,
+        "creator".to_owned(),
+        ma2a_core::MemberCapabilities::new(true, false),
+    )?;
+    let space = store
+        .create_owned_space(ma2a_store::SpaceCreation::new(
+            1_000,
+            owner.clone(),
+            ma2a_core::SpacePolicyV1::phase_one_default(),
+        ))
+        .await?
+        .space_id();
+    store
+        .processes(move |repo| -> Result<(), ma2a_store::StoreError> {
+            let mut members = vec![owner, peer];
+            members.sort_by_key(ma2a_core::SpaceMemberV1::endpoint_id);
+            repo.advance_owned_space(&ma2a_store::OwnedSpaceUpdate::new(
+                space,
+                2_000,
+                ma2a_core::SpaceManifestMembership::new(members, Vec::new()),
+            ))?;
+            repo.expose_service(space, &ma2a_store::LocalExposure::Process)?;
+            Ok(())
+        })
+        .await??;
+    store
+        .grant_owned_space_member(crate::store::OwnedMemberGrant {
+            space_id: space,
+            endpoint_id: creator,
+            services: [true; 8],
+            issued_at_ms: 3_000,
+            local_endpoint_id: local,
+        })
+        .await?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+
+    let shutdown = CancellationToken::new();
+    let manager = ProcessManager::new(
+        (local, store.clone(), Arc::new(SystemClock)),
+        (&state.0, Some(ProcessHosting::in_process())),
+        shutdown.clone(),
+    );
+    let start_spec = start(&format!("touch {}; sleep 1", marker.display()))?;
+    let (creation, credentials) = manager
+        .create((creator, request_id(132)?), &start_spec)
+        .await?;
+    let ProcessCreation::Created(created) = creation else {
+        return Err("expected Created row".into());
+    };
+    let _proven = manager.launch(credentials, start_spec).await?;
+    store
+        .processes(move |repo| {
+            repo.transition_process(
+                created.id,
+                ProcessTransition {
+                    to: ProcessState::Starting,
+                    reason: None,
+                    termination: None,
+                    at_ms: 10,
+                },
+            )
+        })
+        .await??;
+    store
+        .grant_owned_space_member(crate::store::OwnedMemberGrant {
+            space_id: space,
+            endpoint_id: creator,
+            services: [false; 8],
+            issued_at_ms: 4_000,
+            local_endpoint_id: local,
+        })
+        .await?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    shutdown.cancel();
+    drop((manager, store));
+    store_task.await?;
+    downgrade_process_db_to_v15(&config.database_path(), created.id)?;
+    Ok((local, created.id))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn previous_schema_v15_database_opens_and_recovers_unauthorized_process() -> TestResult {
+    let state = super::TempState::new("v15-recover")?;
+    let marker = state.0.join("child-v15-recover");
+    let (local, process_id) = seed_v15_unauthorized_starting_db(&state, &marker).await?;
+
+    let backend = crate::store::StoreBackend::open(&ma2a_store::StoreConfig::new(&state.0))?;
+    let (sender, receiver) = mpsc::channel(crate::store::STORE_CAPACITY);
+    let store_task = tokio::task::spawn_blocking(move || backend.run(receiver));
+    let store = StoreClient::new(sender);
+    let _identity = store.initialize().await?;
+    let shutdown = CancellationToken::new();
+    let recovered = ProcessManager::new(
+        (local, store.clone(), Arc::new(SystemClock)),
+        (&state.0, Some(ProcessHosting::in_process())),
+        shutdown.clone(),
+    );
+    recovered.fence_startup();
+    let maintain = tokio::spawn(crate::processes::run(recovered.clone()));
+
+    let failed = reaches(&recovered, process_id, ProcessState::Failed).await?;
+    assert_eq!(failed.reason, Some(ProcessReason::Interrupted));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!marker.exists(), "unauthorized v15 Process started child");
+
+    shutdown.cancel();
+    maintain.await?;
+    drop(recovered);
+    drop(store);
+    store_task.await?;
+    Ok(())
+}

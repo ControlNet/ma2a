@@ -38,7 +38,6 @@ mod owned_spaces;
 mod permissions;
 mod process_retention;
 mod process_rows;
-mod process_starting;
 mod processes;
 mod relay_activity;
 mod relay_advertisement;
@@ -105,7 +104,7 @@ pub use permissions::{
     protect_private_directory, protect_private_file,
 };
 pub use process_retention::{ENDED_RETENTION_MS, MAX_TOMBSTONES, TOMBSTONE_RETENTION_MS};
-pub use process_rows::{ProcessRecord, ProcessStartingAbort, ProcessTimes};
+pub use process_rows::{ProcessRecord, ProcessTimes};
 pub use processes::{
     MAX_ACTIVE_PROCESSES, MAX_ACTIVE_PROCESSES_PER_CREATOR, MAX_RETAINED_PROCESSES,
     MAX_RETAINED_PROCESSES_PER_CREATOR, NewProcess, ProcessArchive, ProcessCreation, ProcessFilter,

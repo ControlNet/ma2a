@@ -279,7 +279,6 @@ fn process(archived: bool) -> FixtureResult<ProcessView> {
         reason: Some(ProcessReason::Requested),
         termination: Some(Termination::Signaled(15)),
         secret: None,
-        starting_abort: None,
         times: ProcessTimes {
             created_ms: 1_000,
             started_ms: Some(1_010),

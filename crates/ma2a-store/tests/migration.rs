@@ -393,11 +393,11 @@ fn storage_doc_matches_current_schema_version_and_lists_every_migration() -> Tes
 }
 
 #[test]
-fn version_fourteen_starting_process_migrates_with_empty_abort_intent() -> TestResult {
-    use ma2a_core::service::{ProcessId, ProcessState};
-    use ma2a_store::ProcessStartingAbort;
+fn version_fifteen_starting_processes_migrate_and_drop_starting_abort() -> TestResult {
+    use ma2a_core::service::{ProcessId, ProcessReason, ProcessState};
+    use ma2a_store::ProcessTransition;
 
-    let state = TempState::new("v14-process-starting-abort")?;
+    let state = TempState::new("v15-drop-starting-abort")?;
     let config = StoreConfig::new(state.path());
     let connection = Connection::open(config.database_path())?;
     for migration in [
@@ -415,24 +415,33 @@ fn version_fourteen_starting_process_migrates_with_empty_abort_intent() -> TestR
         include_str!("../migrations/0012_agent_task_changed.sql"),
         include_str!("../migrations/0013_agent_outbox_task_fk.sql"),
         include_str!("../migrations/0014_retryable_mutation_fences.sql"),
+        include_str!("../migrations/0015_process_starting_abort.sql"),
     ] {
         connection.execute_batch(migration)?;
     }
-    let id = ProcessId::from_bytes([0x55; 16]);
-    connection.execute(
-        "INSERT INTO processes (process_id, creator_endpoint_id, request_id, fingerprint,
-         start, name, state, secret, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'migrated', 1, ?6, 100)",
-        (
-            id.as_bytes().as_slice(),
-            [0x11_u8; 32].as_slice(),
-            [0x22_u8; 16].as_slice(),
-            [0x33_u8; 32].as_slice(),
-            b"start".as_slice(),
-            [0x44_u8; 32].as_slice(),
-        ),
-    )?;
-    connection.pragma_update(None, "user_version", 14_u32)?;
+    let ids = [
+        (ProcessId::from_bytes([0x55; 16]), None),
+        (ProcessId::from_bytes([0x56; 16]), Some(0_u8)),
+        (ProcessId::from_bytes([0x57; 16]), Some(1_u8)),
+    ];
+    for (idx, (id, abort)) in ids.iter().enumerate() {
+        let req = [u8::try_from(idx + 1)?; 16];
+        connection.execute(
+            "INSERT INTO processes (process_id, creator_endpoint_id, request_id, fingerprint,
+             start, name, state, secret, created_at_ms, starting_abort)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'migrated', 1, ?6, 100, ?7)",
+            (
+                id.as_bytes().as_slice(),
+                [0x11_u8; 32].as_slice(),
+                req.as_slice(),
+                [0x33_u8; 32].as_slice(),
+                b"start".as_slice(),
+                [0x44_u8; 32].as_slice(),
+                *abort,
+            ),
+        )?;
+    }
+    connection.pragma_update(None, "user_version", 15_u32)?;
     drop(connection);
     #[cfg(unix)]
     {
@@ -441,13 +450,34 @@ fn version_fourteen_starting_process_migrates_with_empty_abort_intent() -> TestR
     }
 
     let mut repository = Repository::open(&config)?;
-    let migrated = repository.process(id)?.ok_or("missing migrated Process")?;
-    assert_eq!(migrated.state, ProcessState::Starting);
-    assert_eq!(migrated.starting_abort, None);
-    let updated = repository.record_process_starting_abort(id, ProcessStartingAbort::Expired)?;
+    for (id, _) in ids {
+        let migrated = repository.process(id)?.ok_or("missing migrated Process")?;
+        assert_eq!(migrated.state, ProcessState::Starting);
+        let ended = repository.transition_process(
+            id,
+            ProcessTransition {
+                to: ProcessState::Failed,
+                reason: Some(ProcessReason::Interrupted),
+                termination: None,
+                at_ms: 200,
+            },
+        )?;
+        assert_eq!(ended.value().state, ProcessState::Failed);
+    }
+    drop(repository);
+
+    let connection = Connection::open(config.database_path())?;
     assert_eq!(
-        updated.value().starting_abort,
-        Some(ProcessStartingAbort::Expired)
+        connection.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
+        SCHEMA_VERSION
+    );
+    let mut statement = connection.prepare("PRAGMA table_info('processes')")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        !columns.iter().any(|name| name == "starting_abort"),
+        "starting_abort column must be dropped: {columns:?}"
     );
     Ok(())
 }

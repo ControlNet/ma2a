@@ -4,7 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use crate::StoreError;
 
 /// The newest schema version this store can read or write.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 const MIGRATION_V1: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_V2: &str = include_str!("../migrations/0002_web_auth.sql");
 const MIGRATION_V3: &str = include_str!("../migrations/0003_relay_persistence.sql");
@@ -21,6 +21,7 @@ const MIGRATION_V12: &str = include_str!("../migrations/0012_agent_task_changed.
 const MIGRATION_V13: &str = include_str!("../migrations/0013_agent_outbox_task_fk.sql");
 const MIGRATION_V14: &str = include_str!("../migrations/0014_retryable_mutation_fences.sql");
 const MIGRATION_V15: &str = include_str!("../migrations/0015_process_starting_abort.sql");
+const MIGRATION_V16: &str = include_str!("../migrations/0016_drop_process_starting_abort.sql");
 
 pub(crate) fn current_version(connection: &Connection) -> Result<u32, StoreError> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -103,6 +104,10 @@ pub(crate) fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     }
     if current_version(&transaction)? == 14 {
         transaction.execute_batch(MIGRATION_V15)?;
+        transaction.pragma_update(None, "user_version", 15_u32)?;
+    }
+    if current_version(&transaction)? == 15 {
+        transaction.execute_batch(MIGRATION_V16)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     validate(&transaction)?;
@@ -163,7 +168,8 @@ fn validate(connection: &Connection) -> Result<(), StoreError> {
          OR (version = 12 AND name = 'agent_task_changed')
          OR (version = 13 AND name = 'agent_outbox_task_fk')
          OR (version = 14 AND name = 'retryable_mutation_fences')
-         OR (version = 15 AND name = 'process_starting_abort')",
+         OR (version = 15 AND name = 'process_starting_abort')
+         OR (version = 16 AND name = 'drop_process_starting_abort')",
         [],
         |row| row.get::<_, u32>(0),
     )?;
