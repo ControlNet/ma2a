@@ -38,8 +38,7 @@ fn names(directory: &Path) -> io::Result<Vec<std::ffi::OsString>> {
 }
 
 #[test]
-fn destination_open_refuses_invalid_windows_names_without_staging()
--> Result<(), Box<dyn std::error::Error>> {
+fn destination_open_refuses_invalid_windows_names() -> Result<(), Box<dyn std::error::Error>> {
     let base = TempDir::new("invalid-names")?;
     let sub = base.path().join("sub");
     fs::create_dir(&sub)?;
