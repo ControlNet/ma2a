@@ -8,7 +8,7 @@
 //! Beyond that reserve, every change but a removal must leave each member removable on its
 //! own: one generation and one revocation entry per non-owner member must still be free. A
 //! removal revokes and keeps only some of the members it had, adding none, so it frees as much
-//! as it uses; it stays allowed for a history signed before this rule that already broke it.
+//! as it uses and is exempt from the per-member reserve check.
 
 use std::collections::BTreeSet;
 
@@ -108,7 +108,10 @@ mod tests {
         assert!(fits(239, false, (17, 0)).is_err());
         assert!(fits(200, false, (55, 0)).is_ok());
         assert!(fits(200, false, (56, 0)).is_err());
-        // A removal is allowed even where an older history already broke the rule.
+    }
+
+    #[test]
+    fn a_removal_is_allowed_even_when_the_remaining_reserve_is_short() {
         assert!(fits(240, true, (40, 0)).is_ok());
     }
 
