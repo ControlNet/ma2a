@@ -35,52 +35,8 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn empty_replaced_directory_is_not_removed_by_tidy() -> TestResult {
-    for (label, private_acl) in [("protected", true), ("inherited", false)] {
-        let dir = TempDir::new(&format!("empty-replaced-{label}"))?;
-        let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
-        lease.release(&helpers.locks);
-        let private = dir.path().join(PRIVATE_DIRECTORY);
-
-        helpers.tidy_with(|| {
-            let _removed = std::fs::remove_dir_all(&private);
-            let _created = if private_acl {
-                crate::windows_files::create_protected_dir(&private)
-            } else {
-                std::fs::create_dir(&private)
-            };
-        });
-
-        assert!(
-            private.exists(),
-            "tidy must not remove an empty {label} replacement directory"
-        );
-        assert!(
-            !private.join(CREATED).exists(),
-            "tidy must not mark an empty {label} replacement directory"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn same_private_directory_with_remaining_file_keeps_marker() -> TestResult {
-    let dir = TempDir::new("same-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
-    lease.release(&helpers.locks);
-    let private = dir.path().join(PRIVATE_DIRECTORY);
-
-    helpers.tidy_with(|| {
-        let _written = std::fs::write(private.join("sentinel"), b"keep");
-    });
-
-    assert_eq!(std::fs::read(private.join(CREATED))?, CREATED_CONTENT);
-    Ok(())
-}
-
-#[test]
-fn empty_verified_directory_is_removed_by_tidy() -> TestResult {
-    let dir = TempDir::new("empty-verified")?;
+fn empty_marked_directory_is_removed_by_tidy() -> TestResult {
+    let dir = TempDir::new("empty-marked")?;
     let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
     lease.release(&helpers.locks);
     let private = dir.path().join(PRIVATE_DIRECTORY);
@@ -88,58 +44,6 @@ fn empty_verified_directory_is_removed_by_tidy() -> TestResult {
     helpers.tidy();
 
     assert!(!private.exists());
-    Ok(())
-}
-
-#[test]
-fn verified_delete_handle_prevents_replacement_between_check_and_delete() -> TestResult {
-    let dir = TempDir::new("verified-delete-handle")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
-    lease.release(&helpers.locks);
-    let private = dir.path().join(PRIVATE_DIRECTORY);
-    let moved = dir.path().join("moved");
-
-    helpers.tidy_after_verify(|| {
-        assert!(
-            std::fs::remove_dir(&private).is_err(),
-            "held DELETE handle must block removing .ma2a-downloads after verification"
-        );
-        assert!(
-            std::fs::rename(&private, &moved).is_err(),
-            "held DELETE handle must block renaming .ma2a-downloads after verification"
-        );
-        assert!(private.exists());
-    });
-
-    assert!(!private.exists());
-    assert!(!moved.exists());
-    Ok(())
-}
-
-#[test]
-fn concurrent_open_and_tidy_never_reports_foreign_directory() -> TestResult {
-    let dir = TempDir::new("concurrent-tidy")?;
-    let threads = ["alpha", "beta"]
-        .into_iter()
-        .map(|name| {
-            let root = dir.path().to_path_buf();
-            std::thread::spawn(move || -> io::Result<()> {
-                for _ in 0..80 {
-                    let (helpers, lease) = Helpers::open(&root, OsStr::new(name))?;
-                    lease.release(&helpers.locks);
-                    helpers.tidy();
-                }
-                Ok(())
-            })
-        })
-        .collect::<Vec<_>>();
-
-    for thread in threads {
-        thread
-            .join()
-            .map_err(|_| io::Error::other("worker thread panicked"))??;
-    }
-    assert!(!dir.path().join(PRIVATE_DIRECTORY).exists());
     Ok(())
 }
 
@@ -155,30 +59,5 @@ fn failed_open_after_creating_private_directory_tidies_it() -> TestResult {
         !dir.path().join(PRIVATE_DIRECTORY).exists(),
         "newly created .ma2a-downloads must be tidied when open fails"
     );
-    Ok(())
-}
-
-#[test]
-fn directory_made_non_private_before_remove_is_not_marked_by_tidy() -> TestResult {
-    let dir = TempDir::new("made-non-private")?;
-    let (helpers, lease) = Helpers::open(dir.path(), OsStr::new("report"))?;
-    lease.release(&helpers.locks);
-    let private = dir.path().join(PRIVATE_DIRECTORY);
-
-    helpers.tidy_with(|| {
-        let status = std::process::Command::new("icacls")
-            .arg(&private)
-            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
-            .stdout(std::process::Stdio::null())
-            .status();
-        assert!(status.is_ok_and(|s| s.success()));
-        let _written = std::fs::write(private.join("sentinel"), b"keep");
-    });
-
-    assert!(
-        !private.join(CREATED).exists(),
-        "tidy must not restore created marker into a directory that is no longer private"
-    );
-    assert_eq!(std::fs::read(private.join("sentinel"))?, b"keep");
     Ok(())
 }

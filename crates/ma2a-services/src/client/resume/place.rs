@@ -142,21 +142,6 @@ pub(super) fn suffixed(name: &OsStr, suffix: &str) -> OsString {
     name
 }
 
-/// On Windows, a concurrent `tidy` holds `DELETE` access without `FILE_SHARE_DELETE` (causing
-/// `ERROR_SHARING_VIOLATION`) and sets delete-pending (`ERROR_ACCESS_DENIED`).
-pub(super) fn is_retryable_tidy_conflict(error: &io::Error) -> bool {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    cfg!(windows)
-        && (error.kind() == io::ErrorKind::PermissionDenied
-            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
-}
-
-pub(super) fn tidy_backoff(attempt: usize) {
-    if cfg!(windows) {
-        std::thread::sleep(std::time::Duration::from_millis(2_u64 << attempt.min(3)));
-    }
-}
-
 pub(super) fn is_foreign_directory_error(error: &io::Error) -> bool {
     #[cfg(unix)]
     if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {

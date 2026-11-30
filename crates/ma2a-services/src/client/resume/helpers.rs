@@ -19,18 +19,17 @@ use super::{
     lease::{Lease, in_progress},
     place::{
         CREATED, CREATED_CONTENT, LOCKS, PRIVATE_DIRECTORY, foreign_directory,
-        is_foreign_directory_error, is_retryable_tidy_conflict, tidy_backoff,
+        is_foreign_directory_error,
     },
 };
 
-/// How often a private directory another download removed or is removing meanwhile is retried.
+/// How often a private directory another download removed meanwhile is retried.
 const ATTEMPTS: usize = 12;
 
 /// Result of attempting to finish opening inside `.ma2a-downloads`.
 enum Inside {
     Opened(Helpers, Lease),
     Gone,
-    Conflict,
 }
 
 /// The held directories of one download.
@@ -55,16 +54,11 @@ impl Helpers {
     pub(super) fn open(parent: &Path, name: &OsStr) -> io::Result<(Self, Lease)> {
         let private = OsStr::new(PRIVATE_DIRECTORY);
         let mut created_private = false;
-        for attempt in 0..ATTEMPTS {
-            let can_retry = attempt + 1 < ATTEMPTS;
+        for _ in 0..ATTEMPTS {
             let anchor = Anchor::open(parent)?;
             let created = match anchor.mkdir_private(private) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(error) if can_retry && is_retryable_tidy_conflict(&error) => {
-                    tidy_backoff(attempt);
-                    continue;
-                }
                 Err(error) => return Err(error),
             };
             created_private |= created;
@@ -73,10 +67,6 @@ impl Helpers {
                 // Removed by a download that ended meanwhile; make it again.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     created_private = false;
-                    continue;
-                }
-                Err(error) if can_retry && is_retryable_tidy_conflict(&error) => {
-                    tidy_backoff(attempt);
                     continue;
                 }
                 Err(error) if is_foreign_directory_error(&error) => {
@@ -90,35 +80,30 @@ impl Helpers {
             match Self::inside(
                 (anchor, parent),
                 directory,
-                (created, created_private, name, can_retry),
+                (created, created_private, name),
             )? {
                 Inside::Opened(helpers, lease) => return Ok((helpers, lease)),
                 Inside::Gone => created_private = false,
-                Inside::Conflict => tidy_backoff(attempt),
             }
         }
         Err(in_progress())
     }
 
-    /// Finishes opening inside the private `directory`; `Gone` or `Conflict` when another
-    /// download removed or is removing it meanwhile.
+    /// Finishes opening inside the private `directory`; `Gone` when another download removed it
+    /// meanwhile.
     fn inside(
         (parent, path): (Anchor, &Path),
         directory: Anchor,
-        (created, owned, name, can_retry): (bool, bool, &OsStr, bool),
+        (created, owned, name): (bool, bool, &OsStr),
     ) -> io::Result<Inside> {
         if created && let Err(error) = tidy::mark(&directory) {
-            return retry_inside(error, can_retry);
+            return finish_inside(error, None);
         }
         let made_locks = match directory.mkdir_private(OsStr::new(LOCKS)) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
             Err(error) => {
-                return finish_inside(
-                    error,
-                    can_retry,
-                    owned.then_some((parent, directory, None, false)),
-                );
+                return finish_inside(error, owned.then_some((parent, directory, None, false)));
             }
         };
         let locks = match directory.child(OsStr::new(LOCKS)) {
@@ -126,7 +111,6 @@ impl Helpers {
             Err(error) => {
                 return finish_inside(
                     error,
-                    can_retry,
                     (owned || made_locks).then_some((parent, directory, None, made_locks)),
                 );
             }
@@ -136,62 +120,25 @@ impl Helpers {
             Err(error) => {
                 return finish_inside(
                     error,
-                    can_retry,
                     (owned || made_locks).then_some((parent, directory, Some(locks), made_locks)),
                 );
             }
         };
-        let helpers = Self {
-            parent: (parent, path.to_path_buf()),
-            directory,
-            locks,
-            made_locks,
-        };
-        // The private directory, or its lock directory, may have been removed and made again
-        // by other downloads between opening and locking; then this lease guards nothing.
-        match helpers.still_named() {
-            Ok(true) => Ok(Inside::Opened(helpers, lease)),
-            Ok(false) => {
-                lease.release(&helpers.locks);
-                Ok(Inside::Gone)
-            }
-            Err(error) => {
-                lease.release(&helpers.locks);
-                if owned || made_locks {
-                    helpers.tidy();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    fn still_named(&self) -> io::Result<bool> {
-        Ok(self
-            .parent
-            .0
-            .names_directory(OsStr::new(PRIVATE_DIRECTORY), &self.directory)?
-            && self
-                .directory
-                .names_directory(OsStr::new(LOCKS), &self.locks)?)
+        Ok(Inside::Opened(
+            Self {
+                parent: (parent, path.to_path_buf()),
+                directory,
+                locks,
+                made_locks,
+            },
+            lease,
+        ))
     }
 
     /// Removes the lock directory once no lease is left in it, and the private directory once
     /// it is empty, but only what a download made: an operator's own directory, its own lock
     /// directory, and its own file named like the marker are kept as they are.
     pub(super) fn tidy(self) {
-        self.tidy_with(|| {});
-    }
-
-    fn tidy_with(self, before_remove_dir: impl FnOnce()) {
-        self.tidy_hooks(before_remove_dir, || {});
-    }
-
-    #[cfg(all(test, windows))]
-    fn tidy_after_verify(self, after_verify: impl FnOnce()) {
-        self.tidy_hooks(|| {}, after_verify);
-    }
-
-    fn tidy_hooks(self, before_remove_dir: impl FnOnce(), after_verify: impl FnOnce()) {
         let Self {
             parent: (parent, _),
             directory,
@@ -199,38 +146,22 @@ impl Helpers {
             made_locks,
         } = self;
         drop(locks);
-        tidy::directory(
-            (&parent, directory, made_locks),
-            (before_remove_dir, after_verify),
-        );
+        tidy::directory((&parent, directory, made_locks));
     }
 }
 
 fn finish_inside(
     error: io::Error,
-    can_retry: bool,
     cleanup: Option<(Anchor, Anchor, Option<Anchor>, bool)>,
 ) -> io::Result<Inside> {
-    match retry_inside(error, can_retry) {
-        Ok(inside) => Ok(inside),
-        Err(error) => {
-            if let Some((parent, directory, locks, made_locks)) = cleanup {
-                drop(locks);
-                tidy::directory((&parent, directory, made_locks), (|| {}, || {}));
-            }
-            Err(error)
-        }
-    }
-}
-
-fn retry_inside(error: io::Error, can_retry: bool) -> io::Result<Inside> {
     if error.kind() == io::ErrorKind::NotFound {
-        Ok(Inside::Gone)
-    } else if can_retry && is_retryable_tidy_conflict(&error) {
-        Ok(Inside::Conflict)
-    } else {
-        Err(error)
+        return Ok(Inside::Gone);
     }
+    if let Some((parent, directory, locks, made_locks)) = cleanup {
+        drop(locks);
+        tidy::directory((&parent, directory, made_locks));
+    }
+    Err(error)
 }
 
 #[cfg(all(test, unix))]

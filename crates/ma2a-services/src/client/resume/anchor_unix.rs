@@ -151,16 +151,6 @@ impl Anchor {
         self.names(name, id_of(held)?)
     }
 
-    /// Whether the child `name` is, without following it, the directory `held`.
-    pub(super) fn names_directory(&self, name: &OsStr, held: &Self) -> io::Result<bool> {
-        self.names(name, held.id()?)
-    }
-
-    /// Which directory this handle refers to.
-    pub(super) fn id(&self) -> io::Result<(i128, i128)> {
-        Ok(identity(&at::fstat(&self.fd)?))
-    }
-
     /// Whether `path` still names this directory.
     pub(super) fn is_at(&self, path: &Path) -> io::Result<bool> {
         match at::statat(at::CWD, path, AtFlags::empty()) {

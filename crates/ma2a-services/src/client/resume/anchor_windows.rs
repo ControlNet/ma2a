@@ -13,9 +13,8 @@ use std::{
 };
 
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, READ_CONTROL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 use super::NoClobber;
@@ -101,14 +100,8 @@ impl Anchor {
     /// Whether this account, SYSTEM, or the Administrators group owns this directory and its
     /// protected ACL lets no other account in.
     pub(super) fn is_private(&self) -> io::Result<bool> {
-        Self::handle_is_private(&self.pin)
-    }
-
-    /// Whether the held directory handle `file` is private to this account, SYSTEM, or
-    /// Administrators.
-    pub(super) fn handle_is_private(file: &File) -> io::Result<bool> {
         let is_user = crate::windows_acl::current_user_matcher()?;
-        let sddl = crate::windows_acl::owner_and_dacl(file)?;
+        let sddl = crate::windows_acl::owner_and_dacl(&self.pin)?;
         Ok(crate::sddl::is_private(&sddl, is_user))
     }
 
@@ -167,16 +160,6 @@ impl Anchor {
         self.names(name, id_of(held)?)
     }
 
-    /// Whether the child `name` is, without following it, the directory `held`.
-    pub(super) fn names_directory(&self, name: &OsStr, held: &Self) -> io::Result<bool> {
-        self.names(name, held.id()?)
-    }
-
-    /// Which directory this handle refers to.
-    pub(super) fn id(&self) -> io::Result<FileId> {
-        id_of(&self.pin)
-    }
-
     /// Whether the child `name` is, without following it, the file identified by `held`.
     pub(super) fn names(&self, name: &OsStr, held: FileId) -> io::Result<bool> {
         Ok(identity_at(&self.path, name)? == Some(held))
@@ -218,57 +201,6 @@ impl Anchor {
 
     pub(super) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
         std::fs::remove_dir(self.path.join(name))
-    }
-
-    /// Removes the child directory `name` by handle if and only if it is still the non-reparse
-    /// directory identified by `expected_id`.
-    ///
-    /// Returns `Ok(true)` when that verified directory was deleted, `Ok(false)` when `name` is
-    /// absent or now names another entry (leaving any replacement untouched), and `Err` when
-    /// opening or deleting the verified directory failed (for example because it is non-empty
-    /// or still pinned by another download).
-    #[cfg(test)]
-    pub(super) fn remove_verified_dir(
-        &self,
-        name: &OsStr,
-        expected_id: FileId,
-    ) -> io::Result<bool> {
-        self.remove_verified_dir_with((name, expected_id), (|_| Ok(()), |_, _| {}))
-    }
-
-    pub(super) fn remove_verified_dir_with(
-        &self,
-        (name, expected_id): (&OsStr, FileId),
-        (prepare, restore): (
-            impl FnOnce(&Path) -> io::Result<()>,
-            impl FnOnce(&Path, &File),
-        ),
-    ) -> io::Result<bool> {
-        let path = self.path.join(name);
-        let opened = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path);
-        let file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let metadata = file.metadata()?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || !metadata.is_dir()
-            || windows_files::file_id(&file)? != expected_id
-        {
-            return Ok(false);
-        }
-        prepare(&path)?;
-        if let Err(error) = windows_files::mark_delete_on_close(&file) {
-            restore(&path, &file);
-            return Err(error);
-        }
-        drop(file);
-        Ok(true)
     }
 
     /// Renames `from` here to `name` in `to`, replacing an existing file there.
