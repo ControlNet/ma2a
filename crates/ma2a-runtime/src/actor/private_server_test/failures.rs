@@ -180,7 +180,7 @@ async fn private_server_shutdown_failure_terminates_runtime() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-async fn different_listener_failure_keeps_old_server_until_replacement_is_ready() -> TestResult {
+async fn different_listener_failure_stops_old_server_and_retries_until_ready() -> TestResult {
     let state = TempState::new("different-listener")?;
     let config = StoreConfig::new(&state.0);
     let runtime = Runtime::start(config).await?;
@@ -201,11 +201,13 @@ async fn different_listener_failure_keeps_old_server_until_replacement_is_ready(
     assert!(handle.set_relay_configuration(desired).await.is_err());
     let pending = handle.relay_status().await?;
     assert!(pending.convergence_pending);
-    assert_eq!(pending.private_listen_addr, Some(old));
-    assert!(pending.applied_private.is_some());
+    assert!(pending.private_listen_addr.is_none());
+    assert!(pending.applied_private.is_none());
+    assert!(tokio::net::TcpStream::connect(old).await.is_err());
     drop(occupied);
     tick(&handle).await;
     assert_eq!(handle.relay_status().await?.private_listen_addr, Some(new));
+    drop(tokio::net::TcpStream::connect(new).await?);
     assert!(tokio::net::TcpStream::connect(old).await.is_err());
     runtime.shutdown().await?;
     Ok(())

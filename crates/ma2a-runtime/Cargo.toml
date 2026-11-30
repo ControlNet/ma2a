@@ -19,7 +19,6 @@ ma2a-agent.workspace = true
 ma2a-services.workspace = true
 ma2a-store.workspace = true
 iroh-tickets.workspace = true
-rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
@@ -29,6 +28,7 @@ tokio-stream = "=0.1.19"
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 widestring.workspace = true

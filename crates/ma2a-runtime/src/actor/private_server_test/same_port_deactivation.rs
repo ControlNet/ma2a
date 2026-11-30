@@ -11,7 +11,7 @@ use crate::{
 };
 use ma2a_store::{Repository, StoreConfig, StoreError};
 
-pub(super) async fn setup_space(
+async fn setup_space(
     name: &str,
 ) -> Result<
     (TempState, StoreConfig, Runtime, ma2a_core::SpaceId),
@@ -108,42 +108,6 @@ async fn failed_same_port_replacement_deactivates_advertisements_immediately() -
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn failed_different_listener_replacement_keeps_advertisement_active() -> TestResult {
-    let (_state, config, runtime, space) = setup_space("diff-port-keep-active").await?;
-    let handle = runtime.handle();
-    let endpoint = handle.status().await?.endpoint_id();
-    let peer_id = ma2a_core::EndpointId::from(iroh::SecretKey::from_bytes(&[0x46; 32]).public());
-    add_peer(&config, space, peer_id)?;
-
-    let mut desired = enabled_configuration(vec![space]);
-    handle.set_relay_configuration(desired.clone()).await?;
-    let initial_ad = relay_ad(&config, space, endpoint)?;
-    assert!(initial_ad.is_active());
-    let now_ms = u64::try_from(initial_ad.issued_at_ms())?;
-    assert!(respond_has_relay_advertisement(
-        &config,
-        (endpoint, peer_id, space),
-        now_ms
-    )?);
-
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
-    desired.listener_address = Some(occupied.local_addr()?.to_string());
-    assert!(handle.set_relay_configuration(desired).await.is_err());
-
-    assert!(handle.relay_status().await?.applied_private.is_some());
-    assert!(relay_ad(&config, space, endpoint)?.is_active());
-    assert!(respond_has_relay_advertisement(
-        &config,
-        (endpoint, peer_id, space),
-        now_ms
-    )?);
-
-    drop(occupied);
-    runtime.shutdown().await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn ephemeral_to_assigned_port_reconfiguration_stops_old_listener_first() -> TestResult {
     let (_state, _config, runtime, space) = setup_space("ephemeral-to-fixed").await?;
@@ -167,7 +131,7 @@ async fn ephemeral_to_assigned_port_reconfiguration_stops_old_listener_first() -
     Ok(())
 }
 
-pub(super) async fn assert_relay_state(
+async fn assert_relay_state(
     handle: &crate::RuntimeHandle,
     (expected_listen, expected_applied): (std::net::SocketAddr, std::net::SocketAddr),
     pending: bool,
@@ -190,7 +154,7 @@ type TlsRelaySetup = (
     std::net::SocketAddr,
 );
 
-pub(super) async fn setup_tls_relay(
+async fn setup_tls_relay(
     name: &str,
     listen: std::net::SocketAddr,
 ) -> Result<TlsRelaySetup, Box<dyn std::error::Error + Send + Sync>> {
@@ -248,36 +212,6 @@ async fn mapped_wildcard_to_loopback_same_port_reconfiguration_stops_old_listene
         .set_relay_configuration(native_tls_config(space, loopback, transport))
         .await?;
     assert_relay_state(&handle, (loopback, loopback), false).await?;
-    runtime.shutdown().await?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
-async fn mapped_wildcard_to_occupied_ipv6_loopback_keeps_old_relay_online() -> TestResult {
-    use super::tls_retry::native_tls_config;
-
-    let mapped_wildcard: std::net::SocketAddr = "[::ffff:0.0.0.0]:0".parse()?;
-    let (_state, runtime, space, transport, bound) =
-        setup_tls_relay("mapped-wildcard-ipv6-occupied", mapped_wildcard).await?;
-    let handle = runtime.handle();
-    let ipv4_loopback = (std::net::Ipv4Addr::LOCALHOST, bound.port());
-    drop(tokio::net::TcpStream::connect(ipv4_loopback).await?);
-
-    let ipv6_loopback: std::net::SocketAddr = (std::net::Ipv6Addr::LOCALHOST, bound.port()).into();
-    let occupied_v6 = std::net::TcpListener::bind(ipv6_loopback)?;
-    assert!(
-        handle
-            .set_relay_configuration(native_tls_config(space, ipv6_loopback, transport))
-            .await
-            .is_err()
-    );
-    assert_relay_state(&handle, (bound, mapped_wildcard), true).await?;
-    drop(tokio::net::TcpStream::connect(ipv4_loopback).await?);
-
-    drop(occupied_v6);
-    tick(&handle).await;
-    assert_relay_state(&handle, (ipv6_loopback, ipv6_loopback), false).await?;
     runtime.shutdown().await?;
     Ok(())
 }

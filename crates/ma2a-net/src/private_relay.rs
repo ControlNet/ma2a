@@ -23,7 +23,6 @@ pub struct PrivateRelayServer {
     access: PrivateRelayAccess,
     clients: Clients,
     listen_addr: SocketAddr,
-    ipv6_only: Option<bool>,
     native_tls: bool,
     pending_disconnects: PendingDisconnects,
 }
@@ -49,40 +48,6 @@ impl PrivateRelayServer {
         access: PrivateRelayAccess,
         preloaded_tls: Option<LoadedRelayTls>,
     ) -> Result<Self, PrivateRelayServerError> {
-        Self::spawn_with_tls_and_probes(
-            config,
-            access,
-            (
-                preloaded_tls,
-                (probe_ipv6_wildcard_only_v6, probe_ipv6_wildcard_only_v6),
-            ),
-        )
-        .await
-    }
-
-    #[doc(hidden)]
-    /// Test-only entrypoint with explicit before/after IPv6-only probes.
-    ///
-    /// # Errors
-    /// Returns [`PrivateRelayServerError`] when TLS loading or relay startup fails closed.
-    pub async fn spawn_with_probes_for_test(
-        config: &PrivateRelayProviderConfig,
-        access: PrivateRelayAccess,
-        (preloaded_tls, (before, after)): (Option<LoadedRelayTls>, (Option<bool>, Option<bool>)),
-    ) -> Result<Self, PrivateRelayServerError> {
-        Self::spawn_with_tls_and_probes(config, access, (preloaded_tls, (|| before, || after)))
-            .await
-    }
-
-    async fn spawn_with_tls_and_probes<B, A>(
-        config: &PrivateRelayProviderConfig,
-        access: PrivateRelayAccess,
-        (preloaded_tls, (probe_before, probe_after)): (Option<LoadedRelayTls>, (B, A)),
-    ) -> Result<Self, PrivateRelayServerError>
-    where
-        B: FnOnce() -> Option<bool>,
-        A: FnOnce() -> Option<bool>,
-    {
         let bind_addr = canonical_socket_addr(config.listen_addr());
         let (relay, native_tls) = match config.transport() {
             PrivateRelayTransport::NativeTls(tls) => {
@@ -114,8 +79,6 @@ impl PrivateRelayServer {
         relay.access = Arc::new(access.clone());
         let mut server_config = ServerConfig::default();
         server_config.relay = Some(relay);
-        let wildcard_v6 = matches!(bind_addr.ip(), IpAddr::V6(v6) if v6.is_unspecified());
-        let before_only_v6 = if wildcard_v6 { probe_before() } else { None };
         let server = Server::spawn(server_config)
             .await
             .map_err(PrivateRelayServerError::Spawn)?;
@@ -130,9 +93,6 @@ impl PrivateRelayServer {
             server.http_addr()
         }
         .ok_or(PrivateRelayServerError::MissingListener)?;
-        let ipv6_only = wildcard_v6
-            .then(|| resolve_ipv6_wildcard_only_v6(before_only_v6, probe_after()))
-            .flatten();
         let pending_disconnects = PendingDisconnects::spawn(access.clone(), clients.clone());
         Ok(Self {
             configuration: config.clone(),
@@ -140,7 +100,6 @@ impl PrivateRelayServer {
             access,
             clients,
             listen_addr,
-            ipv6_only,
             native_tls,
             pending_disconnects,
         })
@@ -154,11 +113,6 @@ impl PrivateRelayServer {
     /// Returns the actual relay listener address.
     pub const fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
-    }
-
-    /// Returns the bound `IPV6_V6ONLY` mode when listening on the native IPv6 wildcard (`[::]`).
-    pub const fn listener_ipv6_only(&self) -> Option<bool> {
-        self.ipv6_only
     }
 
     /// Returns whether the embedded relay terminates TLS itself.
@@ -196,18 +150,6 @@ pub const fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
         },
         SocketAddr::V4(_) => addr,
     }
-}
-
-const fn resolve_ipv6_wildcard_only_v6(before: Option<bool>, after: Option<bool>) -> Option<bool> {
-    match (before, after) {
-        (Some(before), Some(after)) if before == after => Some(before),
-        _ => None,
-    }
-}
-
-fn probe_ipv6_wildcard_only_v6() -> Option<bool> {
-    let socket = tokio::net::TcpSocket::new_v6().ok()?;
-    rustix::net::sockopt::ipv6_v6only(&socket).ok()
 }
 
 /// Private relay startup or lifecycle failure.

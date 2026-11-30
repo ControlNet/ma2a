@@ -36,11 +36,6 @@ pub struct RuntimeHandle {
     #[cfg(test)]
     control_round_gate:
         std::sync::Arc<std::sync::Mutex<Option<super::maintenance::ControlRoundGate>>>,
-    #[cfg(all(test, any(target_os = "linux", windows)))]
-    pub(crate) proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
-    #[cfg(all(test, any(target_os = "linux", windows)))]
-    pub(crate) relay_ipv6_only_probes:
-        std::sync::Arc<std::sync::Mutex<Option<super::maintenance::RelayIpv6Probes>>>,
 }
 
 impl RuntimeHandle {
@@ -100,11 +95,6 @@ impl RuntimeHandle {
         #[cfg(test)] control_round_gate: std::sync::Arc<
             std::sync::Mutex<Option<super::maintenance::ControlRoundGate>>,
         >,
-        #[cfg(all(test, any(target_os = "linux", windows)))]
-        proposed_ipv6_only_override: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
-        #[cfg(all(test, any(target_os = "linux", windows)))] relay_ipv6_only_probes: std::sync::Arc<
-            std::sync::Mutex<Option<super::maintenance::RelayIpv6Probes>>,
-        >,
     ) -> Self {
         Self {
             commands,
@@ -124,10 +114,6 @@ impl RuntimeHandle {
             candidate_refresh_attempts,
             #[cfg(test)]
             control_round_gate,
-            #[cfg(all(test, any(target_os = "linux", windows)))]
-            proposed_ipv6_only_override,
-            #[cfg(all(test, any(target_os = "linux", windows)))]
-            relay_ipv6_only_probes,
         }
     }
 

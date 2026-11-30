@@ -3,10 +3,7 @@ use crate::Runtime;
 use ma2a_store::{Repository, StoreConfig};
 
 mod failures;
-mod ipv6_wildcard;
 mod same_port_deactivation;
-#[cfg(target_os = "linux")]
-mod scoped_ipv6;
 mod tls_generation;
 mod tls_retry;
 mod view_sequence;
@@ -33,6 +30,21 @@ async fn fixed_listener_reconfiguration_does_not_bind_over_its_own_server() -> T
         handle.relay_status().await?.private_listen_addr,
         Some(address)
     );
+    drop(tokio::net::TcpStream::connect(address).await?);
+
+    // Reconfiguring to another port stops the old server and comes back up serving on the new port.
+    let second_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let second_address = second_listener.local_addr()?;
+    drop(second_listener);
+    desired.listener_address = Some(second_address.to_string());
+    handle.set_relay_configuration(desired.clone()).await?;
+    assert_eq!(
+        handle.relay_status().await?.private_listen_addr,
+        Some(second_address)
+    );
+    drop(tokio::net::TcpStream::connect(second_address).await?);
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+
     let status = handle.relay_status().await?;
     assert!(!status.convergence_pending);
     assert_eq!(
@@ -43,7 +55,7 @@ async fn fixed_listener_reconfiguration_does_not_bind_over_its_own_server() -> T
     let restarted = Runtime::start(config).await?;
     assert_eq!(
         restarted.handle().relay_status().await?.private_listen_addr,
-        Some(address)
+        Some(second_address)
     );
     restarted
         .handle()
@@ -57,7 +69,11 @@ async fn fixed_listener_reconfiguration_does_not_bind_over_its_own_server() -> T
             .applied_private
             .is_none()
     );
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    assert!(
+        tokio::net::TcpStream::connect(second_address)
+            .await
+            .is_err()
+    );
     restarted.shutdown().await?;
     Ok(())
 }

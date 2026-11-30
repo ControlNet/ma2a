@@ -145,8 +145,7 @@ async fn superseded_maintenance_tls_success_at_same_paths_is_discarded() -> Test
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_tls_file_error_for_current_generation_keeps_working_listener_and_retries()
--> TestResult {
+async fn late_tls_file_error_for_current_generation_stays_pending_and_retries() -> TestResult {
     let _gate_guard = TLS_LOAD_GATE_TEST_LOCK.lock().await;
     let state = TempState::new("tls-late-file-error")?;
     let transport = write_tls_fixture(&state)?;
@@ -188,8 +187,8 @@ async fn late_tls_file_error_for_current_generation_keeps_working_listener_and_r
     assert!(handle.status().await?.is_ready());
     let pending = handle.relay_status().await?;
     assert!(pending.convergence_pending);
-    assert_eq!(pending.private_listen_addr, Some(old_addr));
-    let _old_connection = tokio::net::TcpStream::connect(old_addr).await?;
+    assert!(pending.private_listen_addr.is_none());
+    assert!(tokio::net::TcpStream::connect(old_addr).await.is_err());
 
     // Restore the certificate and free the port; normal maintenance converges.
     std::fs::write(certificate_path, &cert_backup)?;

@@ -50,10 +50,6 @@ impl Actor {
             Arc::clone(&maintenance.candidate_refresh_attempts),
             #[cfg(test)]
             Arc::clone(&maintenance.control_round_gate),
-            #[cfg(all(test, any(target_os = "linux", windows)))]
-            Arc::clone(&maintenance.proposed_ipv6_only_override),
-            #[cfg(all(test, any(target_os = "linux", windows)))]
-            Arc::clone(&maintenance.relay_ipv6_only_probes),
         );
         let control_sync_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let actor = Self {

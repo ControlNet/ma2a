@@ -265,7 +265,6 @@ async fn mapped_ipv4_addresses_bind_as_normalized_ipv4_listeners() -> TestResult
         let plain = server.server.http_addr().ok_or("no plain listener")?;
         assert_eq!(server.listen_addr().ip(), expected_ip);
         assert!(plain.is_ipv4(), "{plain}");
-        assert_eq!(server.listener_ipv6_only(), None);
         server.shutdown().await?;
     }
     let _cleanup = fs::remove_dir_all(&directory);

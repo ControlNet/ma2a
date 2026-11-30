@@ -1,17 +1,9 @@
 //! Durable relay configuration is desired state; the server owns its applied configuration.
-mod overlap;
 
 use super::Actor;
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use ma2a_net::{
     PrivateRelayAccess, PrivateRelayProviderConfig, PrivateRelayServer, RuntimeRelayConfiguration,
-};
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use overlap::find_bindable_link_local_pair;
-#[cfg(all(test, any(target_os = "linux", windows)))]
-pub(crate) use overlap::probe_proposed_ipv6_wildcard_mode_with;
-pub(crate) use overlap::{
-    Ipv6WildcardMode, ListenerEndpoint, listeners_conflict, probe_proposed_ipv6_wildcard_mode,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,45 +84,11 @@ impl Actor {
         if applied == desired && mode == PrivateRelayApply::IfChanged {
             return Ok(());
         }
-        // A conflicting listener must release the current socket first.
-        // Non-conflicting listeners can prepare the replacement while the old server serves.
-        let conflicts =
-            self.private_relay_server
-                .as_ref()
-                .zip(desired)
-                .is_some_and(|(old, new)| {
-                    let bound = ListenerEndpoint::new(
-                        old.listen_addr(),
-                        old.listener_ipv6_only().map(Ipv6WildcardMode::from_only_v6),
-                    );
-                    #[cfg(all(test, any(target_os = "linux", windows)))]
-                    let proposed_mode = probe_proposed_ipv6_wildcard_mode_with(
-                        new.listen_addr(),
-                        *self
-                            .maintenance
-                            .proposed_ipv6_only_override
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
-                    #[cfg(not(all(test, any(target_os = "linux", windows))))]
-                    let proposed_mode = probe_proposed_ipv6_wildcard_mode(new.listen_addr());
-                    let proposed = ListenerEndpoint::new(new.listen_addr(), proposed_mode);
-                    listeners_conflict(bound, proposed)
-                });
-        if conflicts || desired.is_none() {
-            self.stop_private_relay().await?;
-        }
-        let replacement = match desired {
+        self.stop_private_relay().await?;
+        self.private_relay_server = match desired {
             Some(provider) => Some(self.spawn_private_relay(provider, preloaded_tls).await?),
             None => None,
         };
-        if let Err(error) = self.stop_private_relay().await {
-            if let Some(server) = replacement {
-                let _shutdown = server.shutdown().await;
-            }
-            return Err(error);
-        }
-        self.private_relay_server = replacement;
         Ok(())
     }
 
@@ -149,28 +107,9 @@ impl Actor {
                 .relay_authorizations(self.state.endpoint_id)
                 .await?,
         );
-        #[cfg(all(test, any(target_os = "linux", windows)))]
-        let spawned = {
-            let probes = *self
-                .maintenance
-                .relay_ipv6_only_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match probes {
-                Some(probes) => {
-                    PrivateRelayServer::spawn_with_probes_for_test(
-                        provider,
-                        access,
-                        (preloaded_tls, (probes.before, probes.after)),
-                    )
-                    .await
-                }
-                None => PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls).await,
-            }
-        };
-        #[cfg(not(all(test, any(target_os = "linux", windows))))]
-        let spawned = PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls).await;
-        spawned.map_err(|error| RuntimeError::new(RuntimeErrorKind::PrivateRelay(error)))
+        PrivateRelayServer::spawn_with_tls(provider, access, preloaded_tls)
+            .await
+            .map_err(|error| RuntimeError::new(RuntimeErrorKind::PrivateRelay(error)))
     }
 
     async fn stop_private_relay(&mut self) -> Result<(), RuntimeError> {
