@@ -39,7 +39,7 @@ listener Iroh adds for its captive-portal check binds an ephemeral port on loopb
 
 Startup fails closed unless:
 
-- the certificate and key are opened without following links, verified from the open handles, and
+- the certificate and key are opened following symbolic links, verified from the open handles, and
   read with hard byte limits (on Windows, both must be local disk files on a drive letter; UNC
   shares, named pipes, and device paths are refused);
 - every certificate is currently valid;

@@ -192,7 +192,7 @@ impl TlsFileKind {
 fn read_bounded(path: &std::path::Path, kind: TlsFileKind) -> Result<Vec<u8>, RelayTlsError> {
     let maximum = kind.maximum();
     let error = kind.error();
-    let mut file = open_without_following_links(path, error)?;
+    let mut file = open_tls_file(path, error)?;
     let metadata = file.metadata().map_err(|_| error)?;
     if !metadata.is_file() || metadata.len() > maximum {
         return Err(error);
@@ -212,17 +212,14 @@ fn read_bounded(path: &std::path::Path, kind: TlsFileKind) -> Result<Vec<u8>, Re
 }
 
 #[cfg(unix)]
-fn open_without_following_links(
-    path: &std::path::Path,
-    error: RelayTlsError,
-) -> Result<File, RelayTlsError> {
+fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, RelayTlsError> {
     use rustix::fs::{Mode, OFlags};
 
     // Without NONBLOCK, opening a FIFO waits for a writer; with it the open returns and the
     // caller refuses what is not a regular file. Reads of a regular file ignore the flag.
     rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map(File::from)
@@ -230,36 +227,19 @@ fn open_without_following_links(
 }
 
 #[cfg(windows)]
-fn open_without_following_links(
-    path: &std::path::Path,
-    error: RelayTlsError,
-) -> Result<File, RelayTlsError> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-
+fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, RelayTlsError> {
     if !ma2a_store::is_local_absolute(path) {
         return Err(error);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(|_| error)?;
-    if !crate::relay_tls_windows::is_disk_file(&file)
-        || file.metadata().map_err(|_| error)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
+    let file = File::open(path).map_err(|_| error)?;
+    if !crate::relay_tls_windows::is_disk_file(&file) {
         return Err(error);
     }
     Ok(file)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_without_following_links(
-    path: &std::path::Path,
-    error: RelayTlsError,
-) -> Result<File, RelayTlsError> {
+fn open_tls_file(path: &std::path::Path, error: RelayTlsError) -> Result<File, RelayTlsError> {
     File::open(path).map_err(|_| error)
 }
 

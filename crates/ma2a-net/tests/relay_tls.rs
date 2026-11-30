@@ -107,28 +107,56 @@ async fn native_tls_and_external_termination_servers_start_on_ephemeral_ports() 
 }
 
 #[cfg(unix)]
-#[test]
-fn symlinked_tls_material_fails_closed() -> TestResult {
-    // Given
-    use std::os::unix::fs::symlink;
+#[tokio::test]
+async fn symlinked_tls_material_starts_and_checks_target_key_permissions() -> TestResult {
+    // Given: a certbot-style live/ symlink pair pointing at real PEM files under archive/.
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let state = TempState::new("relay-tls-symlink")?;
-    let (cert_path, key_path) = write_certificate_fixture(&state, "source")?;
-    let linked_cert = state.path().join("linked.cert.pem");
-    let linked_key = state.path().join("linked.key.pem");
-    symlink(&cert_path, &linked_cert)?;
-    symlink(&key_path, &linked_key)?;
+    let archive = state.path().join("archive");
+    let live = state.path().join("live");
+    fs::create_dir(&archive)?;
+    fs::create_dir(&live)?;
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
+    let cert_target = archive.join("fullchain1.pem");
+    let key_target = archive.join("privkey1.pem");
+    fs::write(&cert_target, generated.cert.pem())?;
+    fs::write(&key_target, generated.signing_key.serialize_pem())?;
+    ma2a_store::protect_private_file(&key_target, "test symlinked relay key")?;
+    let linked_cert = live.join("fullchain.pem");
+    let linked_key = live.join("privkey.pem");
+    symlink(&cert_target, &linked_cert)?;
+    symlink(&key_target, &linked_key)?;
 
-    // When
-    let certificate_result = NativeRelayTlsConfig::new(linked_cert, key_path).load_server_config();
-    let key_result = NativeRelayTlsConfig::new(cert_path, linked_key).load_server_config();
+    // When: the private relay starts using the symlink paths.
+    let space = ma2a_core::SpaceId::derive(b"symlinked-native-relay-space");
+    let config = PrivateRelayProviderConfig::new(
+        PrivateRelayProviderLocation::new(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            "https://localhost".parse::<RelayUrl>()?,
+        ),
+        vec![space],
+        PrivateRelayTransport::NativeTls(NativeRelayTlsConfig::new(
+            linked_cert.clone(),
+            linked_key.clone(),
+        )),
+    )?;
+    let access =
+        PrivateRelayAccess::new(SecretKey::from_bytes(&[0x73; 32]).public().into(), &[space]);
+    let server = PrivateRelayServer::spawn(&config, access).await?;
 
-    // Then
+    // Then: the server starts with native TLS, and loosening the target key's mode is still refused.
+    assert!(server.listen_addr().port() > 0);
+    assert!(server.uses_native_tls());
+    server.shutdown().await?;
+
+    fs::set_permissions(&key_target, fs::Permissions::from_mode(0o640))?;
+    let insecure = NativeRelayTlsConfig::new(linked_cert, linked_key).load_server_config();
     assert!(matches!(
-        certificate_result,
-        Err(RelayTlsError::CertificateFile)
+        insecure,
+        Err(RelayTlsError::InsecurePrivateKeyPermissions)
     ));
-    assert!(matches!(key_result, Err(RelayTlsError::PrivateKeyFile)));
     Ok(())
 }
 
