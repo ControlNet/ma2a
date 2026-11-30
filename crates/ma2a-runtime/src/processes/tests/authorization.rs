@@ -25,7 +25,7 @@ use ma2a_store::{ProcessCreation, ProcessTransition};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{Harness, TestResult, pipe, reaches, request_id, start};
+use super::{Harness, TestResult, pipe, reaches, request_id, start, started};
 use crate::{
     clock::SystemClock,
     processes::{ProcessHosting, ProcessManager, serve},
@@ -1416,5 +1416,37 @@ async fn persisted_expired_abort_re_adopts_already_active_authorized_child_after
     second_shutdown.cancel();
     second.0.tasks.close();
     tokio::time::timeout(Duration::from_secs(5), second.0.tasks.wait()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_remote_process_is_stopped_by_maintenance_loop_after_grant_withdrawal() -> TestResult
+{
+    let harness = Harness::new("maintain-withdraw").await?;
+    let (manager, shutdown) = harness.manager();
+    manager.fence_startup();
+    let maintain = tokio::spawn(crate::processes::run(manager.clone()));
+
+    let record = started(&harness, &manager, (131, "trap '' TERM; sleep 60")).await?;
+    reaches(&manager, record.id, ProcessState::Running).await?;
+
+    let withdrawn_at = tokio::time::Instant::now();
+    harness.withdraw_creator().await?;
+
+    let ended = tokio::time::timeout(
+        Duration::from_secs(10),
+        reaches(&manager, record.id, ProcessState::Terminated),
+    )
+    .await
+    .map_err(|_| "maintenance loop did not stop unauthorized Process within 10 s")??;
+    let elapsed = withdrawn_at.elapsed();
+    assert_eq!(ended.reason, Some(ProcessReason::Unauthorized));
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "withdrawal took {elapsed:?}, expected < 10 s"
+    );
+
+    shutdown.cancel();
+    maintain.await?;
     Ok(())
 }
