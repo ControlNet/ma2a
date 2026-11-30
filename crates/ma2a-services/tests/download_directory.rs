@@ -347,40 +347,6 @@ async fn trailing_separators_and_terminal_dots_are_refused_without_touching_exis
 }
 
 #[cfg(windows)]
-fn windows_short_name(path: &std::path::Path) -> std::io::Result<Option<String>> {
-    let display = path.display().to_string();
-    let plain = display.strip_prefix(r"\\?\").unwrap_or(&display);
-    let escaped = plain.replace('\'', "''");
-    let script = format!(
-        "$fso = New-Object -ComObject Scripting.FileSystemObject; \
-         if (Test-Path -LiteralPath '{escaped}' -PathType Container) {{ \
-             $fso.GetFolder('{escaped}').ShortName \
-         }} else {{ \
-             $fso.GetFile('{escaped}').ShortName \
-         }}"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "short-name lookup failed: {}",
-            output.status
-        )));
-    }
-    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let long = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if short.is_empty() || short.eq_ignore_ascii_case(&long) {
-        Ok(None)
-    } else {
-        Ok(Some(short))
-    }
-}
-
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_unicode_case_variant_destination_replaces_and_resumes() -> TestResult {
     let local = TempRoot::new("download-unicode-case")?;

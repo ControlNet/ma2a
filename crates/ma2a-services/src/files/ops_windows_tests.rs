@@ -1,7 +1,7 @@
 //! Native Windows tests for Files rename and reparse-point removal.
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -108,10 +108,10 @@ fn rename_replace_replaces_ordinary_file_and_handles_case_rename()
     // Case-only rename in the same directory with replace=true succeeds without losing data.
     rename(&root.0, (&rp("dst.txt")?, &rp("DST.txt")?), true)?;
     assert_eq!(fs::read(root.0.join("DST.txt"))?, b"new");
-    assert_eq!(
-        crate::windows_files::actual_entry_name(&root.0, OsStr::new("DST.txt"))?,
-        Some(OsString::from("DST.txt"))
-    );
+    let names = fs::read_dir(&root.0)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(names, [OsString::from("DST.txt")]);
     Ok(())
 }
 

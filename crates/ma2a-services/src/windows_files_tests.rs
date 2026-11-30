@@ -6,7 +6,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, READ_CONTROL,
 };
 
-use super::{create_protected_dir, file_id, final_path, pin_directory, pin_private_directory};
+use super::{create_protected_dir, file_id, final_path, pin, pin_private_directory};
 use crate::windows_acl::{current_user_matcher, owner_and_dacl};
 
 fn open_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -87,7 +87,7 @@ fn a_pinned_directory_and_its_parent_cannot_be_renamed() -> Result<(), Box<dyn s
     let pinned = parent.join("pinned");
     std::fs::create_dir_all(&pinned)?;
 
-    let pin = pin_directory(&pinned);
+    let pin = pin(&pinned, 0);
     let moved = std::fs::rename(&pinned, parent.join("moved"));
     let parent_moved = std::fs::rename(&parent, base.join("moved"));
 
@@ -144,62 +144,4 @@ fn create_protected_dir_and_file_accept_paths_crossing_legacy_limit()
     drop((dir_handle, reopened));
     std::fs::remove_dir_all(&canon_base)?;
     Ok(())
-}
-
-#[test]
-fn actual_entry_name_rejects_dos_wildcards_and_enforces_literal_match()
--> Result<(), Box<dyn std::error::Error>> {
-    use std::ffi::OsStr;
-
-    let base = std::env::temp_dir().join(format!("ma2a-actual-name-{}", std::process::id()));
-    let _stale = std::fs::remove_dir_all(&base);
-    std::fs::create_dir(&base)?;
-    std::fs::write(base.join("important.txt"), b"keep")?;
-
-    for wildcard in [
-        "<",
-        ">",
-        "\"",
-        "important\"",
-        "important<",
-        "important>",
-        "important*",
-        "important?",
-        "important.txt.",
-        "important.txt ",
-        "bad\x01",
-        ".",
-        "..",
-    ] {
-        assert_eq!(
-            super::actual_entry_name(&base, OsStr::new(wildcard))?,
-            None,
-            "{wildcard}: actual_entry_name must not match via wildcard or normalization"
-        );
-    }
-    assert_eq!(
-        super::actual_entry_name(&base, OsStr::new("IMPORTANT.TXT"))?,
-        Some(std::ffi::OsString::from("important.txt"))
-    );
-
-    std::fs::remove_dir_all(&base)?;
-    Ok(())
-}
-
-#[test]
-fn eq_ignore_case_matches_unicode_case_variants() {
-    use std::ffi::OsStr;
-
-    assert!(super::eq_ignore_case(
-        OsStr::new("caf\u{00e9}.txt"),
-        OsStr::new("CAF\u{00c9}.TXT")
-    ));
-    assert!(super::eq_ignore_case(
-        OsStr::new("report.txt"),
-        OsStr::new("REPORT.TXT")
-    ));
-    assert!(!super::eq_ignore_case(
-        OsStr::new("REPORT~1.TXT"),
-        OsStr::new("report-long-name.txt")
-    ));
 }

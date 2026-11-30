@@ -15,10 +15,7 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GENERIC_WRITE,
-        INVALID_HANDLE_VALUE, LocalFree,
-    },
+    Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
@@ -26,9 +23,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
-        FileDispositionInfo, FileIdInfo, FindClose, FindFirstFileW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
-        SetFileInformationByHandle, WIN32_FIND_DATAW,
+        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetFullPathNameW, SetFileInformationByHandle,
     },
 };
 
@@ -152,35 +148,12 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
-mod lookup;
 mod pin;
 mod verbatim;
 
-pub use lookup::{actual_entry_name, eq_ignore_case};
 pub(crate) use pin::pin;
-pub use pin::{pin_directory, pin_private_directory};
+pub use pin::pin_private_directory;
 use verbatim::{is_verbatim_or_device, wrap_verbatim};
-
-pub(super) fn find_first_entry(wide: &[u16]) -> io::Result<Option<WIN32_FIND_DATAW>> {
-    let mut data = WIN32_FIND_DATAW::default();
-    // SAFETY: [Category 8 - FFI boundary] `wide` is a live NUL-terminated UTF-16 path and `data`
-    // is valid writable storage of `WIN32_FIND_DATAW`.
-    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut data) };
-    if handle == INVALID_HANDLE_VALUE {
-        let error = io::Error::last_os_error();
-        return match error
-            .raw_os_error()
-            .and_then(|code| u32::try_from(code).ok())
-        {
-            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_MORE_FILES) => Ok(None),
-            _ => Err(error),
-        };
-    }
-    // SAFETY: [Category 8 - FFI boundary] `handle` was returned by FindFirstFileW above and is
-    // closed exactly once.
-    let _closed = unsafe { FindClose(handle) };
-    Ok(Some(data))
-}
 
 fn with_private_object<T>(
     path: &Path,
@@ -267,15 +240,6 @@ pub fn create_protected_file(path: &Path) -> io::Result<File> {
             Ok(unsafe { File::from_raw_handle(handle) })
         }
     })
-}
-
-/// Renames `from` to `to`, failing with [`io::ErrorKind::AlreadyExists`] instead of replacing
-/// an existing file or directory.
-///
-/// # Errors
-/// Returns the operating system's error.
-pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
-    crate::files::rename_windows::no_clobber_io(from, to)
 }
 
 pub(crate) fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {

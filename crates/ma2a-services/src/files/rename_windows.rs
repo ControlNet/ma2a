@@ -33,7 +33,7 @@ pub(crate) fn no_clobber_io(from: &Path, to: &Path) -> std::io::Result<()> {
 mod tests {
     use std::{fs, io, os::windows::ffi::OsStrExt as _, path::PathBuf};
 
-    use crate::windows_files::rename_no_clobber;
+    use super::no_clobber_io as rename_no_clobber;
 
     struct Cleanup(PathBuf);
 
