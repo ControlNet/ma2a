@@ -6,8 +6,8 @@ use std::{
 };
 
 use super::{
-    FilesystemPublication, KeyKind, KeyMaterial, KeyReference, KeyStore, MAX_TEMP_ATTEMPTS,
-    PublicationOperations, StoreError, permissions, sync_parent,
+    KeyKind, KeyMaterial, KeyReference, KeyStore, PublicationOperations, StoreError, permissions,
+    sync_parent,
 };
 
 static NEXT_STATE: AtomicU64 = AtomicU64::new(0);
@@ -173,88 +173,6 @@ fn formatting_a_key_write_request_never_shows_its_secret() -> TestResult {
             assert!(!shown.to_ascii_lowercase().contains("a7"), "{shown}");
             assert!(shown.contains("debug-probe"), "{shown}");
         }
-    }
-    Ok(())
-}
-
-struct SerialPublication(AtomicU64);
-
-impl SerialPublication {
-    const fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-}
-
-impl PublicationOperations for SerialPublication {
-    fn next_serial(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn hard_link(&self, temporary: &Path, destination: &Path) -> io::Result<()> {
-        FilesystemPublication.hard_link(temporary, destination)
-    }
-
-    fn remove_temporary(&self, temporary: &Path) -> io::Result<()> {
-        FilesystemPublication.remove_temporary(temporary)
-    }
-
-    fn sync_parent(&self, destination: &Path) -> Result<(), StoreError> {
-        FilesystemPublication.sync_parent(destination)
-    }
-
-    fn validate_destination(&self, destination: &Path) -> Result<(), StoreError> {
-        FilesystemPublication.validate_destination(destination)
-    }
-}
-
-#[test]
-fn write_retries_past_colliding_temporary_files_without_removing_them() -> TestResult {
-    let state = TestState::new()?;
-    let store = KeyStore::open(&state.path)?;
-    let reference = KeyReference::parse("temp-collision")?;
-    let destination = store.path_for(KeyKind::Endpoint, &reference);
-    let collision_zero = destination.with_extension(format!("tmp-{}-0", std::process::id()));
-    let collision_one = destination.with_extension(format!("tmp-{}-1", std::process::id()));
-    drop(permissions::create_new_private_file(
-        &collision_zero,
-        "stale temporary file",
-    )?);
-    drop(permissions::create_new_private_file(
-        &collision_one,
-        "stale temporary file",
-    )?);
-    let secret = [0x44; 32];
-
-    store.write_with_operations(
-        KeyMaterial::new(KeyKind::Endpoint, &reference, &secret),
-        &SerialPublication::new(),
-    )?;
-
-    assert_eq!(store.read(KeyKind::Endpoint, &reference)?.as_ref(), secret);
-    assert!(collision_zero.exists());
-    assert!(collision_one.exists());
-
-    let blocked = KeyReference::parse("temp-collision-exhausted")?;
-    let blocked_dest = store.path_for(KeyKind::Endpoint, &blocked);
-    let mut occupied = Vec::new();
-    for index in 0..MAX_TEMP_ATTEMPTS {
-        let collision = blocked_dest.with_extension(format!("tmp-{}-{index}", std::process::id()));
-        drop(permissions::create_new_private_file(
-            &collision,
-            "stale temporary file",
-        )?);
-        occupied.push(collision);
-    }
-    let exhausted = store.write_with_operations(
-        KeyMaterial::new(KeyKind::Endpoint, &blocked, &secret),
-        &SerialPublication::new(),
-    );
-    assert!(
-        matches!(exhausted, Err(StoreError::Io(ref error)) if error.kind() == io::ErrorKind::AlreadyExists),
-        "{exhausted:?}"
-    );
-    for collision in &occupied {
-        assert!(collision.exists());
     }
     Ok(())
 }

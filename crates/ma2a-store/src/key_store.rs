@@ -3,18 +3,15 @@ use std::{
     fs::{self, File},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
+use ma2a_core::RequestId;
 use zeroize::Zeroizing;
 
 use crate::{StoreError, permissions};
 
 #[cfg(test)]
 mod tests;
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-const MAX_TEMP_ATTEMPTS: usize = 64;
 
 /// The two private-key classes allowed in Phase 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,9 +136,6 @@ pub struct KeyStore {
 }
 
 trait PublicationOperations {
-    fn next_serial(&self) -> u64 {
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    }
     fn hard_link(&self, temporary: &Path, destination: &Path) -> std::io::Result<()>;
     fn remove_temporary(&self, temporary: &Path) -> std::io::Result<()>;
     fn sync_parent(&self, destination: &Path) -> Result<(), StoreError>;
@@ -265,29 +259,16 @@ impl KeyStore {
         secret: &[u8],
         operations: &impl PublicationOperations,
     ) -> Result<PathBuf, StoreError> {
-        let pid = std::process::id();
-        let mut attempt = 0;
-        loop {
-            let serial = operations.next_serial();
-            let candidate = destination.with_extension(format!("tmp-{pid}-{serial}"));
-            match permissions::create_new_private_file(&candidate, "protected-key temporary file") {
-                Ok(mut file) => {
-                    if let Err(error) = file.write_all(secret).and_then(|()| file.sync_all()) {
-                        drop(file);
-                        let _cleanup_result = operations.remove_temporary(&candidate);
-                        return Err(error.into());
-                    }
-                    return Ok(candidate);
-                }
-                Err(StoreError::Io(error))
-                    if error.kind() == std::io::ErrorKind::AlreadyExists
-                        && attempt + 1 < MAX_TEMP_ATTEMPTS =>
-                {
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
+        let suffix = u128::from_ne_bytes(*RequestId::random()?.as_bytes());
+        let candidate = destination.with_extension(format!("tmp-{suffix:032x}"));
+        let mut file =
+            permissions::create_new_private_file(&candidate, "protected-key temporary file")?;
+        if let Err(error) = file.write_all(secret).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _cleanup_result = operations.remove_temporary(&candidate);
+            return Err(error.into());
         }
+        Ok(candidate)
     }
 
     fn validate_all(&self) -> Result<(), StoreError> {
