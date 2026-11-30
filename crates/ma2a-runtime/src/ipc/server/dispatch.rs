@@ -131,19 +131,6 @@ async fn answer(
     }
 }
 
-/// Mutations that read state before validating and writing in a separate Store/Actor step.
-fn needs_rmw_serialization(operation: &str) -> bool {
-    matches!(
-        operation,
-        "service_expose"
-            | "service_unexpose"
-            | "private_relay_configure"
-            | "private_relay_disable"
-            | "public_relay_configure"
-            | "public_relay_disable"
-    )
-}
-
 async fn dispatch(input: &[u8], context: &ConnectionContext) -> Result<(Vec<u8>, bool), IpcError> {
     let command = api::decode_command(input)?;
     let fingerprint = match command.request_id() {
@@ -165,11 +152,6 @@ async fn dispatch(input: &[u8], context: &ConnectionContext) -> Result<(Vec<u8>,
             }
         }
     }
-    let _rmw = if needs_rmw_serialization(command.operation()) {
-        Some(context.rmw_lock.lock().await)
-    } else {
-        None
-    };
     let status = context.handle.status().await?;
     let (result, response_revision) = match fingerprint {
         Some((request_id, value)) => {

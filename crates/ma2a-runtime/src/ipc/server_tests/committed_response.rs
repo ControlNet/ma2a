@@ -104,7 +104,6 @@ async fn read_receipts_ignore_an_older_dispatch_status() -> TestResult {
         paths: server.paths.clone(),
         handle: handle.clone(),
         control: server.control.clone(),
-        rmw_lock: Arc::clone(&server.rmw_lock),
         shutdown_sender,
         web: None,
         identity: Arc::clone(&server.identity),

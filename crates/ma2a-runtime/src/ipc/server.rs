@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -50,8 +50,6 @@ pub struct LocalApiServer {
     paths: IpcPaths,
     handle: RuntimeHandle,
     control: CurrentUserRuntime,
-    /// Serializes multi-step read-modify-write local mutations (exposure bounds and relay config).
-    rmw_lock: Arc<Mutex<()>>,
     web: Option<crate::web::WebLifecycle>,
     identity: Arc<DaemonIdentity>,
     #[cfg(test)]
@@ -91,7 +89,6 @@ impl LocalApiServer {
             paths,
             handle,
             control,
-            rmw_lock: Arc::new(Mutex::new(())),
             web: None,
             identity: Arc::new(identity),
             #[cfg(test)]
@@ -177,7 +174,6 @@ impl LocalApiServer {
                         paths: self.paths.clone(),
                         handle: self.handle.clone(),
                         control: self.control.clone(),
-                        rmw_lock: Arc::clone(&self.rmw_lock),
                         shutdown_sender: shutdown_sender.clone(),
                         web: self.web.clone(),
                         identity: Arc::clone(&self.identity),
@@ -248,7 +244,6 @@ struct ConnectionContext {
     paths: IpcPaths,
     handle: RuntimeHandle,
     control: CurrentUserRuntime,
-    rmw_lock: Arc<Mutex<()>>,
     shutdown_sender: mpsc::Sender<()>,
     web: Option<crate::web::WebLifecycle>,
     identity: Arc<DaemonIdentity>,
