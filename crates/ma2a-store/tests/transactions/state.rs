@@ -193,14 +193,14 @@ fn signed_membership_and_relay_metadata_are_persisted() -> TestResult {
     );
     assert_eq!(repository.revision()?, revision);
     assert_eq!(repository.reserve_private_relay_sequence()?, 1);
-    repository.record_relay_observation(&RelayObservation {
+    repository.replace_relay_observations(&[RelayObservation {
         relay_url: "https://relay.invalid".to_owned(),
         observed_at_ms: 70,
         expires_at_ms: 90,
         reachable: true,
         latency_ms: Some(4),
         observed_state: b"observed".to_vec(),
-    })?;
+    }])?;
     drop(repository);
 
     // Then

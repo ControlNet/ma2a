@@ -1,6 +1,6 @@
 use crate::{
-    EndpointObservationUpdate, RelayConfiguration, RelayObservation, RelayTransportConfiguration,
-    Repository, RuntimeMetadata, RuntimeMetadataUpdate, StoreError, repository::increment_revision,
+    EndpointObservationUpdate, RelayConfiguration, RelayTransportConfiguration, Repository,
+    RuntimeMetadata, RuntimeMetadataUpdate, StoreError, repository::increment_revision,
 };
 
 impl Repository {
@@ -169,36 +169,6 @@ impl Repository {
                 [space_id.as_bytes().as_slice()],
             )?;
         }
-        let revision = increment_revision(&transaction)?;
-        transaction.commit()?;
-        Ok(revision)
-    }
-
-    /// Replaces the latest expiring observation for one relay URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] when relay observation state cannot be committed.
-    pub fn record_relay_observation(
-        &mut self,
-        observation: &RelayObservation,
-    ) -> Result<u64, StoreError> {
-        let transaction = self.immediate()?;
-        transaction.execute(
-            "INSERT INTO relay_observations(relay_url, observed_at_ms, expires_at_ms,
-             reachable, latency_ms, observed_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(relay_url) DO UPDATE SET observed_at_ms = excluded.observed_at_ms,
-             expires_at_ms = excluded.expires_at_ms, reachable = excluded.reachable,
-             latency_ms = excluded.latency_ms, observed_state = excluded.observed_state",
-            (
-                observation.relay_url.as_str(),
-                observation.observed_at_ms,
-                observation.expires_at_ms,
-                observation.reachable,
-                observation.latency_ms,
-                observation.observed_state.as_slice(),
-            ),
-        )?;
         let revision = increment_revision(&transaction)?;
         transaction.commit()?;
         Ok(revision)
