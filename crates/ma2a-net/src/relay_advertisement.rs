@@ -121,18 +121,27 @@ impl PrivateRelayAdvertisementPublisher {
         // bytes no longer decode, so a clock step back never advances or backdates that Space.
         for space_id in effective_spaces {
             let current = repository.relay_advertisement(space_id, provider_endpoint_id)?;
+            let keeps_active = current.as_ref().is_some_and(|current| {
+                current.is_active()
+                    && SignedPrivateRelayAdvertisementV1::parse_canonical_bytes(
+                        current.signed_advertisement(),
+                    )
+                    .is_ok_and(|signed| {
+                        signed.advertisement().relay_url() == self.config.public_relay_url()
+                    })
+            });
             if current.as_ref().is_some_and(|current| {
                 u64::try_from(current.issued_at_ms())
                     .is_ok_and(|issued| request.issued_at_ms < issued)
             }) {
                 clock_behind = true;
-                if current.is_some_and(|current| current.is_active()) {
+                if keeps_active {
                     active_spaces.push(space_id);
                 }
             } else if request
                 .skip_spaces
                 .is_some_and(|skip| skip.contains(&space_id))
-                && current.is_some_and(|current| current.is_active())
+                && keeps_active
             {
                 active_spaces.push(space_id);
             } else {

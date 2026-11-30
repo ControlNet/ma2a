@@ -10,8 +10,6 @@ mod processes;
 mod relay;
 mod services;
 mod snapshot;
-#[cfg(test)]
-mod test_support;
 
 use crate::{
     RuntimeClock as _,
@@ -185,16 +183,13 @@ impl StoreClient {
         response.await.map_err(channel_error)?
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mailbox method mirrors its command payload"
-    )]
     pub(crate) async fn publish_relay_advertisements(
         &self,
-        publisher: ma2a_net::PrivateRelayAdvertisementPublisher,
-        local_endpoint_id: ma2a_core::EndpointId,
-        window: (u64, u64, crate::store::RelayExpiryPolicy),
-        skip_spaces: std::collections::BTreeSet<ma2a_core::SpaceId>,
+        (publisher, local_endpoint_id): (
+            ma2a_net::PrivateRelayAdvertisementPublisher,
+            ma2a_core::EndpointId,
+        ),
+        (window, skip_spaces): ((u64, u64), std::collections::BTreeSet<ma2a_core::SpaceId>),
     ) -> Result<crate::store::RelayPublicationResult, RuntimeError> {
         let (reply, response) = oneshot::channel();
         self.send(StoreCommand::PublishRelayAdvertisements {

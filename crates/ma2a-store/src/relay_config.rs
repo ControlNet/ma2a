@@ -98,47 +98,13 @@ impl Repository {
         advance: &ValidatedRelayAdvertisement,
     ) -> Result<RelayAdvertisementOutcome, StoreError> {
         let transaction = self.immediate()?;
-        let current = transaction
-            .query_row(
-                "SELECT sequence, advertisement_hash, signed_advertisement
-                 FROM relay_advertisement_state
-                 WHERE space_id = ?1 AND relay_endpoint_id = ?2",
-                (
-                    advance.space_id().as_bytes().as_slice(),
-                    advance.provider_endpoint_id().as_bytes().as_slice(),
-                ),
-                |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((sequence, hash, signed)) = current {
-            let outcome = match advance.sequence().cmp(&sequence) {
-                std::cmp::Ordering::Less => RelayAdvertisementOutcome::Rollback {
-                    current_sequence: sequence,
-                },
-                std::cmp::Ordering::Equal
-                    if hash.as_slice() == advance.advertisement_hash()
-                        && signed == advance.signed_advertisement() =>
-                {
-                    RelayAdvertisementOutcome::Idempotent {
-                        current_sequence: sequence,
-                    }
-                }
-                std::cmp::Ordering::Equal => RelayAdvertisementOutcome::Fork {
-                    current_sequence: sequence,
-                },
-                std::cmp::Ordering::Greater => {
-                    return commit_advertisement(transaction, advance);
-                }
-            };
+        if let Some(outcome) = check_advertisement_high_water(&transaction, advance)? {
             return Ok(outcome);
         }
-        commit_advertisement(transaction, advance)
+        upsert_advertisement(&transaction, advance)?;
+        let revision = increment_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(RelayAdvertisementOutcome::Advanced { revision })
     }
 
     /// Loads the current signed advertisement for one exact Space and provider.
@@ -252,10 +218,54 @@ impl Repository {
     }
 }
 
-fn commit_advertisement(
-    transaction: rusqlite::Transaction<'_>,
+pub(crate) fn check_advertisement_high_water(
+    transaction: &rusqlite::Transaction<'_>,
     advance: &ValidatedRelayAdvertisement,
-) -> Result<RelayAdvertisementOutcome, StoreError> {
+) -> Result<Option<RelayAdvertisementOutcome>, StoreError> {
+    let current = transaction
+        .query_row(
+            "SELECT sequence, advertisement_hash, signed_advertisement
+             FROM relay_advertisement_state
+             WHERE space_id = ?1 AND relay_endpoint_id = ?2",
+            (
+                advance.space_id().as_bytes().as_slice(),
+                advance.provider_endpoint_id().as_bytes().as_slice(),
+            ),
+            |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((sequence, hash, signed)) = current else {
+        return Ok(None);
+    };
+    match advance.sequence().cmp(&sequence) {
+        std::cmp::Ordering::Less => Ok(Some(RelayAdvertisementOutcome::Rollback {
+            current_sequence: sequence,
+        })),
+        std::cmp::Ordering::Equal
+            if hash.as_slice() == advance.advertisement_hash()
+                && signed == advance.signed_advertisement() =>
+        {
+            Ok(Some(RelayAdvertisementOutcome::Idempotent {
+                current_sequence: sequence,
+            }))
+        }
+        std::cmp::Ordering::Equal => Ok(Some(RelayAdvertisementOutcome::Fork {
+            current_sequence: sequence,
+        })),
+        std::cmp::Ordering::Greater => Ok(None),
+    }
+}
+
+pub(crate) fn upsert_advertisement(
+    transaction: &rusqlite::Transaction<'_>,
+    advance: &ValidatedRelayAdvertisement,
+) -> Result<(), StoreError> {
     transaction.execute(
         "INSERT INTO relay_advertisement_state(space_id, relay_endpoint_id, sequence,
          issued_at_ms, expires_at_ms, active, advertisement_hash, signed_advertisement)
@@ -275,7 +285,5 @@ fn commit_advertisement(
             advance.signed_advertisement(),
         ),
     )?;
-    let revision = increment_revision(&transaction)?;
-    transaction.commit()?;
-    Ok(RelayAdvertisementOutcome::Advanced { revision })
+    Ok(())
 }

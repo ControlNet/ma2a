@@ -158,9 +158,8 @@ async fn occupied_listener_retains_desired_state_and_retries_without_republicati
     Ok(())
 }
 
-use super::partial_relay_publication_test::activity_reconciliation_test::{
-    add_peer, respond_has_relay_advertisement,
-};
+mod support;
+use support::{add_peer, respond_has_relay_advertisement};
 
 #[tokio::test(start_paused = true)]
 async fn restart_with_temporarily_occupied_private_listener_retains_pending_role() -> TestResult {

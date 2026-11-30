@@ -109,12 +109,10 @@ pub(crate) enum StoreCommand {
     PublishRelayAdvertisements {
         publisher: ma2a_net::PrivateRelayAdvertisementPublisher,
         local_endpoint_id: ma2a_core::EndpointId,
-        window: (u64, u64, super::RelayExpiryPolicy),
+        window: (u64, u64),
         skip_spaces: std::collections::BTreeSet<ma2a_core::SpaceId>,
         reply: oneshot::Sender<Result<super::RelayPublicationResult, RuntimeError>>,
     },
-    #[cfg(test)]
-    RelayPublicationTest(super::local_control::RelayPublicationTestCommand),
     ReconcileRelayActivity {
         local_endpoint_id: ma2a_core::EndpointId,
         active_spaces: Vec<ma2a_core::SpaceId>,

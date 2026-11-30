@@ -5,7 +5,6 @@ mod identity;
 mod local_control;
 mod membership;
 mod mutation_replay;
-mod pending_relay;
 mod relay_state;
 mod runner;
 #[cfg(test)]
@@ -20,11 +19,8 @@ pub(crate) use crate::store_client::channel_error;
 pub(crate) use command::StoreCommand;
 pub(crate) use grant::{GrantRefusal, GrantResult, OwnedMemberGrant, SERVICE_CAPABILITIES};
 pub(crate) use identity::Identity;
-#[cfg(test)]
-pub(crate) use local_control::RelayPublicationTestCommand;
 pub(crate) use membership::{OwnedMemberRevocation, RemovedMember};
 pub(crate) use mutation_replay::MutationReplayCommand;
-pub(crate) use pending_relay::RelayExpiryPolicy;
 pub(crate) use services::{ProcessJob, ServiceGrant, ServiceStoreCommand, authorize};
 
 /// Everything one enrollment commit needs from the caller.
@@ -68,7 +64,4 @@ pub(crate) struct StoreBackend {
     repository: Repository,
     key_store: KeyStore,
     lookup_version: u64,
-    pending_relay_publication: Option<pending_relay::PendingRelayPublication>,
-    #[cfg(test)]
-    relay_publication_fail_after: Option<usize>,
 }

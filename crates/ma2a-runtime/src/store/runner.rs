@@ -162,15 +162,9 @@ impl StoreBackend {
                 skip_spaces,
                 reply,
             } => drop(reply.send(self.publish_relay_advertisements(
-                &publisher,
-                local_endpoint_id,
-                window,
-                &skip_spaces,
+                (&publisher, local_endpoint_id),
+                (window, &skip_spaces),
             ))),
-            #[cfg(test)]
-            StoreCommand::RelayPublicationTest(command) => {
-                self.dispatch_relay_publication_test(command);
-            }
             StoreCommand::ReconcileRelayActivity {
                 local_endpoint_id,
                 active_spaces,

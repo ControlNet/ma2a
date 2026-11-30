@@ -1,9 +1,4 @@
-use super::{
-    super::partial_relay_publication_test::activity_reconciliation_test::{
-        add_peer, respond_has_relay_advertisement,
-    },
-    TempState, TestResult, tick,
-};
+use super::{TempState, TestResult, add_peer, respond_has_relay_advertisement, tick};
 use crate::{
     Runtime,
     actor::{maintenance::FaultPoint, relay_lifecycle_test::enabled_configuration},
