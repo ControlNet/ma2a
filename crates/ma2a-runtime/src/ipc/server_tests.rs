@@ -20,6 +20,8 @@ mod agent_lifecycle;
 mod agent_revisions;
 #[path = "server_tests/committed_response.rs"]
 mod committed_response;
+#[path = "server_tests/concurrent_replay.rs"]
+mod concurrent_replay;
 #[path = "server_tests/control_sync_peers.rs"]
 mod control_sync_peers;
 #[path = "server_tests/control_sync_waiters.rs"]
@@ -40,6 +42,8 @@ mod invite_refusals;
 mod large_snapshot;
 #[path = "server_tests/lifecycle.rs"]
 mod lifecycle;
+#[path = "server_tests/mutation_failure_table.rs"]
+mod mutation_failure_table;
 #[path = "server_tests/no_effect_refusals.rs"]
 mod no_effect_refusals;
 #[path = "server_tests/pending_replay.rs"]
