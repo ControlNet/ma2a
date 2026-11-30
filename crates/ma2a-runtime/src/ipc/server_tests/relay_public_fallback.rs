@@ -82,7 +82,7 @@ async fn assert_public_fallback_roundtrip(
     assert!(stored.public_fallback_enabled);
     assert_eq!(
         stored.public_relay_urls,
-        vec!["https://fallback.example.invalid/".to_owned()]
+        vec!["https://fallback.example.invalid".to_owned()]
     );
     assert_eq!(
         served

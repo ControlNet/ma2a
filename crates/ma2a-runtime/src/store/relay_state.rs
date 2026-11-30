@@ -9,11 +9,18 @@ impl StoreBackend {
             Result<ma2a_store::Committed<ma2a_store::RelayConfiguration>, RuntimeError>,
         >,
     ) {
-        let _unsent = reply.send(
-            self.repository
-                .relay_configuration_committed()
-                .map_err(Into::into),
-        );
+        let result = self
+            .repository
+            .relay_configuration_committed()
+            .map(|committed| {
+                let revision = committed.revision();
+                ma2a_store::Committed::new(
+                    revision,
+                    usable_relay_configuration(&committed.into_value()),
+                )
+            })
+            .map_err(Into::into);
+        let _unsent = reply.send(result);
     }
 
     pub(super) fn reply_set_relay_configuration(
@@ -51,7 +58,7 @@ impl StoreBackend {
         local_endpoint_id: ma2a_core::EndpointId,
         now_ms: u64,
     ) -> Result<ma2a_net::LocalIrohRelayMap, RuntimeError> {
-        let persisted = self.repository.relay_configuration()?;
+        let persisted = usable_relay_configuration(&self.repository.relay_configuration()?);
         let runtime = ma2a_net::RuntimeRelayConfiguration::try_from(persisted).map_err(|_| {
             ma2a_store::StoreError::SchemaMismatch {
                 detail: "persisted relay configuration is invalid",
@@ -74,21 +81,14 @@ impl StoreBackend {
             .map_err(Into::into)
     }
 
-    /// Switches off each part of the stored relay configuration this Runtime cannot use, such
-    /// as one whose URL a later version refuses, so that it cannot stop the Runtime from
-    /// starting, and saves the URLs it keeps as parsed. The operator configures a switched-off
-    /// relay again.
-    pub(super) fn drop_unusable_relay_configuration(&mut self) -> Result<(), RuntimeError> {
+    /// Logs once at startup when the stored relay configuration has a part this Runtime cannot
+    /// use; each load ignores that part in memory without rewriting the Store.
+    pub(super) fn warn_unusable_relay_configuration(&self) -> Result<(), RuntimeError> {
         let stored = self.repository.relay_configuration()?;
-        let usable = usable_relay_configuration(&stored);
-        if usable.public_fallback_enabled != stored.public_fallback_enabled {
-            eprintln!("stored public relay fallback cannot be used; it is switched off");
-        }
-        if usable.private_provider_enabled != stored.private_provider_enabled {
-            eprintln!("stored private relay provider cannot be used; it is switched off");
-        }
-        if usable != stored {
-            self.repository.set_relay_configuration(&usable)?;
+        if usable_relay_configuration(&stored) != stored {
+            eprintln!(
+                "ignoring unusable stored relay configuration; configure it again to replace"
+            );
         }
         Ok(())
     }
@@ -127,22 +127,7 @@ fn usable_relay_configuration(
         kept.served_spaces.clear();
         kept.transport = None;
     }
-    // Text written before the bound existed may be longer than its parsed form.
-    with_parsed_relay_urls(kept)
-}
-
-/// `configuration` with each relay URL in its parsed spelling, the one the Runtime uses and the
-/// Store bounds, so saving it again later changes nothing. A URL that does not parse is kept.
-pub(crate) fn with_parsed_relay_urls(
-    mut configuration: ma2a_store::RelayConfiguration,
-) -> ma2a_store::RelayConfiguration {
-    let parsed = |url: &String| {
-        url.parse::<ma2a_net::RelayUrl>()
-            .map_or_else(|_| url.clone(), |parsed| parsed.as_str().to_owned())
-    };
-    configuration.public_relay_urls = configuration.public_relay_urls.iter().map(parsed).collect();
-    configuration.private_relay_url = configuration.private_relay_url.as_ref().map(parsed);
-    configuration
+    kept
 }
 
 #[cfg(test)]

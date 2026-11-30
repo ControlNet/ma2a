@@ -11,15 +11,15 @@ with the externally reachable HTTPS relay URL. The provider signs advertisements
 Endpoint secret used by the Runtime.
 
 Every relay URL, whether configured as a private relay, as a public fallback, or received in another
-provider's advertisement, uses HTTPS, names no user or password, and is at most 512 bytes as parsed.
-Parsing ends a bare origin with `/`, so `https://relay.example` counts one byte more than it is
-written. A configured URL is saved and reported in that parsed form. Any relay an Endpoint uses can become its home relay, and its signed address record
-carries that URL with the same bound. A private relay URL is also signed into the advertisement
-every member of a served Space receives, so credentials in it would reach all of them. The local
-API refuses such a URL as `invalid_input` before the request runs. If the stored configuration
-holds a public fallback or private provider the Runtime can no longer use, for example one saved
-by an earlier build with a longer URL, the Runtime switches that part off when it starts, says so
-on standard error, and starts without it; configure it again to restore it.
+provider's advertisement, uses HTTPS, names no user or password, and is at most 512 bytes both as
+written and as parsed. Parsing ends a bare origin with `/`, so `https://relay.example` counts one
+byte more when parsed. A configured URL is saved as written. Any relay an Endpoint uses can become
+its home relay, and its signed address record carries that URL with the same bound. A private relay
+URL is also signed into the advertisement every member of a served Space receives, so credentials in
+it would reach all of them. The local API refuses such a URL as `invalid_input` before the request
+runs. If the stored configuration holds an unusable public fallback or private provider, the Runtime
+logs a line on standard error at startup, ignores that part in memory without rewriting the Store,
+and runs without it; configure it again to replace it.
 
 Admission uses the Endpoint ID authenticated by the Iroh relay handshake. Effective served Spaces
 are the configured Spaces whose policy allows private relay providers and in which the hosting

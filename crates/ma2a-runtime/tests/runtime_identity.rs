@@ -210,78 +210,47 @@ async fn stored_public_private_identity_mismatch_is_rejected() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stored_relay_url_the_runtime_now_refuses_does_not_stop_startup() -> TestResult {
-    // Given: an enabled public relay fallback whose URL is longer than the bound, written
-    // before the bound existed.
+async fn an_unusable_stored_relay_part_is_ignored_in_memory_without_rewriting_store() -> TestResult
+{
+    // Given: a Store holding an overlong public relay fallback and an unusable private provider.
     let state = TempState::new("overlong-relay")?;
     let config = StoreConfig::new(state.path());
     drop(Repository::open(&config)?);
     let overlong = format!("https://relay.invalid/{}", "a".repeat(512));
+    let bad_private_url = "https://user:secret@relay.example.invalid/";
     let connection = Connection::open(config.database_path())?;
     connection.execute(
-        "UPDATE relay_configuration SET public_fallback_enabled = 1, public_relay_url = ?1",
-        [&overlong],
+        "UPDATE relay_configuration
+         SET public_fallback_enabled = 1, public_relay_url = ?1,
+             private_provider_enabled = 1, listener_address = '127.0.0.1:3340',
+             private_relay_url = ?2, tls_mode = 1",
+        [&overlong, bad_private_url],
     )?;
     connection.execute(
         "INSERT INTO relay_public_fallback_urls(position, relay_url) VALUES (0, ?1)",
         [&overlong],
     )?;
-    drop(connection);
-
-    // When: the Runtime starts, twice.
-    Runtime::start(config.clone()).await?.shutdown().await?;
-    Runtime::start(config.clone()).await?.shutdown().await?;
-
-    // Then: the fallback the Runtime cannot use is switched off rather than kept.
-    let configuration = Repository::open(&config)?.relay_configuration()?;
-    assert!(!configuration.public_fallback_enabled);
-    assert!(configuration.public_relay_urls.is_empty());
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_usable_relay_spelled_longer_than_the_bound_survives_repair_of_another() -> TestResult {
-    // Given: a private relay URL with credentials, which must be switched off, and a public
-    // relay URL written longer than the bound whose parsed form is short.
-    let state = TempState::new("long-spelled-relay")?;
-    let config = StoreConfig::new(state.path());
-    let mut repository = Repository::open(&config)?;
-    repository.set_relay_configuration(&ma2a_store::RelayConfiguration {
-        private_provider_enabled: true,
-        listener_address: Some("127.0.0.1:3340".to_owned()),
-        private_relay_url: Some("https://user:secret@relay.example.invalid/".to_owned()),
-        served_spaces: vec![SpaceId::derive(b"long-spelled-relay")],
-        transport: Some(ma2a_store::RelayTransportConfiguration::ExternalTlsTermination),
-        ..repository.relay_configuration()?
-    })?;
-    drop(repository);
-    let spelled = format!("https://relay.example.invalid/{}relay", "a/../".repeat(110));
-    assert!(spelled.len() > ma2a_core::MAX_RELAY_URL_LEN);
-    let connection = Connection::open(config.database_path())?;
     connection.execute(
-        "UPDATE relay_configuration SET public_fallback_enabled = 1, public_relay_url = ?1",
-        [&spelled],
-    )?;
-    connection.execute(
-        "INSERT INTO relay_public_fallback_urls(position, relay_url) VALUES (0, ?1)",
-        [&spelled],
+        "INSERT INTO relay_served_spaces(space_id) VALUES (?1)",
+        [SpaceId::derive(b"unusable-private").as_bytes().as_slice()],
     )?;
     drop(connection);
 
-    // When: the Runtime starts, twice.
-    Runtime::start(config.clone()).await?.shutdown().await?;
+    // When: the Runtime starts, serves status/snapshot, shuts down, and starts again.
+    let runtime = Runtime::start(config.clone()).await?;
+    let status = runtime.handle().status().await?;
+    let snapshot = runtime.handle().snapshot().await?;
+    runtime.shutdown().await?;
     Runtime::start(config.clone()).await?.shutdown().await?;
 
-    // Then: the public relay keeps its meaning, in its parsed spelling, and the private relay
-    // is switched off.
-    let configuration = Repository::open(&config)?.relay_configuration()?;
-    assert!(configuration.public_fallback_enabled);
-    assert_eq!(
-        configuration.public_relay_urls,
-        vec!["https://relay.example.invalid/relay".to_owned()]
-    );
-    assert!(!configuration.private_provider_enabled);
-    assert!(configuration.private_relay_url.is_none());
+    // Then: the Runtime ran without either unusable part and never rewrote the Store.
+    assert!(status.is_ready());
+    assert!(snapshot.revision() >= status.revision());
+    let stored = Repository::open(&config)?.relay_configuration()?;
+    assert!(stored.public_fallback_enabled);
+    assert_eq!(stored.public_relay_urls, vec![overlong]);
+    assert!(stored.private_provider_enabled);
+    assert_eq!(stored.private_relay_url.as_deref(), Some(bad_private_url));
     Ok(())
 }
 

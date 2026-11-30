@@ -18,8 +18,7 @@ impl Repository {
             .try_for_each(|observation| bounded(&observation.relay_url))?;
         // A replay after a lost reply must not advance revision, whatever order it lists the
         // relays in. Observation time is bookkeeping; relay identity and reachability are the
-        // state. Stored rows are compared as they are, so one written before the URL bound
-        // existed reads as a change and is replaced instead of failing the replacement.
+        // state.
         let mut requested = observations.iter().collect::<Vec<_>>();
         requested.sort_unstable_by(|left, right| left.relay_url.cmp(&right.relay_url));
         // The comparison runs inside the write transaction, so two writers making the same

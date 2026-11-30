@@ -226,6 +226,14 @@ async fn pre_commit_try_from_failure_on_private_disable_releases_request_id_for_
         served_spaces: Vec::new(),
         transport: None,
     };
+    let handle_err = served
+        .runtime
+        .handle()
+        .set_relay_configuration_committed(invalid.clone())
+        .await
+        .expect_err("invalid relay config must fail on handle");
+    assert!(handle_err.is_without_effects());
+
     let (reply, response) = tokio::sync::oneshot::channel();
     served
         .runtime
@@ -246,15 +254,11 @@ async fn pre_commit_try_from_failure_on_private_disable_releases_request_id_for_
         "operation": "private_relay_disable",
         "request_id": "87".repeat(16),
     });
-    sql.execute_batch(
-        "UPDATE relay_configuration SET public_fallback_enabled = 1 WHERE singleton = 1;",
-    )?;
+    sql.execute_batch("UPDATE relay_configuration SET tls_mode = 0 WHERE singleton = 1;")?;
     served
         .refused(&disable_req, ProtocolError::INTERNAL)
         .await?;
-    sql.execute_batch(
-        "UPDATE relay_configuration SET public_fallback_enabled = 0 WHERE singleton = 1;",
-    )?;
+    sql.execute_batch("UPDATE relay_configuration SET tls_mode = NULL WHERE singleton = 1;")?;
     let retried = call_json(&served, &disable_req).await?;
     assert_eq!(retried.get("error"), None, "{retried}");
     assert_eq!(

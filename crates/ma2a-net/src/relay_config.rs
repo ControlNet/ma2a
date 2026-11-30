@@ -36,11 +36,8 @@ impl TryFrom<RelayConfiguration> for RuntimeRelayConfiguration {
             Some(PublicRelayFallbackConfig::new(
                 configuration
                     .public_relay_urls
-                    .into_iter()
-                    .map(|url| {
-                        url.parse()
-                            .map_err(|_| RelayConfigError::InvalidPersistedConfiguration)
-                    })
+                    .iter()
+                    .map(|url| parse_relay_url(url))
                     .collect::<Result<Vec<_>, _>>()?,
             )?)
         } else if configuration.public_relay_urls.is_empty() {
@@ -54,11 +51,12 @@ impl TryFrom<RelayConfiguration> for RuntimeRelayConfiguration {
                 .ok_or(RelayConfigError::InvalidPersistedConfiguration)?
                 .parse()
                 .map_err(|_| RelayConfigError::InvalidPersistedConfiguration)?;
-            let public_relay_url = configuration
-                .private_relay_url
-                .ok_or(RelayConfigError::InvalidPersistedConfiguration)?
-                .parse()
-                .map_err(|_| RelayConfigError::InvalidPersistedConfiguration)?;
+            let public_relay_url = parse_relay_url(
+                configuration
+                    .private_relay_url
+                    .as_deref()
+                    .ok_or(RelayConfigError::InvalidPersistedConfiguration)?,
+            )?;
             let transport = match configuration
                 .transport
                 .ok_or(RelayConfigError::InvalidPersistedConfiguration)?
@@ -225,6 +223,14 @@ impl PublicRelayFallbackConfig {
     pub fn relay_mode(&self) -> RelayMode {
         RelayMode::Custom(self.relay_urls.iter().cloned().collect::<RelayMap>())
     }
+}
+
+fn parse_relay_url(raw: &str) -> Result<RelayUrl, RelayConfigError> {
+    if raw.len() > MAX_RELAY_URL_LEN {
+        return Err(RelayConfigError::RelayUrlTooLong);
+    }
+    raw.parse()
+        .map_err(|_| RelayConfigError::InvalidPersistedConfiguration)
 }
 
 /// Refuses a relay URL that MA2A cannot advertise or carry in an address record.

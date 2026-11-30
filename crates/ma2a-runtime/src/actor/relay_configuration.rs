@@ -23,8 +23,6 @@ impl Actor {
                 .as_ref()
                 .map(PrivateRelayServer::configuration)
                 != runtime.private_provider();
-        // Every URL parsed, so it is saved and reported as parsed, as startup would save it.
-        let configuration = crate::store::with_parsed_relay_urls(configuration);
         let revision = self
             .store
             .set_relay_configuration(configuration.clone())
@@ -61,7 +59,6 @@ impl Actor {
             .map_err(RuntimeError::without_effects)?;
         configuration.public_fallback_enabled = enabled;
         configuration.public_relay_urls = urls;
-        let configuration = crate::store::with_parsed_relay_urls(configuration);
         RuntimeRelayConfiguration::try_from(configuration.clone())
             .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control).without_effects())?;
         let revision = self

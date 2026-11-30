@@ -30,7 +30,7 @@ fn with_private(configuration: RelayConfiguration, url: &str) -> RelayConfigurat
 #[test]
 fn each_part_is_kept_only_while_the_runtime_can_use_it() {
     let (good, credentials) = (
-        "https://relay.example.invalid/",
+        "https://relay.example.invalid",
         "https://user:secret@relay.example.invalid/",
     );
     let both = with_private(public(good), good);
@@ -44,6 +44,11 @@ fn each_part_is_kept_only_while_the_runtime_can_use_it() {
     assert!(!kept.public_fallback_enabled && kept.public_relay_urls.is_empty());
     assert_eq!(kept.private_relay_url.as_deref(), Some(good));
 
+    let overlong = format!("https://relay.example.invalid/{}relay", "a/../".repeat(110));
+    let kept_overlong = usable_relay_configuration(&with_private(public(&overlong), good));
+    assert!(!kept_overlong.public_fallback_enabled && kept_overlong.public_relay_urls.is_empty());
+    assert_eq!(kept_overlong.private_relay_url.as_deref(), Some(good));
+
     let neither = with_private(public(credentials), credentials);
     assert_eq!(
         usable_relay_configuration(&neither),
@@ -55,10 +60,43 @@ fn each_part_is_kept_only_while_the_runtime_can_use_it() {
     );
 }
 
-#[test]
-fn a_kept_url_is_saved_as_parsed() {
-    let spelled = format!("https://Relay.Example.Invalid/{}relay", "a/../".repeat(110));
-    let kept = usable_relay_configuration(&with_private(public(&spelled), &spelled));
-    let parsed = "https://relay.example.invalid/relay";
-    assert_eq!(kept, with_private(public(parsed), parsed));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_starts_with_unusable_private_relay_keeps_usable_public_and_leaves_store_intact()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use ma2a_store::{Repository, StoreConfig};
+
+    let dir = std::env::temp_dir().join(format!("ma2a-relay-unusable-{}", std::process::id()));
+    let _stale = std::fs::remove_dir_all(&dir);
+    let config = StoreConfig::new(&dir);
+    let good_public = "https://relay.example.invalid";
+    let bad_private = "https://user:secret@relay.example.invalid/";
+    Repository::open(&config)?
+        .set_relay_configuration(&with_private(public(good_public), bad_private))?;
+
+    let runtime = crate::Runtime::start(config.clone()).await?;
+    let relay_status = runtime.handle().relay_status().await?;
+    let snapshot = runtime.handle().snapshot().await?.to_value();
+    runtime.shutdown().await?;
+
+    assert!(relay_status.configuration.public_fallback_enabled);
+    assert_eq!(
+        relay_status.configuration.public_relay_urls,
+        vec![good_public.to_owned()]
+    );
+    assert!(!relay_status.configuration.private_provider_enabled);
+    assert!(relay_status.applied_private.is_none());
+    assert_eq!(
+        snapshot.pointer("/public_relay_fallbacks/0/relay_url"),
+        Some(&serde_json::json!("https://relay.example.invalid/"))
+    );
+    assert_eq!(
+        snapshot.pointer("/observed_relay_state/private_relay_provider_running"),
+        Some(&serde_json::json!(false))
+    );
+
+    let stored = Repository::open(&config)?.relay_configuration()?;
+    assert!(stored.private_provider_enabled);
+    assert_eq!(stored.private_relay_url.as_deref(), Some(bad_private));
+    let _cleanup = std::fs::remove_dir_all(&dir);
+    Ok(())
 }
