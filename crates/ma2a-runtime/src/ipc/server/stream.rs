@@ -15,14 +15,11 @@ use tokio::{
 
 use crate::{
     api::{self, ApiError, ApiResponse, Command, CommandResult},
-    ipc::{
-        SharedStream,
-        framing::{FrameRef, write_frame},
-    },
+    ipc::framing::{FrameRef, write_frame},
     stream_host::operations::{Direction, OperationKey, operation_name},
     stream_plane::{
         fingerprint,
-        relay::{ClientWrite, Relayed, Terminal, bounded, relay_watching},
+        relay::{ClientWrite, Relayed, Terminal, bounded, relay},
     },
 };
 
@@ -49,11 +46,8 @@ pub(super) async fn open(
     else {
         return Ok(());
     };
-    let shared = SharedStream::new(stream);
-    let mut client = (
-        FrameReader::new(shared.clone()),
-        FrameWriter::new(shared.clone()),
-    );
+    let (read, write) = tokio::io::split(stream);
+    let mut client = (FrameReader::new(read), FrameWriter::new(write));
     let Ok(Ok(frame)) = tokio::time::timeout(OPEN_DEADLINE, client.0.expect()).await else {
         drop(stream_permit);
         return Ok(());
@@ -88,7 +82,7 @@ pub(super) async fn open(
     };
     let stall = crate::stream_plane::stall_for(header.body());
     let operation = ((key, frame.payload(), stall), reservation);
-    run(context, operation, (&mut client.0, &mut client.1, &shared)).await;
+    run(context, operation, (&mut client.0, &mut client.1)).await;
     drop(stream_permit);
     Ok(())
 }
@@ -187,11 +181,7 @@ async fn run<R, W>(
         (OperationKey, &[u8], Duration),
         Option<replay::Reservation>,
     ),
-    (client_reader, client_writer, shared): (
-        &mut FrameReader<R>,
-        &mut FrameWriter<W>,
-        &SharedStream,
-    ),
+    (client_reader, client_writer): (&mut FrameReader<R>, &mut FrameWriter<W>),
 ) where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -233,15 +223,10 @@ async fn run<R, W>(
         Ok(Ok(()))
     ) && !injected_loss(context);
     let relayed = if opened {
-        relay_watching(
+        relay(
             (client_reader, client_writer),
             (&mut target.0, &mut target.1),
-            (
-                || (),
-                &ClientWrite::default(),
-                stall,
-                shared.peer_disconnected(),
-            ),
+            (|| (), &ClientWrite::default(), stall),
         )
         .await
     } else {

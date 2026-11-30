@@ -123,12 +123,6 @@ pub(crate) const fn remove_stale_endpoint(_paths: &IpcPaths) -> Result<(), IpcEr
     Ok(())
 }
 
-/// Resolves once the connected named-pipe peer process exits, even when unread bytes remain
-/// buffered in the pipe or internal read buffer.
-pub(crate) async fn peer_disconnected(stream: &PlatformStream) {
-    super::pipe_windows::wait_peer_disconnect(stream).await;
-}
-
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
