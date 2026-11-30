@@ -48,14 +48,6 @@ on restart until the new process observes current state.
 - **The service SDK builds the Runtime.** `ma2a-service` uses the IPC client and local API types
   of `ma2a-runtime`, so a third-party service compiles the Runtime's dependency graph. A smaller
   shared client crate would remove that coupling; it is not split out yet.
-- **Read-modify-write local mutations serialize on one IPC mutex.** Replay admission is atomic in
-  the Store, so most durable local API mutations run concurrently without an IPC lock. Six
-  multi-step read-modify-write mutations (`service_expose`, `service_unexpose`,
-  `private_relay_configure`, `private_relay_disable`, `public_relay_configure`,
-  `public_relay_disable`) still serialize execution after admission so concurrent calls cannot
-  bypass exposure bounds or overwrite concurrent relay configuration changes. Read-only queries,
-  handshakes, UI lifecycle, stream/hosted-service upgrades, and all other mutations do not take
-  that lock.
 - **Control synchronization needs a fresh address.** A peer is dialed for control only through a
   signed address record that is still valid, which lasts at most ten minutes. When two members of
   a Space are both offline past that window and no other member passes either a newer record,
