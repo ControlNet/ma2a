@@ -70,7 +70,7 @@ impl AgentSpec {
 /// Whether an Agent name cannot name its own directory: `blobs` is the artifact store beside
 /// the Agent directories, and a Windows device name opens a device there. Device names are
 /// refused on every host, so a definition means the same wherever it is copied.
-pub(super) fn reserved_name(name: &str) -> bool {
+fn reserved_name(name: &str) -> bool {
     name == "blobs" || ma2a_services::files::is_windows_reserved(name)
 }
 
@@ -146,8 +146,7 @@ impl AgentManager {
             .is_ok_and(|found| found.is_none_or(|process| process.state.is_terminal()))
     }
 
-    /// Starts an Agent: its first instance starts at once. A reserved name, which only a
-    /// definition stored before such names were refused can carry, is never started.
+    /// Starts an Agent: its first instance starts at once.
     ///
     /// Answers the Agent and its number of unfinished tasks as the start committed them, with
     /// that commit's revision.
@@ -155,9 +154,6 @@ impl AgentManager {
         &self,
         agent: &AgentId,
     ) -> Result<((AgentRecord, usize), u64), ServiceError> {
-        if reserved_name(agent.as_str()) {
-            return Err(ServiceError::InvalidInput);
-        }
         let _lifecycle = self.lock_lifecycle(agent).await;
         let (id, at_ms) = (agent.clone(), self.now_ms());
         let (record, revision) = self

@@ -73,7 +73,7 @@ pub(crate) async fn run(manager: AgentManager) {
 impl AgentManager {
     /// Links every live instance, starts every missing one, and re-runs every tool call
     /// that was recorded but never completed.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn reconcile(&self) {
         let starts = Arc::new(Mutex::new(StartQueue::default()));
         self.instances(&starts).await;
@@ -132,12 +132,6 @@ impl AgentManager {
                         coordination.restarts.remove(id);
                     }
                 }
-                continue;
-            }
-            // A reserved name, started before such names were refused, can never run an
-            // instance; it is stopped, so its tasks end and it takes no new ones.
-            if super::operator::reserved_name(id.as_str()) {
-                let _stopped = self.stop(id).await;
                 continue;
             }
             if let Some(instance) = record
