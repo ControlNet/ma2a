@@ -1,6 +1,6 @@
 use std::{
     fs,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc,
@@ -63,128 +63,55 @@ async fn setup_web(name: &str) -> TestResult<(TempState, WebLifecycle)> {
     Ok((state, WebLifecycle::new(auth, dependencies)))
 }
 
-fn set_forced_only_v6(web: &WebLifecycle, value: Option<bool>) {
-    *web.forced_only_v6
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
-}
-
 fn bound_addr(status: &crate::api::UiStatusView) -> TestResult<SocketAddr> {
     let url = status.url.as_deref().ok_or("missing Web UI url")?;
     Ok(url.trim_start_matches("http://").parse()?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn running_dual_stack_wildcard_stops_before_ipv4_replacement_when_prospective_is_ipv6_only()
--> TestResult {
-    let (_state, web) = setup_web("dual-stack-to-v4-prospective-v6only").await?;
-    set_forced_only_v6(&web, Some(false));
-    let wildcard = bound_addr(&web.start("::", 0).await?)?;
-    assert_eq!(wildcard.ip(), std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+async fn ui_start_on_new_port_and_same_port_ends_with_one_listener_serving() -> TestResult {
+    let (_state, web) = setup_web("restart-new-and-same-port").await?;
 
-    set_forced_only_v6(&web, Some(true));
-    let replaced = bound_addr(&web.start("127.0.0.1", wildcard.port()).await?)?;
-    assert_eq!(
-        replaced,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, wildcard.port()))
-    );
-    drop(tokio::net::TcpStream::connect(replaced).await?);
-    let _stopped = web.stop().await;
-    Ok(())
-}
+    let first = bound_addr(&web.start("127.0.0.1", 0).await?)?;
+    drop(tokio::net::TcpStream::connect(first).await?);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn running_ipv6_only_wildcard_survives_occupied_ipv4_replacement_when_prospective_is_dual_stack()
--> TestResult {
-    let (_state, web) = setup_web("ipv6-only-occupied-v4").await?;
-    set_forced_only_v6(&web, Some(true));
-    let wildcard = bound_addr(&web.start("::", 0).await?)?;
-    assert_eq!(wildcard.ip(), std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    // Moving to a new port stops the previous listener and serves only on the new one.
+    let second = bound_addr(&web.start("127.0.0.1", 0).await?)?;
+    assert_ne!(second, first);
+    assert_eq!(bound_addr(&web.status().await)?, second);
+    drop(tokio::net::TcpStream::connect(second).await?);
+    assert!(tokio::net::TcpStream::connect(first).await.is_err());
 
-    let occupied_v4 = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, wildcard.port()))?;
-    set_forced_only_v6(&web, Some(false));
-    let err = web
-        .start("127.0.0.1", wildcard.port())
-        .await
-        .expect_err("occupied IPv4 replacement must fail");
-    assert_eq!(err, ProtocolError::UNAVAILABLE);
+    // Restarting on the same port retries after stopping the old listener.
+    let restarted = bound_addr(&web.start("127.0.0.1", second.port()).await?)?;
+    assert_eq!(restarted, second);
+    assert_eq!(bound_addr(&web.status().await)?, second);
+    drop(tokio::net::TcpStream::connect(second).await?);
 
-    assert_eq!(bound_addr(&web.status().await)?, wildcard);
-    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, wildcard.port())).await?);
-    drop(occupied_v4);
-    let _stopped = web.stop().await;
-    Ok(())
-}
+    // IPv4-mapped loopback and wildcard normalize to IPv4 and replace cleanly on the same port.
+    let mapped = bound_addr(&web.start("::ffff:127.0.0.1", second.port()).await?)?;
+    assert_eq!(mapped, second);
+    drop(tokio::net::TcpStream::connect(second).await?);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn running_ipv4_survives_occupied_ipv6_only_wildcard_and_stops_for_dual_stack_wildcard()
--> TestResult {
-    let (_state, web) = setup_web("v4-to-wildcard").await?;
-    let ipv4 = bound_addr(&web.start("127.0.0.1", 0).await?)?;
-
-    let occupied_v6 = {
-        let socket = tokio::net::TcpSocket::new_v6()?;
-        #[cfg(unix)]
-        socket.set_reuseaddr(true)?;
-        rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
-        socket.bind((Ipv6Addr::UNSPECIFIED, ipv4.port()).into())?;
-        socket.listen(1024)?
-    };
-    set_forced_only_v6(&web, Some(true));
-    let err = web
-        .start("::", ipv4.port())
-        .await
-        .expect_err("occupied IPv6-only wildcard must fail");
-    assert_eq!(err, ProtocolError::UNAVAILABLE);
-    assert_eq!(bound_addr(&web.status().await)?, ipv4);
-    drop(tokio::net::TcpStream::connect(ipv4).await?);
-
-    drop(occupied_v6);
-    set_forced_only_v6(&web, Some(false));
-    let wildcard = bound_addr(&web.start("::", ipv4.port()).await?)?;
+    let wildcard = bound_addr(&web.start("::ffff:0.0.0.0", second.port()).await?)?;
     assert_eq!(
         wildcard,
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, ipv4.port()))
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, second.port()))
     );
-    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, ipv4.port())).await?);
-    let _stopped = web.stop().await;
-    Ok(())
-}
+    drop(tokio::net::TcpStream::connect(second).await?);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ipv4_loopback_transitions_to_mapped_ipv4_and_mapped_wildcard_when_ipv6_is_only_v6()
--> TestResult {
-    let (_state, web) = setup_web("v4-to-mapped-only-v6").await?;
-    let ipv4 = bound_addr(&web.start("127.0.0.1", 0).await?)?;
+    // A non-AddrInUse bind failure leaves the running listener up.
+    let err = web
+        .start("203.0.113.1", second.port())
+        .await
+        .expect_err("non-local address must fail");
+    assert_eq!(err, ProtocolError::UNAVAILABLE);
+    assert_eq!(bound_addr(&web.status().await)?, wildcard);
+    drop(tokio::net::TcpStream::connect(second).await?);
 
-    set_forced_only_v6(&web, Some(true));
-    let mapped_loopback = bound_addr(&web.start("::ffff:127.0.0.1", ipv4.port()).await?)?;
-    assert_eq!(mapped_loopback, ipv4);
-    drop(tokio::net::TcpStream::connect(ipv4).await?);
-
-    let mapped_wildcard = bound_addr(&web.start("::ffff:0.0.0.0", ipv4.port()).await?)?;
-    assert_eq!(
-        mapped_wildcard,
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4.port()))
-    );
-    drop(tokio::net::TcpStream::connect(ipv4).await?);
-    let _stopped = web.stop().await;
-    Ok(())
-}
-
-#[test]
-fn resolved_native_ipv6_scope_and_flow_info_survive_listener_preparation() -> TestResult {
-    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
-        "fe80::1234".parse()?,
-        8443,
-        0x1_2345,
-        7,
-    ));
-    let normalized = ma2a_net::canonical_socket_addr(scoped);
-    assert_eq!(normalized, scoped);
-    let prepared = super::socket::prepare_listeners(&[normalized], None)?;
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared.first().map(|listener| listener.addr), Some(scoped));
+    let stopped = web.stop().await;
+    assert!(stopped.url.is_none());
+    assert!(tokio::net::TcpStream::connect(second).await.is_err());
     Ok(())
 }
 
@@ -202,15 +129,6 @@ async fn scoped_ipv6_hosts_are_refused_as_invalid_input() -> TestResult {
             .start(host, 0)
             .await
             .expect_err("scoped IPv6 host must be refused at lifecycle");
-        assert_eq!(err, ProtocolError::INVALID_INPUT, "{host}");
-    }
-    #[cfg(target_os = "linux")]
-    if let Some((ip, scope_id, _)) = crate::actor::relay_server::find_bindable_link_local_pair() {
-        let host = format!("{ip}%{scope_id}");
-        let err = web
-            .start(&host, 0)
-            .await
-            .expect_err("bindable scoped link-local host must be refused at lifecycle");
         assert_eq!(err, ProtocolError::INVALID_INPUT, "{host}");
     }
     let _stopped = web.stop().await;

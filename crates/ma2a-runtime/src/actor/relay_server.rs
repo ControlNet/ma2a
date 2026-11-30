@@ -11,8 +11,7 @@ pub(crate) use overlap::find_bindable_link_local_pair;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 pub(crate) use overlap::probe_proposed_ipv6_wildcard_mode_with;
 pub(crate) use overlap::{
-    Ipv6WildcardMode, ListenerEndpoint, ipv6_wildcard_mode, listeners_conflict,
-    probe_proposed_ipv6_wildcard_mode,
+    Ipv6WildcardMode, ListenerEndpoint, listeners_conflict, probe_proposed_ipv6_wildcard_mode,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

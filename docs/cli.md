@@ -176,7 +176,7 @@ one atomically, revoking all existing sessions. Passwords are rejected from argv
 
 `ui start` requires a running daemon and a configured password. It binds the WebUI
 listener, prints its status and URL, and returns to the shell while the daemon serves HTTP in the
-background. Running it again restarts WebUI. `--host` accepts unscoped IP addresses and hostnames, including
+background. Running it again restarts WebUI on the requested address, binding the new listener before stopping the old one (or stopping the old listener first when the address is already in use). `--host` accepts unscoped IP addresses and hostnames, including
 `0.0.0.0` and `::` for wildcard binding, and refuses scoped IPv6 addresses (`%zone`) with
 `invalid_input` because browsers reject IPv6 zone identifiers in URLs; bind a browser-reachable
 address or hostname instead. The defaults are `127.0.0.1` and `--port 0` (a free port

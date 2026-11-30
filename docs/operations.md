@@ -50,7 +50,7 @@ updates credentials in the running daemon. Run `ma2a start` first, then explicit
 `ma2a ui start` to serve HTTP in the background. Set a binding
 with `--host` (an unscoped IP address or hostname, including wildcard addresses) and `--port`; defaults are `127.0.0.1`
 and OS-selected port 0. Scoped IPv6 addresses (`%zone`) are unsupported because browsers reject
-zone identifiers in URLs; bind a browser-reachable address or hostname instead. A repeated start restarts WebUI. Use `ma2a ui status` for its running state
+zone identifiers in URLs; bind a browser-reachable address or hostname instead. A repeated start binds the requested address (stopping the current listener first if the address is in use) and then stops the previous listener. Use `ma2a ui status` for its running state
 and URL, `ma2a ui stop` to close only HTTP/SSE connections, and `ma2a ui revoke-all` to invalidate
 browser sessions. All UI commands fail when the daemon is stopped. Endpoint identity and networking survive UI
 restarts.

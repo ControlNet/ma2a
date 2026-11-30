@@ -196,160 +196,76 @@ mod lifecycle_harness {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mapped_wildcard_ui_start_restart_and_ipv6_loopback_isolation() -> TestResult {
+async fn ui_start_restarts_on_new_port_and_same_port_across_families() -> TestResult {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use lifecycle_harness::UiHarness;
 
-    let harness = UiHarness::start("mapped-wildcard-lifecycle").await?;
+    let harness = UiHarness::start("ui-start-restarts").await?;
     let first = UiHarness::parse_url(
         &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::ffff:0.0.0.0", "port": 0}))
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": 0}))
             .await?,
     )?;
+    drop(tokio::net::TcpStream::connect(first).await?);
+
     let second = UiHarness::parse_url(
         &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": first.port()}))
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": 0}))
+            .await?,
+    )?;
+    assert_ne!(second, first);
+    drop(tokio::net::TcpStream::connect(second).await?);
+    assert!(tokio::net::TcpStream::connect(first).await.is_err());
+
+    let same_port = UiHarness::parse_url(
+        &harness
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": second.port()}))
+            .await?,
+    )?;
+    assert_eq!(same_port, second);
+    drop(tokio::net::TcpStream::connect(same_port).await?);
+
+    let wildcard = UiHarness::parse_url(
+        &harness
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": second.port()}))
             .await?,
     )?;
     assert_eq!(
-        second,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, first.port()))
+        wildcard,
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, second.port()))
     );
+    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, second.port())).await?);
+
+    let back_to_v4 = UiHarness::parse_url(
+        &harness
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": second.port()}))
+            .await?,
+    )?;
+    assert_eq!(
+        back_to_v4,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, second.port()))
+    );
+    drop(tokio::net::TcpStream::connect(back_to_v4).await?);
 
     let mapped = UiHarness::parse_url(
         &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::ffff:0.0.0.0", "port": 0}))
+            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::ffff:0.0.0.0", "port": second.port()}))
             .await?,
     )?;
-    let occupied_v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, mapped.port()))?;
-    let conflict = harness
-        .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::1", "port": mapped.port()}))
-        .await?;
     assert_eq!(
-        conflict.get("error").and_then(serde_json::Value::as_str),
-        Some("unavailable")
+        mapped,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, second.port()))
     );
+    drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, second.port())).await?);
+
     let status = UiHarness::parse_url(
         &harness
             .call(serde_json::json!({"version": 1, "operation": "ui_status"}))
             .await?,
     )?;
     assert_eq!(status, mapped);
-    drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, mapped.port())).await?);
-
-    drop(occupied_v6);
-    harness.shutdown().await
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ipv6_wildcard_dual_stack_same_port_ui_restarts_cleanly() -> TestResult {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    use lifecycle_harness::UiHarness;
-
-    let harness = UiHarness::start("ipv6-wildcard-dual-stack").await?;
-    let wildcard = UiHarness::parse_url(
-        &harness
-            .call(
-                serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": 0}),
-            )
-            .await?,
-    )?;
-    assert_eq!(wildcard.ip(), std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-    if std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
-        .is_ok_and(|value| value.trim() == "0")
-    {
-        assert_eq!(
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, wildcard.port()))
-                .expect_err("dual-stack [::] must occupy same-port IPv4")
-                .kind(),
-            std::io::ErrorKind::AddrInUse
-        );
-    }
-
-    let v4 = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": wildcard.port()}))
-            .await?,
-    )?;
-    assert_eq!(v4, SocketAddr::from((Ipv4Addr::LOCALHOST, wildcard.port())));
-
-    let v6_again = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": wildcard.port()}))
-            .await?,
-    )?;
-    assert_eq!(v6_again, wildcard);
-    harness.shutdown().await
-}
-
-#[cfg(windows)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ipv6_wildcard_to_occupied_ipv4_loopback_keeps_old_ui_online() -> TestResult {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    use lifecycle_harness::UiHarness;
-
-    let harness = UiHarness::start("ipv6-wildcard-v4-occupied").await?;
-    let wildcard = UiHarness::parse_url(
-        &harness
-            .call(
-                serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": 0}),
-            )
-            .await?,
-    )?;
-    assert_eq!(wildcard.ip(), std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-
-    let occupied_v4 = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, wildcard.port()))?;
-    let failed = harness
-        .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": wildcard.port()}))
-        .await?;
-    assert_eq!(
-        failed.get("error").and_then(serde_json::Value::as_str),
-        Some("unavailable")
-    );
-    let status = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_status"}))
-            .await?,
-    )?;
-    assert_eq!(status, wildcard);
-    drop(tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, wildcard.port())).await?);
-
-    drop(occupied_v4);
-    let v4 = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "127.0.0.1", "port": wildcard.port()}))
-            .await?,
-    )?;
-    assert_eq!(v4, SocketAddr::from((Ipv4Addr::LOCALHOST, wildcard.port())));
-
-    let occupied_v6 = std::net::TcpListener::bind(wildcard)?;
-    let failed_v6 = harness
-        .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": wildcard.port()}))
-        .await?;
-    assert_eq!(
-        failed_v6.get("error").and_then(serde_json::Value::as_str),
-        Some("unavailable")
-    );
-    let status_v4 = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_status"}))
-            .await?,
-    )?;
-    assert_eq!(status_v4, v4);
-    drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, wildcard.port())).await?);
-
-    drop(occupied_v6);
-    let v6_again = UiHarness::parse_url(
-        &harness
-            .call(serde_json::json!({"version": 1, "operation": "ui_start", "host": "::", "port": wildcard.port()}))
-            .await?,
-    )?;
-    assert_eq!(v6_again, wildcard);
     harness.shutdown().await
 }
