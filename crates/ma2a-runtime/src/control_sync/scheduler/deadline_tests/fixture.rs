@@ -95,7 +95,7 @@ impl Drop for TempState {
 }
 
 pub(super) struct Fixture {
-    pub(super) local_dir: TempState,
+    _local_dir: TempState,
     _owner_dir: TempState,
     pub(super) actor: Actor,
     pub(super) handle: crate::RuntimeHandle,
@@ -246,7 +246,7 @@ pub(super) async fn setup_fixture(label: &str, seed: u8) -> TestResult<Fixture> 
     actor.synchronized_control_peers.extend([peer_b_id]);
     assert!(actor.synchronized_control_peers.contains(&peer_b_id));
     Ok(Fixture {
-        local_dir,
+        _local_dir: local_dir,
         _owner_dir: owner_dir,
         actor,
         handle,

@@ -2,7 +2,6 @@ use ma2a_core::{
     AddressEndpointDataV1, AddressRecordScope, AddressRecordValidity, ControlArtifactKind,
     ControlArtifactV1, ControlPageV1, ControlResponseV1, EndpointId, SpaceAddressRecordV1, SpaceId,
 };
-use ma2a_net::CONTROL_ROUND_DEADLINE;
 use tokio::sync::oneshot;
 
 use super::fixture::{Fixture, TestResult, setup_fixture};
@@ -26,21 +25,6 @@ pub(super) fn sign_address_seq2(space_id: SpaceId, peer_seed: u8) -> TestResult<
     )?;
     let page = ControlPageV1::new(space_id, false, vec![artifact])?;
     Ok(ControlResponseV1::new(vec![page])?.encode()?)
-}
-
-pub(super) async fn wait_for_address_sequence(
-    store: &StoreClient,
-    (space_id, peer_id): (SpaceId, EndpointId),
-    expected: u64,
-) -> TestResult {
-    while store
-        .address_record(space_id, peer_id)
-        .await?
-        .is_none_or(|record| record.sequence() < expected)
-    {
-        tokio::task::yield_now().await;
-    }
-    Ok(())
 }
 
 pub(super) async fn hold_store(store: &StoreClient) -> TestResult<std::sync::mpsc::SyncSender<()>> {
@@ -85,21 +69,16 @@ async fn commit_partial_response(
     let _applied = f
         .actor
         .store
-        .admit_control_response(
-            (
-                crate::control_sync::ControlExchangeInput {
-                    local_endpoint_id: f.actor.state.endpoint_id,
-                    remote_endpoint_id,
-                    payload,
-                    now_ms: 10_000,
-                },
-                vec![f.space_id],
-            ),
-            tokio::time::Instant::now() + CONTROL_ROUND_DEADLINE,
+        .apply_control_response(
+            crate::control_sync::ControlExchangeInput {
+                local_endpoint_id: f.actor.state.endpoint_id,
+                remote_endpoint_id,
+                payload,
+                now_ms: 10_000,
+            },
+            vec![f.space_id],
         )
-        .await?
-        .response
-        .await??;
+        .await?;
     Ok(f.actor.store.revision().await?)
 }
 

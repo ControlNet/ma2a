@@ -1,24 +1,16 @@
-use std::{
-    collections::BTreeSet,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::BTreeSet, future::Future, pin::Pin};
 
 use ma2a_core::EndpointId;
 use ma2a_net::CONTROL_DIAL_CONCURRENCY;
 use tokio::{task::JoinSet, time::Sleep};
 
-use crate::{
-    control_sync::{ControlApplyOutcome, ControlFailure, ControlRoundOutcome, PreparedControlPeer},
-    error::RuntimeError,
-};
+use crate::control_sync::{ControlFailure, ControlRoundOutcome, PreparedControlPeer};
 
 use super::DialQueue;
 
 #[derive(Default)]
 pub(super) struct RoundProgress {
-    pub(super) dialed_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    pub(super) dialed_peers: BTreeSet<EndpointId>,
     pub(super) latest: Option<u64>,
     pub(super) changes: crate::control_sync::ControlChanges,
 }
@@ -33,15 +25,6 @@ impl RoundProgress {
         self.latest = Some(revision);
     }
 
-    pub(super) fn take_dialed_peers(&self) -> BTreeSet<EndpointId> {
-        std::mem::take(
-            &mut *self
-                .dialed_peers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
-    }
-
     pub(super) fn finish_error(
         self,
         failure: ControlFailure,
@@ -52,35 +35,14 @@ impl RoundProgress {
                 crate::actor::Actor::absorb_background("control completion", Err(error))?;
             }
         }
-        let dialed_peers = self.take_dialed_peers();
         Ok(Some(ControlRoundOutcome {
             revision: self.latest,
-            dialed_peers,
+            dialed_peers: self.dialed_peers,
             synchronized_peers: BTreeSet::new(),
             changes: self.changes,
             incomplete: true,
         }))
     }
-}
-
-pub(super) async fn await_store_apply_receipt<DialError: 'static>(
-    deadline: &mut Pin<&mut Sleep>,
-    dials: &mut JoinSet<DialOutcome<DialError>>,
-    mut admitted: crate::store_client::control::AdmittedControlApply,
-) -> Result<Result<ControlApplyOutcome, ControlFailure>, RuntimeError> {
-    let applied = tokio::select! {
-        biased;
-        applied = &mut admitted.response => applied,
-        () = deadline.as_mut() => {
-            let cancelled = admitted.lease.cancel();
-            dials.shutdown().await;
-            if cancelled {
-                return Ok(Err(ma2a_net::ControlRejection::Unavailable.into()));
-            }
-            admitted.response.await
-        }
-    };
-    applied.map_err(crate::store::channel_error)
 }
 
 pub(super) async fn ensure_before_deadline(
@@ -107,7 +69,7 @@ pub(super) type DialOutcome<DialError> = (
 );
 
 pub(super) fn spawn_control_dials<Dial, DialFuture, DialError>(
-    (pending, dialed_peers): (&mut DialQueue, &Arc<Mutex<BTreeSet<EndpointId>>>),
+    pending: &mut DialQueue,
     dials: &mut JoinSet<DialOutcome<DialError>>,
     dial: Dial,
 ) where
@@ -124,15 +86,7 @@ pub(super) fn spawn_control_dials<Dial, DialFuture, DialError>(
         else {
             break;
         };
-        let dialed_peers = Arc::clone(dialed_peers);
         let dial = dial.clone();
-        dials.spawn(async move {
-            dialed_peers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(peer);
-            let response = dial(peer, request).await;
-            (peer, spaces, response)
-        });
+        dials.spawn(async move { (peer, spaces, dial(peer, request).await) });
     }
 }

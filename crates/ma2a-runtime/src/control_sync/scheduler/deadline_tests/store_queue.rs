@@ -26,9 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::fixture::{FixedClock, TempState, TestResult, setup_fixture};
 use super::wait_for_generation;
 use crate::{
-    control_sync::{
-        ControlRoundRequest, ControlRoundRunner, ControlRoundScope, ControlRoundTrigger,
-    },
+    control_sync::{ControlRoundRequest, ControlRoundRunner, ControlRoundScope},
     store::{STORE_CAPACITY, StoreBackend, StoreClient},
 };
 
@@ -83,7 +81,7 @@ pub(super) fn seed_queued_peers(
 }
 
 #[tokio::test(start_paused = true)]
-async fn last_response_held_in_store_queue_across_deadline_fails_and_keeps_commits() -> TestResult {
+async fn admitted_store_apply_finishes_after_deadline_and_succeeds() -> TestResult {
     let mut f = setup_fixture("deadline-store-queue", 0x61).await?;
     let (reply, waiter) = oneshot::channel();
     let global = f
@@ -143,21 +141,12 @@ async fn last_response_held_in_store_queue_across_deadline_fails_and_keeps_commi
     let committed_rev = f.actor.store.revision().await?;
     f.actor.finish_control_round(Ok((global, outcome))).await?;
     assert!(
-        waiter.await?.is_err(),
-        "round whose last response waited past deadline in Store queue must fail"
+        waiter.await?.is_ok(),
+        "round whose dials finished before deadline must succeed when Store apply completes"
     );
     let last_round = f.actor.control_round_history.back().ok_or("no history")?;
-    assert_eq!(last_round.outcome, "failed");
+    assert_eq!(last_round.outcome, "succeeded");
     assert!(f.actor.state.revision >= committed_rev);
-    assert!(!f.actor.synchronized_control_peers.contains(&f.peer_b_id));
-    f.actor.reconcile_control_completion().await?;
-    let triggers = f
-        .actor
-        .control_schedule_events
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    assert!(triggers.contains(&ControlRoundTrigger::ManifestAdvanced));
 
     f.actor.finish(false).await?;
     f.store_task.await?;

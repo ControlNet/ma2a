@@ -54,14 +54,7 @@ async fn commit_first_route(
         payload,
         now_ms: 10_000,
     };
-    let _applied = store
-        .admit_control_response(
-            (input, vec![space_id]),
-            tokio::time::Instant::now() + CONTROL_ROUND_DEADLINE,
-        )
-        .await?
-        .response
-        .await??;
+    let _applied = store.apply_control_response(input, vec![space_id]).await?;
     Ok(store.revision().await?)
 }
 

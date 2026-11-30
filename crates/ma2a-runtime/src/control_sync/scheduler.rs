@@ -14,12 +14,7 @@ use crate::{
 };
 
 mod dials;
-#[cfg(test)]
-use dials::DialOutcome;
-use dials::{
-    RoundProgress, await_store_apply_receipt, ensure_before_deadline, run_before_deadline,
-    spawn_control_dials,
-};
+use dials::{RoundProgress, ensure_before_deadline, run_before_deadline, spawn_control_dials};
 
 pub(crate) struct ControlRoundRunner {
     store: StoreClient,
@@ -148,11 +143,12 @@ impl ControlRoundRunner {
         let mut synchronized_peers = BTreeSet::new();
         while !pending.is_empty() || !dials.is_empty() {
             ensure_before_deadline(&mut deadline).await?;
-            spawn_control_dials((&mut pending, &progress.dialed_peers), dials, dial.clone());
+            spawn_control_dials(&mut pending, dials, dial.clone());
             let Some(joined) = run_before_deadline(&mut deadline, dials.join_next()).await? else {
                 break;
             };
             let (peer, spaces, response) = joined.map_err(RuntimeError::from)?;
+            progress.dialed_peers.insert(peer);
             let Ok(response) = response else {
                 pending.finished(peer, false);
                 continue;
@@ -160,26 +156,18 @@ impl ControlRoundRunner {
             let now_ms = self.clock.now_ms().and_then(|value| {
                 u64::try_from(value).map_err(|_| RuntimeError::new(RuntimeErrorKind::Clock))
             })?;
-            let round_deadline = deadline.deadline();
-            let admitted = run_before_deadline(
-                &mut deadline,
-                self.store.admit_control_response(
-                    (
-                        ControlExchangeInput {
-                            local_endpoint_id,
-                            remote_endpoint_id: peer,
-                            payload: response,
-                            now_ms,
-                        },
-                        spaces,
-                    ),
-                    round_deadline,
-                ),
-            )
-            .await??;
-            // Cancel a still-queued apply at the deadline, or await its receipt if the Store
-            // already started applying it so any committed transaction reaches Runtime state.
-            let applied = await_store_apply_receipt(&mut deadline, dials, admitted).await?;
+            let applied = self
+                .store
+                .apply_control_response(
+                    ControlExchangeInput {
+                        local_endpoint_id,
+                        remote_endpoint_id: peer,
+                        payload: response,
+                        now_ms,
+                    },
+                    spaces,
+                )
+                .await;
             // A response this peer got wrong, such as one answering another request's Spaces,
             // fails that request only; a local failure still ends the round.
             match applied {
@@ -196,7 +184,6 @@ impl ControlRoundRunner {
                 }
                 Err(failure) => return Err(failure),
             }
-            ensure_before_deadline(&mut deadline).await?;
         }
         // A peer whose Spaces were split across requests is synchronized only if all of them
         // succeeded.
@@ -207,7 +194,7 @@ impl ControlRoundRunner {
         let incomplete = had_peers && synchronized_peers.is_empty();
         Ok(progress.latest.map(|revision| ControlRoundOutcome {
             revision: Some(revision),
-            dialed_peers: progress.take_dialed_peers(),
+            dialed_peers: std::mem::take(&mut progress.dialed_peers),
             synchronized_peers,
             changes: std::mem::take(&mut progress.changes),
             incomplete,

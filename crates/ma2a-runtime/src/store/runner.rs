@@ -202,18 +202,8 @@ impl StoreBackend {
             StoreCommand::AuthorizeControl { input, reply } => {
                 local_control::authorize(&self.repository, &input, reply);
             }
-            StoreCommand::ApplyControlResponse {
-                input,
-                deadline,
-                lease,
-                reply,
-            } => {
-                if tokio::time::Instant::now() >= deadline || !lease.begin() {
-                    let _ = lease.cancel();
-                    let _unsent = reply.send(Err(ma2a_net::ControlRejection::Unavailable.into()));
-                } else {
-                    self.apply_control(&input, reply);
-                }
+            StoreCommand::ApplyControlResponse { input, reply } => {
+                self.apply_control(&input, reply);
             }
             StoreCommand::AuthorizeEcho {
                 local_endpoint_id,
