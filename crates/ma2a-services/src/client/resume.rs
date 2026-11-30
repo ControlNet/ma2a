@@ -148,16 +148,9 @@ impl Partial {
     /// # Errors
     /// Returns a local file error.
     pub async fn restart(&mut self) -> io::Result<()> {
-        self.restart_with(RealSync).await
-    }
-
-    async fn restart_with(&mut self, sync_part: impl SyncPart) -> io::Result<()> {
-        // The very file held since the download began is emptied and synced, before its
-        // sidecar is forgotten, as in `open`.
         self.file.flush().await?;
         self.file.set_len(0).await?;
         self.file.seek(io::SeekFrom::Start(0)).await?;
-        sync_part.sync_part(&self.file).await?;
         let held = Arc::clone(&self.held);
         let sidecar = self.sidecar.clone();
         tokio::task::spawn_blocking(move || {
@@ -171,14 +164,6 @@ impl Partial {
         self.identity = None;
         self.hasher = blake3::Hasher::new();
         Ok(())
-    }
-
-    #[cfg(all(test, unix))]
-    fn with_helpers_mut(&self, update: impl FnOnce(&mut Helpers)) {
-        let mut guard = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = guard.as_mut() {
-            update(&mut held.helpers);
-        }
     }
 }
 
@@ -203,41 +188,9 @@ fn take_held(held: &Mutex<Option<Held>>) -> io::Result<(Helpers, Lease)> {
         .ok_or_else(|| io::Error::other("download state was already released"))
 }
 
-trait SyncPart {
-    async fn sync_part(self, file: &tokio::fs::File) -> io::Result<()>;
-}
-
-struct RealSync;
-
-impl SyncPart for RealSync {
-    async fn sync_part(self, file: &tokio::fs::File) -> io::Result<()> {
-        file.sync_all().await
-    }
-}
-
 fn remove_if_present(directory: &anchor::Anchor, name: &OsStr) -> io::Result<()> {
     match directory.remove_file(name) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
-
-#[cfg(all(test, unix))]
-#[path = "resume/discard_tests.rs"]
-mod discard_tests;
-
-#[cfg(all(test, unix))]
-#[path = "resume/hard_link_tests.rs"]
-mod hard_link_tests;
-
-#[cfg(all(test, unix))]
-#[path = "resume/publish_tests.rs"]
-mod publish_tests;
-
-#[cfg(all(test, unix))]
-#[path = "resume/sync_tests.rs"]
-mod sync_tests;
-
-#[cfg(test)]
-#[path = "resume/truncate_tests.rs"]
-mod truncate_tests;

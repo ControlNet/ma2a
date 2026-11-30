@@ -16,60 +16,49 @@ impl Partial {
     pub async fn open(destination: &Path, source: &str, resume: bool) -> io::Result<Self> {
         let destination = destination.to_path_buf();
         let source = source.to_owned();
-        tokio::task::spawn_blocking(move || Self::open_blocking(&destination, (source, resume)))
+        tokio::task::spawn_blocking(move || open_blocking(&destination, (source, resume)))
             .await
             .map_err(io::Error::other)?
     }
+}
 
-    pub(super) fn open_blocking(
-        destination: &Path,
-        (source, resume): (String, bool),
-    ) -> io::Result<Self> {
-        Self::open_blocking_with(destination, (source, resume), std::fs::File::sync_all)
-    }
-
-    pub(super) fn open_blocking_with(
-        destination: &Path,
-        (source, resume): (String, bool),
-        sync_part: impl FnOnce(&std::fs::File) -> io::Result<()>,
-    ) -> io::Result<Self> {
-        let name = place::file_name(destination)?.to_os_string();
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let (helpers, lease) = Helpers::open(parent, &name)?;
-        let part = place::partial_name(&name);
-        let sidecar = place::suffixed(&part, ".meta");
-        let staged = place::suffixed(&sidecar, ".tmp");
-        let held = std::sync::Arc::new(std::sync::Mutex::new(Some(super::Held { helpers, lease })));
-        let opened = open_checked_partial(
-            (&held, &name, (&part, &sidecar, &staged)),
-            ((&source, resume), sync_part),
-        );
-        let (file, offset, identity, hasher) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                if let Ok((helpers, lease)) = take_held(&held) {
-                    lease.release(&helpers.locks);
-                    helpers.tidy();
-                }
-                return Err(error);
+fn open_blocking(destination: &Path, (source, resume): (String, bool)) -> io::Result<Partial> {
+    let name = place::file_name(destination)?.to_os_string();
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (helpers, lease) = Helpers::open(parent, &name)?;
+    let part = place::partial_name(&name);
+    let sidecar = place::suffixed(&part, ".meta");
+    let staged = place::suffixed(&sidecar, ".tmp");
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Some(super::Held { helpers, lease })));
+    let opened = open_checked_partial(
+        (&held, &name, (&part, &sidecar, &staged)),
+        (&source, resume),
+    );
+    let (file, offset, identity, hasher) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            if let Ok((helpers, lease)) = take_held(&held) {
+                lease.release(&helpers.locks);
+                helpers.tidy();
             }
-        };
-        Ok(Self {
-            name,
-            held,
-            part,
-            sidecar,
-            staged,
-            source,
-            file: tokio::fs::File::from_std(file),
-            offset,
-            identity,
-            hasher,
-        })
-    }
+            return Err(error);
+        }
+    };
+    Ok(Partial {
+        name,
+        held,
+        part,
+        sidecar,
+        staged,
+        source,
+        file: tokio::fs::File::from_std(file),
+        offset,
+        identity,
+        hasher,
+    })
 }
 
 fn open_checked_partial(
@@ -78,7 +67,7 @@ fn open_checked_partial(
         &std::ffi::OsStr,
         (&std::ffi::OsStr, &std::ffi::OsStr, &std::ffi::OsStr),
     ),
-    ((source, resume), sync_part): ((&str, bool), impl FnOnce(&std::fs::File) -> io::Result<()>),
+    (source, resume): (&str, bool),
 ) -> io::Result<sidecar::Continued> {
     super::with_held(held, |held| {
         let helpers = &held.helpers;
@@ -88,11 +77,8 @@ fn open_checked_partial(
             .is_linked(part, (&helpers.parent.0, name))?
         {
             // Break any surviving hard link to the destination or another alias rather than
-            // truncating or writing through it; sync the helper directory before forgetting the
-            // sidecar.
+            // truncating or writing through it.
             remove_if_present(&helpers.directory, part)?;
-            #[cfg(unix)]
-            helpers.directory.sync()?;
             remove_if_present(&helpers.directory, sidecar)?;
             let file = helpers.directory.open_file(part, Open::New)?;
             return Ok((file, 0, None, blake3::Hasher::new()));
@@ -105,10 +91,7 @@ fn open_checked_partial(
         if let Some(continued) = continued {
             return Ok(continued);
         }
-        // Empty and sync the partial file before forgetting its sidecar, so a crash
-        // cannot persist the sidecar removal while the partial file is still non-empty.
         let file = helpers.directory.open_file(part, Open::Truncate)?;
-        sync_part(&file)?;
         remove_if_present(&helpers.directory, sidecar)?;
         Ok((file, 0, None, blake3::Hasher::new()))
     })

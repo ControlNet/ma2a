@@ -163,6 +163,75 @@ async fn an_interrupted_download_resumes_to_the_verified_full_content() -> TestR
 }
 
 #[tokio::test]
+async fn a_download_verifies_blake3_and_redownloads_a_corrupted_partial() -> TestResult {
+    let root = TempRoot::new("client-download-corrupt")?;
+    let local = TempRoot::new("client-download-corrupt-local")?;
+    let source = content(200_000);
+    std::fs::write(root.path().join("file"), &source)?;
+    let resource =
+        || -> TestResult<TransferResource> { Ok(TransferResource::File(path("docs:/file")?)) };
+
+    // Fresh download completes and verifies with BLAKE3.
+    let clean = local.path().join("clean");
+    let mut partial = Partial::open(&clean, "peer docs:/file", false).await?;
+    let (mut reader, _writer) = transfer(&root, TransferRequest::Get(resource()?, 0, None))?;
+    let identity = client::transfer::download_accepted(&mut reader).await?;
+    partial.begin(identity).await?;
+    let offset = partial.offset();
+    let result =
+        client::transfer::download_content(&mut reader, partial.sink(), (identity, offset)).await?;
+    assert_eq!(result.hash, *blake3::hash(&source).as_bytes());
+    partial.finish(false).await?;
+    assert_eq!(std::fs::read(&clean)?, source);
+
+    // Interrupted download with a corrupted partial file is detected by BLAKE3 and re-downloaded.
+    let destination = local.path().join("corrupted");
+    let mut partial = Partial::open(&destination, "peer docs:/file", true).await?;
+    partial.begin(identity).await?;
+    let mut bad_prefix = source.get(..80_000).ok_or("prefix")?.to_vec();
+    if let Some(byte) = bad_prefix.get_mut(1_024) {
+        *byte ^= 0xff;
+    }
+    partial.sink().0.write_all(&bad_prefix).await?;
+    partial.flush().await?;
+    drop(partial);
+
+    let mut resumed = Partial::open(&destination, "peer docs:/file", true).await?;
+    assert_eq!(resumed.offset(), 80_000);
+    let request = TransferRequest::Get(resource()?, resumed.offset(), resumed.identity());
+    let (mut reader, _writer) = transfer(&root, request)?;
+    assert_eq!(
+        client::transfer::download_accepted(&mut reader).await?,
+        identity
+    );
+    let offset = resumed.offset();
+    let failed =
+        client::transfer::download_content(&mut reader, resumed.sink(), (identity, offset)).await;
+    assert!(
+        matches!(
+            failed,
+            Err(ClientError::Failed(ServiceError::IntegrityMismatch))
+        ),
+        "{failed:?}"
+    );
+    resumed.discard().await?;
+    assert!(!destination.exists());
+
+    let mut retry = Partial::open(&destination, "peer docs:/file", false).await?;
+    let (mut reader, _writer) = transfer(&root, TransferRequest::Get(resource()?, 0, None))?;
+    let identity = client::transfer::download_accepted(&mut reader).await?;
+    retry.begin(identity).await?;
+    let offset = retry.offset();
+    let result =
+        client::transfer::download_content(&mut reader, retry.sink(), (identity, offset)).await?;
+    assert_eq!(result.hash, *blake3::hash(&source).as_bytes());
+    retry.finish(false).await?;
+    assert_eq!(std::fs::read(&destination)?, source);
+    assert!(!local.path().join(resume::PRIVATE_DIRECTORY).exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_second_download_to_one_destination_is_refused_while_the_first_holds_it() -> TestResult {
     // Given: one download holds its destination, even across a restart from zero.
     let local = TempRoot::new("client-download-lease")?;

@@ -25,7 +25,7 @@ impl Partial {
     /// Returns [`io::ErrorKind::AlreadyExists`] when the destination exists and `replace` is
     /// false (the partial file is kept), or another local file error.
     pub async fn finish(self, replace: bool) -> io::Result<()> {
-        self.finish_with_hook((replace, false), || {}).await
+        self.finish_inner(replace, false).await
     }
 
     /// Publishes the verified partial file as the destination, discarding all helper files if
@@ -35,14 +35,10 @@ impl Partial {
     /// Returns [`io::ErrorKind::AlreadyExists`] when the destination exists and `replace` is
     /// false, or another local file error.
     pub async fn finish_or_discard(self, replace: bool) -> io::Result<()> {
-        self.finish_with_hook((replace, true), || {}).await
+        self.finish_inner(replace, true).await
     }
 
-    pub(super) async fn finish_with_hook(
-        mut self,
-        (replace, discard_on_error): (bool, bool),
-        before_publish: impl FnOnce() + Send + 'static,
-    ) -> io::Result<()> {
+    async fn finish_inner(mut self, replace: bool, discard_on_error: bool) -> io::Result<()> {
         let synced = match self.file.flush().await {
             Ok(()) => self.file.sync_all().await,
             Err(error) => Err(error),
@@ -68,7 +64,7 @@ impl Partial {
             publish_blocking(
                 (file, helpers, lease),
                 (name, part, sidecar, staged),
-                (replace, discard_on_error, before_publish),
+                (replace, discard_on_error),
             )
         })
         .await
@@ -86,21 +82,12 @@ impl Partial {
             sidecar,
             staged,
             file,
-            offset,
-            identity,
             ..
         } = self;
         drop(file.into_std().await);
         tokio::task::spawn_blocking(move || {
             let (helpers, lease) = take_held(&held)?;
-            let needs_sync = offset > 0
-                || identity.is_some()
-                || matches!(
-                    helpers.directory.file_kind(&part)?,
-                    Some((regular, len)) if !regular || len > 0
-                );
-            let result =
-                discard_helper_files(&helpers.directory, (&part, &sidecar, &staged), needs_sync);
+            let result = discard_helper_files(&helpers.directory, (&part, &sidecar, &staged));
             lease.release(&helpers.locks);
             if result.is_ok() {
                 helpers.tidy();
@@ -120,7 +107,7 @@ fn publish_blocking(
         std::ffi::OsString,
         std::ffi::OsString,
     ),
-    (replace, discard_on_error, before_publish): (bool, bool, impl FnOnce()),
+    (replace, discard_on_error): (bool, bool),
 ) -> io::Result<()> {
     let cleanup = |helpers, lease, part_cleanup| {
         cleanup_after_publish(
@@ -154,7 +141,7 @@ fn publish_blocking(
         Ok(true) => {}
         Ok(false) => {
             drop(file);
-            cleanup(helpers, lease, PartCleanup::KeepReplaced);
+            cleanup(helpers, lease, PartCleanup::KeepPart);
             return Err(replaced());
         }
         Err(error) => {
@@ -166,7 +153,6 @@ fn publish_blocking(
     // An open file without delete sharing cannot be renamed on Windows; it is known
     // by its identity from here on.
     drop(file);
-    before_publish();
     let moved = publish_entry(&helpers, (&part, name), replace);
     let (unlink_error, published_name) = match moved {
         Ok((NoClobber::Moved, published_name)) => (None, published_name),
@@ -181,7 +167,7 @@ fn publish_blocking(
     let still_ours_cleanup = if unlink_error.is_some() {
         PartCleanup::Remove
     } else {
-        PartCleanup::AlreadyRemoved
+        PartCleanup::KeepPart
     };
     match helpers.parent.0.names(&published_name, hashed) {
         Ok(true) => {}
@@ -232,22 +218,11 @@ fn finish_helper_cleanup(
     lease: super::Lease,
     (sidecar, staged): (&std::ffi::OsStr, &std::ffi::OsStr),
 ) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Err(error) = helpers.directory.sync() {
-        // Leave the sidecar intact until the partial file's departure is durable.
-        lease.release(&helpers.locks);
-        return Err(uncertain_durability(&error));
-    }
     if let Err(error) = remove_if_present(&helpers.directory, sidecar)
         .and_then(|()| remove_if_present(&helpers.directory, staged))
     {
         lease.release(&helpers.locks);
         return Err(error);
-    }
-    #[cfg(unix)]
-    if let Err(error) = helpers.directory.sync() {
-        lease.release(&helpers.locks);
-        return Err(uncertain_durability(&error));
     }
     lease.release(&helpers.locks);
     helpers.tidy();

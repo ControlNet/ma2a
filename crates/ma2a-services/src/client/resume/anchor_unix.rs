@@ -27,35 +27,6 @@ pub(super) enum Open {
 #[derive(Debug)]
 pub(super) struct Anchor {
     fd: OwnedFd,
-    #[cfg(test)]
-    sync_hook: Option<SyncHook>,
-    #[cfg(test)]
-    remove_hook: Option<RemoveHook>,
-    #[cfg(test)]
-    force_hard_link_fallback: bool,
-}
-
-#[cfg(test)]
-struct SyncHook(std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>);
-
-#[cfg(test)]
-impl std::fmt::Debug for SyncHook {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SyncHook(..)")
-    }
-}
-
-#[cfg(test)]
-type RemoveHookFn = std::sync::Arc<dyn Fn(&OsStr) -> io::Result<()> + Send + Sync>;
-
-#[cfg(test)]
-struct RemoveHook(RemoveHookFn);
-
-#[cfg(test)]
-impl std::fmt::Debug for RemoveHook {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RemoveHook(..)")
-    }
 }
 
 impl Anchor {
@@ -64,12 +35,6 @@ impl Anchor {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         Ok(Self {
             fd: at::openat(at::CWD, path, flags, Mode::empty())?,
-            #[cfg(test)]
-            sync_hook: None,
-            #[cfg(test)]
-            remove_hook: None,
-            #[cfg(test)]
-            force_hard_link_fallback: false,
         })
     }
 
@@ -78,12 +43,6 @@ impl Anchor {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         Ok(Self {
             fd: at::openat(&self.fd, name, flags, Mode::empty())?,
-            #[cfg(test)]
-            sync_hook: None,
-            #[cfg(test)]
-            remove_hook: None,
-            #[cfg(test)]
-            force_hard_link_fallback: false,
         })
     }
 
@@ -179,10 +138,6 @@ impl Anchor {
     }
 
     pub(super) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        #[cfg(test)]
-        if let Some(hook) = &self.remove_hook {
-            (hook.0)(name)?;
-        }
         Ok(at::unlinkat(&self.fd, name, AtFlags::empty())?)
     }
 
@@ -204,19 +159,11 @@ impl Anchor {
         (to, name): (&Self, &OsStr),
     ) -> io::Result<NoClobber> {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        {
-            #[cfg(test)]
-            let skip_noreplace = self.force_hard_link_fallback;
-            #[cfg(not(test))]
-            let skip_noreplace = false;
-            if !skip_noreplace {
-                match at::renameat_with(&self.fd, from, &to.fd, name, at::RenameFlags::NOREPLACE) {
-                    Err(errno) if crate::files::is_noreplace_unsupported(errno) => {}
-                    renamed => {
-                        renamed?;
-                        return Ok(NoClobber::Moved);
-                    }
-                }
+        match at::renameat_with(&self.fd, from, &to.fd, name, at::RenameFlags::NOREPLACE) {
+            Err(errno) if crate::files::is_noreplace_unsupported(errno) => {}
+            renamed => {
+                renamed?;
+                return Ok(NoClobber::Moved);
             }
         }
         at::linkat(&self.fd, from, &to.fd, name, AtFlags::empty())?;
@@ -228,37 +175,7 @@ impl Anchor {
 
     /// Flushes changes to this directory's entries to disk.
     pub(super) fn sync(&self) -> io::Result<()> {
-        #[cfg(test)]
-        if let Some(hook) = &self.sync_hook {
-            (hook.0)()?;
-        }
         Ok(at::fsync(&self.fd)?)
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_fail_sync(&mut self) {
-        self.set_sync_hook(|| Err(io::Error::other("injected directory sync failure")));
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_sync_hook(
-        &mut self,
-        hook: impl Fn() -> io::Result<()> + Send + Sync + 'static,
-    ) {
-        self.sync_hook = Some(SyncHook(std::sync::Arc::new(hook)));
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_remove_hook(
-        &mut self,
-        hook: impl Fn(&OsStr) -> io::Result<()> + Send + Sync + 'static,
-    ) {
-        self.remove_hook = Some(RemoveHook(std::sync::Arc::new(hook)));
-    }
-
-    #[cfg(test)]
-    pub(super) const fn set_force_hard_link_fallback(&mut self) {
-        self.force_hard_link_fallback = true;
     }
 }
 

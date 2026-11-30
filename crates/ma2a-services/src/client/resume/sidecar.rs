@@ -18,8 +18,8 @@ pub(super) const SIDECAR_MAGIC: &str = "ma2a-download v1";
 
 pub(super) type Continued = (std::fs::File, u64, Option<ContentIdentity>, blake3::Hasher);
 
-/// Writes and syncs the staged sidecar, renames it into place, and syncs the helper and parent
-/// directories on Unix while keeping the destination lease and anchors held.
+/// Writes and syncs the staged sidecar and renames it into place while keeping the destination
+/// lease and anchors held.
 pub(super) fn publish(
     held: &Mutex<Option<Held>>,
     (staged, sidecar): (&OsStr, &OsStr),
@@ -31,13 +31,7 @@ pub(super) fn publish(
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        directory.rename(staged, (directory, sidecar))?;
-        #[cfg(unix)]
-        {
-            directory.sync()?;
-            held.helpers.parent.0.sync()?;
-        }
-        Ok(())
+        directory.rename(staged, (directory, sidecar))
     })
 }
 
