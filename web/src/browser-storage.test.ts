@@ -3,8 +3,8 @@ import { join, relative, resolve } from "node:path"
 
 const ROOT = resolve(process.cwd(), "src")
 
-/** Only the theme preference and an unresolved Space creation ID touch browser storage; neither is a secret. */
-const STORAGE_ALLOWLIST = ["api/pending-space.ts", "theme/use-theme.ts"]
+/** Only the theme preference touches browser storage; it is not a secret. */
+const STORAGE_ALLOWLIST = ["theme/use-theme.ts"]
 
 /** The bearer is HttpOnly; only the deliberately script-readable CSRF cookie is read. */
 const COOKIE_ALLOWLIST = ["api/web-auth.ts"]

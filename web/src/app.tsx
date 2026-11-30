@@ -1,12 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createRuntimeMutationClient, mutationFailureText } from "./api/mutations"
-import {
-  browserSessionStorage,
-  clearPendingSpaceCreation,
-  createPendingSpaceTracker,
-  type PendingSpaceCreation,
-  readPendingSpaceCreation,
-} from "./api/pending-space"
+import { createPendingSpaceTracker, type PendingSpaceCreation } from "./api/pending-space"
 import type { ServicesData } from "./api/services"
 import {
   adoptCsrfCookieName,
@@ -64,19 +58,6 @@ export function App({
   // The sign-in and setup screens show nothing of the Runtime, so nothing is loaded for them.
   const consoleShown = path !== ROUTE_PATHS.login && path !== ROUTE_PATHS.setup
   const displayedRuntime = controlled ? runtime : liveRuntime
-  const runtimeRef = useRef(displayedRuntime)
-  runtimeRef.current = displayedRuntime
-  const endpointId = displayedRuntime?.endpoint.id
-
-  useEffect(() => {
-    if (controlled) return
-    if (session === undefined) {
-      clearPendingSpaceCreation(browserSessionStorage())
-      setPendingSpaceCreation(undefined)
-      return
-    }
-    setPendingSpaceCreation(readPendingSpaceCreation(endpointId, browserSessionStorage()))
-  }, [controlled, endpointId, session])
 
   useEffect(() => {
     if (controlled) {
@@ -111,7 +92,6 @@ export function App({
   const signedOut = useCallback((): void => {
     sessionRef.current = undefined
     setSession(undefined)
-    clearPendingSpaceCreation(browserSessionStorage())
     setPendingSpaceCreation(undefined)
     forgetSession()
     navigate(ROUTE_PATHS.login)
@@ -137,14 +117,10 @@ export function App({
 
   const pendingSpace = useMemo(() => {
     if (session === undefined) return undefined
-    const active = (): boolean => mountedRef.current && sessionRef.current === session
-    return createPendingSpaceTracker({
-      endpointId: () => (active() ? runtimeRef.current?.endpoint.id : undefined),
-      storage: browserSessionStorage(),
-      isActive: active,
-      onChange: (pending) => {
-        if (active()) setPendingSpaceCreation(pending)
-      },
+    return createPendingSpaceTracker((pending) => {
+      if (mountedRef.current && sessionRef.current === session) {
+        setPendingSpaceCreation(pending)
+      }
     })
   }, [session])
 
@@ -184,7 +160,6 @@ export function App({
       // answer to a request the old one sent, such as its log out, never acts on the new one.
       sessionRef.current = undefined
       setSession(undefined)
-      clearPendingSpaceCreation(browserSessionStorage())
       setPendingSpaceCreation(undefined)
       const authenticatedSession = await loginAndTouchSession(password)
       forgetSession()

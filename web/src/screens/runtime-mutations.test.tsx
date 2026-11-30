@@ -143,7 +143,6 @@ test("refuses creating a different Space name while an unresolved creation is pe
     <SpacesInspector
       actions={actions}
       pendingSpaceCreation={{
-        endpointId: "aa".repeat(32),
         name: "Alpha",
         requestId: "01".repeat(16) as RequestId,
       }}

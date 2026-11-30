@@ -12,7 +12,6 @@ afterEach(() => {
   controllers.length = 0
   vi.restoreAllMocks()
   Reflect.deleteProperty(document, "cookie")
-  window.sessionStorage.clear()
   window.history.replaceState(null, "", "/")
 })
 
@@ -32,9 +31,9 @@ function spaceCreatedResponse(requestId: string, name: string, index: number): R
   })
 }
 
-// C06 (Back/Forward within one session): controller replacement must share the session's
+// Back/Forward within one session: controller replacement must share the session's
 // pending-space tracker so a late Alpha completion never erases Beta's unresolved record.
-test("late Alpha success after Back/Forward keeps Beta's pending request ID across reload", async () => {
+test("late Alpha success after Back/Forward keeps Beta's pending request ID", async () => {
   setCsrfCookie()
   const idsByName: { Alpha: string[]; Beta: string[] } = { Alpha: [], Beta: [] }
   const committed = new Map<string, string>()
@@ -62,7 +61,7 @@ test("late Alpha success after Back/Forward keeps Beta's pending request ID acro
   holdControllers()
   const user = userEvent.setup()
 
-  const first = render(<App />)
+  render(<App />)
   act(() => controllers[0]?.onRuntime(ONE_RUNTIME_FIXTURE))
   const alphaForm = within(screen.getByRole("form", { name: "Create a Space" }))
   await user.type(alphaForm.getByLabelText("Name"), "Alpha")
@@ -83,27 +82,21 @@ test("late Alpha success after Back/Forward keeps Beta's pending request ID acro
   await user.click(betaForm.getByRole("button", { name: "Create" }))
   expect(await screen.findByText(/Unresolved request for “Beta”/)).toBeInTheDocument()
 
-  // Release Alpha's delayed success; Beta must stay unresolved in UI and storage.
+  // Release Alpha's delayed success; Beta must stay unresolved and retry with its original ID.
   await act(async () => {
     const alphaId = idsByName.Alpha[0] ?? ""
     releaseAlpha?.(spaceCreatedResponse(alphaId, "Alpha", 1))
   })
   expect(screen.getByText(/Unresolved request for “Beta”/)).toBeInTheDocument()
-  first.unmount()
 
-  // Reload and retry Beta; it must reuse Beta's original request ID.
-  render(<App />)
-  act(() => controllers[2]?.onRuntime(ONE_RUNTIME_FIXTURE))
-  expect(await screen.findByText(/Unresolved request for “Beta”/)).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: "Retry pending creation" }))
-  const reloadedForm = within(screen.getByRole("form", { name: "Create a Space" }))
-  expect(await reloadedForm.findByText("Space created by the Runtime.")).toBeInTheDocument()
+  expect(await betaForm.findByText("Space created by the Runtime.")).toBeInTheDocument()
   expect(idsByName.Beta).toHaveLength(2)
   expect(idsByName.Beta[1]).toBe(idsByName.Beta[0])
 })
 
-// C06 (re-login in same tab): a late response from an ended session must not touch the new
-// session's storage or pending-space state.
+// Re-login in same tab: a late response from an ended session must not touch the new
+// session's pending-space state.
 test("late Alpha success from a previous session never erases the new session's Beta", async () => {
   setCsrfCookie("cd".repeat(32))
   const idsByName: { Alpha: string[]; Beta: string[] } = { Alpha: [], Beta: [] }
@@ -134,7 +127,7 @@ test("late Alpha success from a previous session never erases the new session's 
   holdControllers()
   const user = userEvent.setup()
 
-  const first = render(<App />)
+  render(<App />)
   act(() => controllers[0]?.onRuntime(ONE_RUNTIME_FIXTURE))
   const alphaForm = within(screen.getByRole("form", { name: "Create a Space" }))
   await user.type(alphaForm.getByLabelText("Name"), "Alpha")
@@ -161,20 +154,14 @@ test("late Alpha success from a previous session never erases the new session's 
     releaseAlpha?.(spaceCreatedResponse(alphaId, "Alpha", 1))
   })
   expect(screen.getByText(/Unresolved request for “Beta”/)).toBeInTheDocument()
-  first.unmount()
 
-  window.history.replaceState(null, "", "/spaces")
-  render(<App />)
-  act(() => controllers[2]?.onRuntime(ONE_RUNTIME_FIXTURE))
-  expect(await screen.findByText(/Unresolved request for “Beta”/)).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: "Retry pending creation" }))
-  const reloadedForm = within(screen.getByRole("form", { name: "Create a Space" }))
-  expect(await reloadedForm.findByText("Space created by the Runtime.")).toBeInTheDocument()
+  expect(await betaForm.findByText("Space created by the Runtime.")).toBeInTheDocument()
   expect(idsByName.Beta).toHaveLength(2)
   expect(idsByName.Beta[1]).toBe(idsByName.Beta[0])
 })
 
-// C07: discarding the displayed pending creation keeps any earlier hidden request so it surfaces
+// Discarding the displayed pending creation keeps any earlier hidden request so it surfaces
 // and retries under its original request ID.
 test("discarding a displayed pending creation reveals the hidden one and preserves its ID", async () => {
   setCsrfCookie()

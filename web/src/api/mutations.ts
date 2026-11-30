@@ -103,10 +103,6 @@ type MutationClientOptions = {
   /** Read for every request, so a sign-in in another tab, which replaces it, is picked up. */
   readonly csrfToken: () => string
   readonly requestId?: () => string
-  /** Runtime identity for scoping an unresolved Space creation in tab storage. */
-  readonly endpointId?: () => string | undefined
-  /** Tab storage used to retain an unresolved Space creation across page reloads. */
-  readonly storage?: Storage | undefined
   /** Called when the unresolved Space creation settles, fails unsettled, or is discarded. */
   readonly onPendingSpaceCreation?: (pending: PendingSpaceCreation | undefined) => void
   /** Optional session-scoped tracker shared across controller replacements. */
@@ -152,17 +148,12 @@ export function createRuntimeMutationClient(options: MutationClientOptions): Run
   const endpoint = (value: string): EndpointId => EndpointIdSchema.parse(value) as EndpointId
   const space = (value: string): SpaceId => SpaceIdSchema.parse(value) as SpaceId
   // A creation without a definite answer may have committed. Retrying the same name reuses its
-  // request ID, so the Runtime replays that outcome instead of creating a second Space. When tab
-  // storage and Runtime identity are provided, the unresolved record also survives a page reload.
-  // Only the Runtime's answer for that ID settles it: an HTTP refusal of a retry says nothing
-  // about the earlier attempt, and `unavailable` means the Runtime is still running it.
+  // request ID for the current page life, so the Runtime replays that outcome instead of creating
+  // a second Space. Only the Runtime's answer for that ID settles it: an HTTP refusal of a retry
+  // says nothing about the earlier attempt, and `unavailable` means the Runtime is still running
+  // it.
   const pendingSpace =
-    options.pendingSpace ??
-    createPendingSpaceTracker({
-      endpointId: options.endpointId,
-      storage: options.storage,
-      onChange: options.onPendingSpaceCreation,
-    })
+    options.pendingSpace ?? createPendingSpaceTracker(options.onPendingSpaceCreation)
 
   return {
     createSpace: async (name) => {
