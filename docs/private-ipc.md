@@ -125,7 +125,7 @@ hosted-service link or accepted call runs under the hosted-service limits in
 `docs/protocol/service-v1.md`.
 
 Two planes share this one endpoint and are kept logically apart. Business commands go through the
-versioned local API, the durable mutation-replay lock and the Runtime actor. Lifecycle calls — "are
+versioned local API, atomic durable mutation replay in the Store, and the Runtime actor. Lifecycle calls — "are
 you there, which daemon are you" and "please stop" — are answered from an identity record the daemon
 fixed before it began serving, and touch none of those. That separation exists because the moment a
 caller most needs to ask whether a daemon is alive is the moment its Runtime is stuck, and a probe
@@ -171,7 +171,7 @@ each run, and a start that fails reports what the daemon itself recorded rather 
 deadline elapsed.
 
 Business clients perform an exact API-version handshake before every non-handshake command and
-stream upgrade. The handshake changes nothing and does not wait for the mutation-replay lock, so a
+stream upgrade. The handshake changes nothing and never queues behind a slow mutation, so a
 slow mutation never delays it, nor the stream or hosted-service upgrade that follows.
 Only explicit `start`, `stop`, and `restart` may recover from a version mismatch. A daemon that
 answers the lifecycle plane is stopped through it whatever business API version it reports, because

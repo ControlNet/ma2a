@@ -1,5 +1,5 @@
 //! Concurrent Agent lifecycle operations serialize per Agent through termination without
-//! blocking unrelated durable mutations on the global replay lock.
+//! blocking unrelated durable mutations.
 #![cfg(unix)]
 
 use std::{path::Path, time::Duration};

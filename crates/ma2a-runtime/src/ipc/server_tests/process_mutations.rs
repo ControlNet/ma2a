@@ -1,4 +1,4 @@
-//! Blocking Process/Agent mutations release the replay lock after reserving their `RequestId`.
+//! Blocking Process/Agent mutations do not block unrelated local mutations or pending retries.
 #![cfg(unix)]
 
 use std::time::Duration;

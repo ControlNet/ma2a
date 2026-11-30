@@ -1,5 +1,5 @@
-//! Remote network mutations (`echo_call` and `control_sync_trigger`) release the replay lock
-//! once their request ID is reserved, and a trigger for a peer with no shared Space has no effect.
+//! Remote network mutations (`echo_call` and `control_sync_trigger`) do not block unrelated
+//! local mutations while waiting on a peer, and a trigger for a peer with no shared Space has no effect.
 
 use std::time::Duration;
 
