@@ -1,14 +1,11 @@
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 
 pub(crate) mod agents;
 pub(crate) mod hosted;
 pub(crate) mod processes;
-mod secret_argv;
 pub(crate) mod services;
-
-use secret_argv::reject_secret_argv;
 
 #[derive(Debug, Parser)]
 #[command(name = "ma2a", version, about = "Endpoint-centric MA2A administration")]
@@ -301,14 +298,4 @@ pub(crate) enum UiCommand {
         #[arg(long)]
         json: bool,
     },
-}
-
-impl Cli {
-    pub(crate) fn parse_safe(arguments: Vec<OsString>) -> Result<Self, clap::Error> {
-        reject_secret_argv(&arguments)?;
-        let mut argv = Vec::with_capacity(arguments.len() + 1);
-        argv.push(OsString::from("ma2a"));
-        argv.extend(arguments);
-        Self::try_parse_from(argv)
-    }
 }

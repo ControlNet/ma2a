@@ -83,8 +83,8 @@ ma2a space show 4b2d...
 
 `ma2a space invite SPACE_REF` prints one single-use, owner-approved ticket to stdout and nothing
 else, so it pipes and copies cleanly. `--ttl` accepts `ms`, `s`, or `m` between `1ms` and `5m` and
-defaults to `5m`. Diagnostics go to stderr. Invite tickets are never accepted in argv and never
-appear in JSON responses.
+defaults to `5m`. Diagnostics go to stderr. Space acceptance never reads invite tickets from argv,
+and invite tickets never appear in JSON responses.
 
 `ma2a space accept` reads one ticket without any input flag. On an interactive terminal it prompts
 `Invite:` and reads one line without echoing it; otherwise it reads the ticket from stdin:
@@ -172,7 +172,8 @@ ma2a ui status --json
 
 Echo is Endpoint-addressed and has no Space routing option. `ui init` reads and confirms a
 1–1024-byte UTF-8 password without terminal echo. It sets the first password or resets an existing
-one atomically, revoking all existing sessions. Passwords are rejected from argv.
+one atomically, revoking all existing sessions. No password flag or positional argument is defined,
+so passing a password in argv is refused.
 
 `ui start` requires a running daemon and a configured password. It binds the WebUI
 listener, prints its status and URL, and returns to the shell while the daemon serves HTTP in the

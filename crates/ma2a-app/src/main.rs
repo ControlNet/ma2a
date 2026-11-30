@@ -5,6 +5,7 @@
 
 use std::{io, path::PathBuf, process::ExitCode};
 
+use clap::Parser as _;
 use ma2a_runtime::{
     api,
     ipc::{IpcPaths, LocalApiClient},
@@ -29,8 +30,7 @@ mod embedded_web {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> ExitCode {
     std::hint::black_box(embedded_web::WEB_ASSETS);
-    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let parsed = cli::Cli::parse_safe(arguments);
+    let parsed = cli::Cli::try_parse();
     let cli = match parsed {
         Ok(cli) => cli,
         Err(error) if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
