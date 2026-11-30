@@ -248,9 +248,9 @@ fn online_backup_succeeds_in_long_private_directory() -> TestResult {
     );
     drop((reopened, deep_repo));
 
-    // Case 2: non-verbatim destination whose staging path crosses MAX_PATH.
+    // Case 2: non-verbatim destination whose SQLite journal path crosses MAX_PATH.
     let base_len = base.as_os_str().encode_wide().count();
-    let pad_len = 220_usize.saturating_sub(base_len + 1).max(32);
+    let pad_len = 240_usize.saturating_sub(base_len + 1).max(32);
     let long_state = base.join("b".repeat(pad_len));
     let long_config = StoreConfig::new(&long_state);
     let long_repo = Repository::open(&long_config)?;
@@ -261,8 +261,7 @@ fn online_backup_succeeds_in_long_private_directory() -> TestResult {
     let long_backup = long_state.join("backup.sqlite3");
     assert!(
         long_state
-            .join(".ma2a-backup-0123456789abcdef0123456789abcdef")
-            .join("backup.sqlite-journal")
+            .join("backup.sqlite3-journal")
             .as_os_str()
             .encode_wide()
             .count()
