@@ -3,18 +3,12 @@ use std::time::Duration;
 
 use ma2a_core::{
     InviteEntropy, RequestId, SpaceAuthoritySecret, SpaceId, SpaceManifestLink,
-    SpaceManifestMembership, SpaceManifestV1, SpaceRevocationV1,
+    SpaceManifestMembership, SpaceManifestV1,
 };
-use ma2a_store::{
-    DepartureRequest, KeyKind, KeyReference, KeyStore, MAX_BOUND_DEPARTURES, OwnedSpaceUpdate,
-    Repository, StoreConfig,
-};
+use ma2a_store::{KeyKind, KeyReference, KeyStore, Repository, StoreConfig};
 use tokio::time::timeout;
 
-use super::{
-    space_redeem_support::{ServedRuntime, call_json},
-    *,
-};
+use super::{space_redeem_support::ServedRuntime, *};
 use crate::{EnrollmentAttempt, EnrollmentCreation, SpaceDepartureErrorCode};
 
 #[path = "space_leave_revocation_ceiling.rs"]
@@ -52,105 +46,6 @@ pub(super) async fn enroll_member(
         ))
         .await?;
     Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn departure_receipts_full_is_rejected_as_conflict() -> TestResult {
-    // Given: member M enrolled in a Space, then revoked on the owner with 8 receipts bound.
-    let owner_state = TempState::new_named("leave-receipts-owner")?;
-    let owner_config = StoreConfig::new(&owner_state.0);
-    let owner = Runtime::start(owner_config.clone()).await?;
-    let member = ServedRuntime::start("leave-receipts-member").await?;
-    let space = owner
-        .handle()
-        .create_owned_space("receipts-full".to_owned())
-        .await?;
-    let member_id = member.runtime.handle().status().await?.endpoint_id();
-    enroll_member((&owner, &member.runtime), space, 0xc1).await?;
-    timeout(PROMPT, owner.shutdown()).await??;
-    {
-        let mut repo = Repository::open(&owner_config)?;
-        let chain = repo.load_space_chain(space)?.ok_or("owner chain missing")?;
-        let members = chain
-            .members()
-            .iter()
-            .filter(|entry| entry.endpoint_id() != member_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut revocations = chain.revocations().to_vec();
-        revocations.push(SpaceRevocationV1::new(member_id));
-        revocations.sort_by_key(|revocation| revocation.endpoint_id());
-        let advanced = repo.advance_owned_space(&OwnedSpaceUpdate::new(
-            space,
-            now_ms()?,
-            SpaceManifestMembership::new(members, revocations),
-        ))?;
-        let removal_gen = advanced.chain().latest_generation();
-        for index in 1..=u8::try_from(MAX_BOUND_DEPARTURES)? {
-            let request_id = RequestId::try_from([0xd0 + index; 16].as_slice())?;
-            repo.bind_departure_receipt(
-                (space, removal_gen),
-                DepartureRequest::new(member_id, request_id),
-            )?;
-        }
-    }
-    let owner = Runtime::start(owner_config).await?;
-
-    // When: M sends a 9th distinct departure RequestId directly and via IPC.
-    let direct = timeout(
-        PROMPT,
-        member
-            .runtime
-            .handle()
-            .leave_space(space, RequestId::try_from([0xe1; 16].as_slice())?),
-    )
-    .await?
-    .err()
-    .ok_or("9th distinct departure request must be rejected")?;
-    assert_eq!(direct.code(), SpaceDepartureErrorCode::REJECTED, "{direct}");
-
-    let ipc_req_id = "e2".repeat(16);
-    let ipc_cmd = api::decode_command(&serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "operation": "space_leave",
-        "request_id": ipc_req_id,
-        "space_id": api::encode_hex(space.as_bytes()),
-    }))?)?;
-    let ipc_request_id = ipc_cmd.request_id().ok_or("request id missing")?;
-    let ipc: serde_json::Value =
-        serde_json::from_slice(&timeout(PROMPT, member.client.call(&ipc_cmd)).await??)?;
-    assert_eq!(
-        ipc.get("error").and_then(serde_json::Value::as_str),
-        Some(ProtocolError::CONFLICT.name()),
-        "{ipc}"
-    );
-    assert_eq!(
-        ipc.get("remediation"),
-        Some(&serde_json::Value::Null),
-        "{ipc}"
-    );
-    assert_eq!(
-        member
-            .runtime
-            .handle()
-            .mutation_replay(ipc_request_id)
-            .await?,
-        None
-    );
-    let reused = call_json(
-        &member.client,
-        serde_json::json!({
-            "version": 1,
-            "operation": "space_create",
-            "request_id": ipc_req_id,
-            "name": "after-departure-refusal",
-        }),
-    )
-    .await?;
-    assert_eq!(reused.get("error"), None, "{reused}");
-
-    timeout(PROMPT, owner.shutdown()).await??;
-    member.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

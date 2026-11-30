@@ -202,8 +202,8 @@ fn each_departure_of_a_member_who_left_twice_gets_its_own_answer() -> TestResult
 }
 
 #[test]
-fn a_late_departure_answered_with_the_owners_removal_never_removes_a_later_membership() -> TestResult
-{
+fn a_late_departure_after_owner_removal_answers_with_the_chain_and_leaves_store_unchanged()
+-> TestResult {
     // Given: a Space this Runtime owns; the peer joined, and the owner removed it.
     let mut fixture = OwnedSpaceFixture::with_peer(0x44)?;
     let departure = fixture.departure(0x71)?;
@@ -213,37 +213,39 @@ fn a_late_departure_answered_with_the_owners_removal_never_removes_a_later_membe
             request_id: None,
             ..departure
         })?;
+    let revision = fixture.backend.repository.revision()?;
+    let chain_before = fixture
+        .backend
+        .repository
+        .load_space_chain(fixture.space_id)?
+        .ok_or("the Space is gone")?;
 
-    // When: the peer's departure arrives late, and the peer then joins again.
+    // When: the peer's own departure arrives later.
     let late = fixture.backend.revoke_owned_space_member(departure)?;
+
+    // Then: it gets the removing chain back, and the Store is unchanged (no receipt recorded).
     assert!(late.replayed);
     assert_eq!(late.chain, removed.chain);
-    fixture
-        .backend
-        .repository
-        .advance_owned_space(&OwnedSpaceUpdate::new(
-            fixture.space_id,
-            4_000,
-            fixture.joined.clone(),
-        ))?;
-    let rejoined = fixture
-        .backend
-        .repository
-        .load_space_chain(fixture.space_id)?
-        .ok_or("the Space is gone")?;
-    let revision = fixture.backend.repository.revision()?;
-
-    // Then: a retry of that departure gets the same answer, and the new membership stays.
-    let retried = fixture.backend.revoke_owned_space_member(departure)?;
-    assert!(retried.replayed);
-    assert_eq!(retried.chain, removed.chain);
-    let after = fixture
-        .backend
-        .repository
-        .load_space_chain(fixture.space_id)?
-        .ok_or("the Space is gone")?;
-    assert_eq!(after, rejoined);
     assert_eq!(fixture.backend.repository.revision()?, revision);
+    assert_eq!(
+        fixture
+            .backend
+            .repository
+            .load_space_chain(fixture.space_id)?
+            .ok_or("the Space is gone")?,
+        chain_before
+    );
+    let request = ma2a_store::DepartureRequest::new(
+        fixture.peer,
+        departure.request_id.ok_or("request id missing")?,
+    );
+    assert_eq!(
+        fixture
+            .backend
+            .repository
+            .departure_receipt(fixture.space_id, request)?,
+        None
+    );
     Ok(())
 }
 

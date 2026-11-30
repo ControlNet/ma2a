@@ -123,7 +123,6 @@ impl RuntimeError {
                 StoreError::SpaceHistoryFull
                     | StoreError::SpaceMembersFull
                     | StoreError::SpaceOwnerCannotBeRemoved
-                    | StoreError::DepartureReceiptsFull
             )
         )
     }
