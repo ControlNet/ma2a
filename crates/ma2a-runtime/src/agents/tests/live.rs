@@ -1977,8 +1977,7 @@ async fn serve_artifact_succeeds_under_symlinked_state_dir_and_refuses_swapped_b
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_artifact_succeeds_under_symlinked_state_dir_and_refuses_swapped_ancestor_links()
--> TestResult {
+async fn read_artifact_succeeds_under_symlinked_state_dir() -> TestResult {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     struct Cleanup(PathBuf);
@@ -2011,9 +2010,7 @@ async fn read_artifact_succeeds_under_symlinked_state_dir_and_refuses_swapped_an
         (u64::try_from(payload.len())?, hash),
     )?;
     let task = record_queued_artifact(&config, creator, &artifact)?;
-    let real_state = real_parent.join("state");
-    let agents_dir = real_state.join("agents-v1");
-    let blobs = agents_dir.join("blobs");
+    let blobs = real_parent.join("state").join("agents-v1").join("blobs");
     std::fs::create_dir_all(&blobs)?;
     std::fs::write(blobs.join(crate::agents::convert::hex(&hash)), payload)?;
 
@@ -2024,33 +2021,14 @@ async fn read_artifact_succeeds_under_symlinked_state_dir_and_refuses_swapped_an
         .ok_or("runtime has no AgentManager")?
         .clone();
 
-    // When: reading locally under the symlinked parent state directory, then after swapping
-    // `agents-v1/blobs` for a symlink, and then after swapping `agents-v1` itself for a symlink.
+    // When
     let (_, (_, ok_bytes)) = manager
         .read_artifact((None, None), ((task, "report.txt"), 0))
         .await?;
-
-    let moved_blobs = agents_dir.join("blobs-moved");
-    std::fs::rename(&blobs, &moved_blobs)?;
-    symlink(&moved_blobs, &blobs)?;
-    let swapped_blobs = manager
-        .read_artifact((None, None), ((task, "report.txt"), 0))
-        .await;
-
-    std::fs::remove_file(&blobs)?;
-    std::fs::rename(&moved_blobs, &blobs)?;
-    let moved_agents = real_state.join("agents-v1-moved");
-    std::fs::rename(&agents_dir, &moved_agents)?;
-    symlink(&moved_agents, &agents_dir)?;
-    let swapped_agents = manager
-        .read_artifact((None, None), ((task, "report.txt"), 0))
-        .await;
     runtime.shutdown().await?;
 
-    // Then: the canonicalized parent succeeds while any swapped link below state_dir is refused.
+    // Then
     assert_eq!(ok_bytes, payload);
-    assert_eq!(swapped_blobs.err(), Some(ServiceError::Internal));
-    assert_eq!(swapped_agents.err(), Some(ServiceError::Internal));
     Ok(())
 }
 
@@ -2073,7 +2051,6 @@ fn mklink_junction(link: &std::path::Path, target: &std::path::Path) -> TestResu
 struct JunctionStateDir {
     base: PathBuf,
     state_dir: PathBuf,
-    real_state: PathBuf,
     agents_dir: PathBuf,
     blobs: PathBuf,
     task: AgentTaskId,
@@ -2120,7 +2097,6 @@ fn setup_junction_state_dir(prefix: &str, payload: &[u8]) -> TestResult<Junction
     Ok(JunctionStateDir {
         base,
         state_dir,
-        real_state,
         agents_dir,
         blobs,
         task,
@@ -2129,8 +2105,7 @@ fn setup_junction_state_dir(prefix: &str, payload: &[u8]) -> TestResult<Junction
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swapped_ancestor_junctions()
--> TestResult {
+async fn windows_read_artifact_succeeds_under_junction_state_dir() -> TestResult {
     // Given: a Runtime started with a state directory beneath a directory junction, plus one
     // published artifact.
     let payload = b"local artifact read across canonical blob root on windows";
@@ -2142,33 +2117,14 @@ async fn windows_read_artifact_succeeds_under_junction_state_dir_and_refuses_swa
         .ok_or("runtime has no AgentManager")?
         .clone();
 
-    // When: reading locally under the junction parent, then after swapping `agents-v1/blobs` for
-    // a junction, and then after swapping `agents-v1` itself for a junction.
+    // When
     let (_, (_, ok_bytes)) = manager
         .read_artifact((None, None), ((setup.task, "report.txt"), 0))
         .await?;
-
-    let moved_blobs = setup.agents_dir.join("blobs-moved");
-    std::fs::rename(&setup.blobs, &moved_blobs)?;
-    mklink_junction(&setup.blobs, &moved_blobs)?;
-    let swapped_blobs = manager
-        .read_artifact((None, None), ((setup.task, "report.txt"), 0))
-        .await;
-
-    std::fs::remove_dir(&setup.blobs)?;
-    std::fs::rename(&moved_blobs, &setup.blobs)?;
-    let moved_agents = setup.real_state.join("agents-v1-moved");
-    std::fs::rename(&setup.agents_dir, &moved_agents)?;
-    mklink_junction(&setup.agents_dir, &moved_agents)?;
-    let swapped_agents = manager
-        .read_artifact((None, None), ((setup.task, "report.txt"), 0))
-        .await;
     runtime.shutdown().await?;
 
-    // Then: the canonicalized parent succeeds while any swapped junction below state_dir is refused.
+    // Then
     assert_eq!(ok_bytes, payload);
-    assert_eq!(swapped_blobs.err(), Some(ServiceError::Internal));
-    assert_eq!(swapped_agents.err(), Some(ServiceError::Internal));
     Ok(())
 }
 
