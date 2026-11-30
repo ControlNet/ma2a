@@ -7,8 +7,6 @@
 
 use ma2a_core::{EndpointId, SpaceId};
 
-use crate::api::ApiError;
-
 /// One MA2A Private Relay candidate and the Spaces its advertisements cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateRelayCandidateView {
@@ -23,9 +21,6 @@ impl PrivateRelayCandidateView {
     ///
     /// `home_compatible` is true exactly when `covered_space_ids` equals every
     /// currently active Space, so the verdict and its reason travel together.
-    ///
-    /// # Errors
-    /// Returns invalid input when the URL length or coverage set is out of bounds.
     #[expect(
         clippy::too_many_arguments,
         reason = "constructor mirrors the fixed private relay wire fields"
@@ -35,16 +30,12 @@ impl PrivateRelayCandidateView {
         relay_url: &str,
         covered_space_ids: Vec<SpaceId>,
         home_compatible: bool,
-    ) -> Result<Self, ApiError> {
-        if relay_url.is_empty() || relay_url.len() > ma2a_core::MAX_RELAY_URL_LEN {
-            Err(ApiError::invalid_input())
-        } else {
-            Ok(Self {
-                provider_endpoint_id,
-                relay_url: relay_url.to_owned(),
-                covered_space_ids,
-                home_compatible,
-            })
+    ) -> Self {
+        Self {
+            provider_endpoint_id,
+            relay_url: relay_url.to_owned(),
+            covered_space_ids,
+            home_compatible,
         }
     }
 }
@@ -62,18 +53,11 @@ pub struct PublicRelayFallbackView {
 
 impl PublicRelayFallbackView {
     /// Creates one public fallback entry.
-    ///
-    /// # Errors
-    /// Returns invalid input when the URL length is outside the bound.
-    pub fn new(relay_url: &str, enabled: bool, observed_connected: bool) -> Result<Self, ApiError> {
-        if relay_url.is_empty() || relay_url.len() > ma2a_core::MAX_RELAY_URL_LEN {
-            Err(ApiError::invalid_input())
-        } else {
-            Ok(Self {
-                relay_url: relay_url.to_owned(),
-                enabled,
-                observed_connected,
-            })
+    pub fn new(relay_url: &str, enabled: bool, observed_connected: bool) -> Self {
+        Self {
+            relay_url: relay_url.to_owned(),
+            enabled,
+            observed_connected,
         }
     }
 }

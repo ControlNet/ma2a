@@ -1,5 +1,3 @@
-use ma2a_core::{MAX_RELAY_URL_LEN, ProtocolError};
-
 use crate::repository::increment_revision;
 use crate::{RelayObservation, Repository, StoreError};
 
@@ -7,15 +5,11 @@ impl Repository {
     /// Atomically replaces current Iroh-observed relay state without changing desired config.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when an observation's relay URL is over the bound or observation
-    /// persistence fails.
+    /// Returns [`StoreError`] when observation persistence fails.
     pub fn replace_relay_observations(
         &mut self,
         observations: &[RelayObservation],
     ) -> Result<u64, StoreError> {
-        observations
-            .iter()
-            .try_for_each(|observation| bounded(&observation.relay_url))?;
         // A replay after a lost reply must not advance revision, whatever order it lists the
         // relays in. Observation time is bookkeeping; relay identity and reachability are the
         // state.
@@ -64,16 +58,7 @@ impl Repository {
     /// # Errors
     /// Returns [`StoreError`] when persisted observations are malformed or unreadable.
     pub fn relay_observations(&self) -> Result<Vec<RelayObservation>, StoreError> {
-        let observations = stored_relay_observations(&self.connection)?;
-        if observations
-            .iter()
-            .any(|observation| observation.relay_url.len() > MAX_RELAY_URL_LEN)
-        {
-            return Err(StoreError::SchemaMismatch {
-                detail: "persisted relay observation URL exceeds protocol bounds",
-            });
-        }
-        Ok(observations)
+        stored_relay_observations(&self.connection)
     }
 }
 
@@ -97,12 +82,4 @@ fn stored_relay_observations(
         })?
         .collect::<Result<_, _>>()
         .map_err(Into::into)
-}
-
-/// Refuses a relay URL longer than an address record can carry before anything is written.
-pub(crate) fn bounded(relay_url: &str) -> Result<(), StoreError> {
-    if relay_url.len() > MAX_RELAY_URL_LEN {
-        return Err(ProtocolError::INVALID_INPUT.into());
-    }
-    Ok(())
 }

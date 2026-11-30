@@ -332,12 +332,12 @@ fn snapshot(fixture: SnapshotFixture) -> FixtureResult<RuntimeSnapshot> {
             "https://relay.example",
             vec![space_id()?],
             true,
-        )?],
+        )],
         vec![PublicRelayFallbackView::new(
             "https://public.example",
             true,
             false,
-        )?],
+        )],
         vec![ControlRoundView::new(1_700_000_000_000, 1, "succeeded")?],
     )?;
     let state = SnapshotState::new(

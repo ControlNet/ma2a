@@ -108,17 +108,11 @@ impl Repository {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when a relay URL is over the bound or relay configuration cannot be
-    /// committed.
+    /// Returns [`StoreError`] when relay configuration cannot be committed.
     pub fn set_relay_configuration(
         &mut self,
         configuration: &RelayConfiguration,
     ) -> Result<u64, StoreError> {
-        configuration
-            .public_relay_urls
-            .iter()
-            .chain(&configuration.private_relay_url)
-            .try_for_each(|url| crate::relay_state::bounded(url))?;
         let mut normalized = configuration.clone();
         normalized.served_spaces.sort_unstable();
         let configuration = &normalized;
@@ -184,13 +178,11 @@ impl Repository {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the relay URL is over the bound or relay observation state
-    /// cannot be committed.
+    /// Returns [`StoreError`] when relay observation state cannot be committed.
     pub fn record_relay_observation(
         &mut self,
         observation: &RelayObservation,
     ) -> Result<u64, StoreError> {
-        crate::relay_state::bounded(&observation.relay_url)?;
         let transaction = self.immediate()?;
         transaction.execute(
             "INSERT INTO relay_observations(relay_url, observed_at_ms, expires_at_ms,

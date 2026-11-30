@@ -87,18 +87,16 @@ impl Actor {
                         covered.iter().copied().collect(),
                         self.state.relay.home_relay_compatible(candidate),
                     )
-                    .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))
                 })
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect(),
             self.state
                 .relay
                 .public_fallbacks()
                 .iter()
                 .map(|(url, connected)| {
                     crate::api::PublicRelayFallbackView::new(url, true, *connected)
-                        .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))
                 })
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect(),
             self.control_round_history.iter().copied().collect(),
         )
         .map_err(|_| RuntimeError::new(RuntimeErrorKind::Control))?;
